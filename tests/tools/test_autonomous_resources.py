@@ -10,6 +10,7 @@ this file and in dotfiles' ``scripts/check_autonomous_isolation.py``.
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 import subprocess
 import sys
 import time
@@ -65,6 +66,29 @@ def _unit(limits, group, *, active="active", reload_state="no", **extra):
     return properties
 
 
+def oomd_dump(*, pressure=(), swap=()):
+    text = (
+        "Dry Run: no\nSwap Used Limit: 90.00%\n"
+        "Default Memory Pressure Limit: 60.00%\nDefault Memory Pressure Duration: 20s\n"
+        "System Context:\n\tMemory: Used: 1G, Total: 62G\n\tSwap: Used: 0B, Total: 8G\n"
+        "Swap Monitored CGroups:\n"
+    )
+    for path in swap:
+        usage = "(see System Context)" if path == "/" else "0B"
+        text += f"\tPath: {path}\n\t\tSwap Usage: {usage}\n"
+    text += "Memory Pressure Monitored CGroups:\n"
+    for path in pressure:
+        text += (
+            f"\tPath: {path}\n\t\tMemory Pressure Limit: 80.00%\n"
+            "\t\tMemory Pressure Duration: 20s\n"
+            "\t\tPressure: Avg10: 0.00, Avg60: 0.00, Avg300: 0.00, Total: 29us\n"
+            "\t\tCurrent Memory Usage: 1G\n"
+        )
+        if path != "/":
+            text += "\t\tMemory Min: 0B\n\t\tMemory Low: 0B\n\t\tPgscan: 0\n\t\tLast Pgscan: 0\n"
+    return text
+
+
 class Host:
     """A synthetic host: a cgroup tree, a proc tree, and a unit property map."""
 
@@ -73,6 +97,7 @@ class Host:
         self.proc = tmp_path / "proc"
         self.units = {}
         self.oomd_active = oomd_active
+        self.oomd_dump = oomd_dump(pressure=(AGGREGATE, WORKERS, MANAGER + "/app.slice"))
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "cgroup.controllers").write_text("cpuset cpu memory pids\n")
         for relative, values in (
@@ -92,10 +117,15 @@ class Host:
             LIMITS, GATEWAY_GROUP, MainPID="5000", OOMPolicy="kill",
         )
         self.add_process(5000, GATEWAY_GROUP)
-        # Shared ancestors above autonomy, exactly as the live host reports them.
-        self.units["user.slice"] = {"ManagedOOMMemoryPressure": "kill", "ManagedOOMSwap": "auto"}
-        self.units["user-1000.slice"] = {"ManagedOOMMemoryPressure": "kill", "ManagedOOMSwap": "auto"}
-        self.units["user@1000.service"] = {"ManagedOOMMemoryPressure": "auto", "ManagedOOMSwap": "auto"}
+        self.system_units = {
+            name: _unit({}, group, Id=name)
+            for name, group in (
+                ("-.slice", "/"), ("user.slice", "/user.slice"),
+                ("user-1000.slice", "/user.slice/user-1000.slice"),
+                ("user@1000.service", MANAGER),
+            )
+        }
+        self.units["-.slice"] = _unit({}, MANAGER, Id="-.slice")
 
     @staticmethod
     def _kernel_values(limits):
@@ -151,7 +181,8 @@ class Host:
     def snapshot(self):
         return ar._Snapshot(
             proc_root=self.proc, cgroup_root=self.root, units=self.units,
-            oomd_active=self.oomd_active,
+            system_units=self.system_units, oomd_active=self.oomd_active,
+            oomd_dump=self.oomd_dump if self.oomd_active else None, observed_at=time.monotonic(),
         )
 
     def admit(self, pid: int | None):
@@ -174,8 +205,7 @@ def test_exact_topology_and_limits_admit_a_launcher_inside_the_aggregate(host):
     assert report["worker_slot_occupied"] is False
     assert [entry["unit"] for entry in report["gateways"]] == [GATEWAY]
     assert report["launcher_cgroup"] == f"{AGGREGATE}/launcher.scope"
-    # Reported, not enforced: the marking is only a policy for systemd-oomd.
-    assert report["oomd_kill_candidates"], report
+    assert report["oomd_kill_candidates"] == []
     assert report["oomd_active"] is False
 
 
@@ -280,26 +310,31 @@ def test_finite_shared_ancestor_refuses(host, key):
         host.admit(None)
 
 
-def test_oomd_kill_policy_on_a_shared_ancestor_refuses_only_while_oomd_is_active(host):
-    candidates = host.admit(None)["oomd_kill_candidates"]
-    assert candidates, "a `kill` marking on an ancestor must be reported"
-    assert {entry["cgroup"] for entry in candidates} >= {
-        "/user.slice", "/user.slice/user-1000.slice",
-    }
-    active = Host(host.proc.parent, oomd_active=True)
-    with pytest.raises(ar.AutonomousResourceUnavailable, match="systemd-oomd is active"):
-        ar._validate_boundary(active.snapshot(), pid=None)
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("owner,name", [
+    ("system", "-.slice"), ("system", "user.slice"),
+    ("system", "user-1000.slice"), ("system", "user@1000.service"), ("user", "-.slice"),
+])
+@pytest.mark.parametrize("key", ar.OOM_POLICY_PROPERTIES)
+def test_shared_kill_view_requires_proven_inactive_daemon(host, active, owner, name, key):
+    host.oomd_active = active
+    table = host.system_units if owner == "system" else host.units
+    table[name][key] = "kill"
+    if active:
+        with pytest.raises(ar.AutonomousResourceUnavailable, match="shared failure domain"):
+            host.admit(None)
+    else:
+        report = host.admit(None)
+        candidates = report["oomd_kill_candidates"]
+        assert len(candidates) == 1
+        assert (candidates[0]["manager"], candidates[0]["unit"]) == (owner, name)
+        assert candidates[0]["effective"][key] == "kill"
+        assert report["oomd_active"] is False and report["oomd_targets"] is None
 
 
-def test_ancestor_units_are_keyed_by_unit_name_not_cgroup_path():
-    """Regression: the OOM-policy lookup keys on the unit name.
-
-    Keying the ancestor map by cgroup path made every shared-ancestor lookup miss,
-    so an active OOM-kill policy above the aggregate was never reported or
-    rejected while the fixtures -- which key by unit name -- kept passing.
-    """
-    assert ar._ancestor_unit_names("/user.slice/user-1000.slice/user@1000.service") == [
-        "user.slice", "user-1000.slice", "user@1000.service",
+def test_ancestor_unit_names_include_the_host_root():
+    assert ar._ancestor_unit_names(MANAGER) == [
+        "-.slice", "user.slice", "user-1000.slice", "user@1000.service",
     ]
 
 
@@ -596,110 +631,216 @@ def test_user_manager_inventory_derives_bus_without_changing_system_manager(monk
         assert all(env is None for argv, env in calls if "--user" not in argv)
 
 
-def test_ancestor_units_refuse_when_no_manager_reports_the_ancestor(monkeypatch):
-    """Unknown policy is incomplete visibility, not a clean bill of health.
-
-    Kernel memory limits cannot establish the absence of a systemd-oomd policy, so
-    an ancestor neither manager can describe must refuse the launch.
-    """
-    def fake_show(names, *, system=False):
-        if system:
-            raise ar.AutonomousResourceUnavailable("no system bus here")
-        return {name: {"LoadState": "not-found"} for name in names}
-
-    monkeypatch.setattr(ar, "_show_units", fake_show)
-    with pytest.raises(ar.AutonomousResourceUnavailable, match="could not be read"):
-        ar._ancestor_units(["user@1000.service"])
-
-
-def test_shared_ancestor_oom_policy_is_reported(host):
-    """The boundary report names the policy it read, not only its absence."""
-    report = host.admit(None)
-    observed = {entry["unit"]: entry for entry in report["shared_ancestor_oom_policy"]}
-    assert set(observed) >= {"user.slice", "user-1000.slice", "user@1000.service"}
-    assert observed["user.slice"]["effective"]["ManagedOOMMemoryPressure"] == "kill"
-def test_ancestor_units_read_the_owning_system_manager_only(monkeypatch):
-    """The user manager's same-named units are NOT the ancestors.
-
-    ``systemctl --user show user.slice`` answers with the user manager's own
-    ``user.slice`` at a different cgroup, whose policy would be attributed to the
-    real ancestor -- inventing one and hiding the other. The system manager owns
-    these units and is the view systemd-oomd reads, so it is the only source.
-    """
-    seen = []
-
-    def fake_show(names, *, system=False):
-        seen.append((tuple(names), system))
-        return {name: {
-            "LoadState": "loaded",
-            "ManagedOOMMemoryPressure": "auto",
-            "ManagedOOMSwap": "auto",
-        } for name in names}
-
-    monkeypatch.setattr(ar, "_show_units", fake_show)
-    units = ar._ancestor_units(["user.slice", "user@1000.service"])
-    assert seen == [
-        (("user.slice",), True), (("user@1000.service",), True),
-    ], "the user manager must not be consulted for an ancestor it does not own"
-    assert units["user.slice"]["views"]["system"]["ManagedOOMMemoryPressure"] == "auto"
+def test_safe_selective_active_daemon_reports_both_managers_and_real_targets(host):
+    host.oomd_active = True
+    siblings = (MANAGER + "-other", MANAGER + "/app.slice", AGGREGATE + "-sibling")
+    host.oomd_dump = oomd_dump(pressure=(AGGREGATE, WORKERS, *siblings), swap=siblings)
+    report = host.admit(host.add_process(6000, AGGREGATE))
+    assert report["oomd_targets"] == {
+        "pressure": [AGGREGATE, WORKERS, *siblings], "swap": list(siblings),
+    }
+    roots = [row for row in report["shared_ancestor_oom_policy"] if row["unit"] == "-.slice"]
+    assert {(row["manager"], row["cgroup"]) for row in roots} == {
+        ("system", "/"), ("user", MANAGER),
+    }
+    assert report["oomd_dump"] == host.oomd_dump
 
 
-def test_ancestor_units_refuse_when_the_owning_manager_is_unreadable(monkeypatch):
-    """Incomplete visibility is failure: kernel limits say nothing about oomd."""
-    def fake_show(names, *, system=False):
-        raise ar.AutonomousResourceUnavailable("no system bus here")
-
-    monkeypatch.setattr(ar, "_show_units", fake_show)
-    with pytest.raises(ar.AutonomousResourceUnavailable, match="owning system manager could not be read"):
-        ar._ancestor_units(["user.slice"])
-
-
-def test_ancestor_units_refuse_when_the_owner_does_not_report_the_ancestor(monkeypatch):
-    def fake_show(names, *, system=False):
-        return {name: {"LoadState": "not-found"} for name in names}
-
-    monkeypatch.setattr(ar, "_show_units", fake_show)
-    with pytest.raises(ar.AutonomousResourceUnavailable, match="does not report this shared ancestor"):
-        ar._ancestor_units(["user@1000.service"])
+@pytest.mark.parametrize("kind", ["pressure", "swap"])
+@pytest.mark.parametrize("path", ["/", "/user.slice", "/user.slice/user-1000.slice", MANAGER])
+def test_actual_shared_targets_refuse_even_with_auto_in_both_managers(host, kind, path):
+    host.oomd_active = True
+    host.oomd_dump = oomd_dump(**{kind: (path,)})
+    with pytest.raises(ar.AutonomousResourceUnavailable, match="effective targets"):
+        host.admit(None)
 
 
-def test_auto_only_ancestors_are_kill_targets_while_oomd_runs(host):
-    """`auto` alone must trigger the refusal: this systemd has no opt-out.
-
-    The host reading is `auto` on all three ancestors, so a test that only ever sees
-    an explicit `kill` would pass even if `auto` were treated as safe. Both snapshots
-    are set to literal `auto` and the readings asserted, so the refusal can only come
-    from the `auto` values.
-    """
-    for name in ("user.slice", "user-1000.slice", "user@1000.service"):
-        host.units[name] = {
-            "ManagedOOMMemoryPressure": "auto", "ManagedOOMSwap": "auto",
-        }
-    report = host.admit(None)
-    readings = {entry["unit"]: entry["effective"] for entry in report["shared_ancestor_oom_policy"]}
-    assert set(readings) == {"user.slice", "user-1000.slice", "user@1000.service"}, readings
-    assert all(value == "auto" for entry in readings.values() for value in entry.values()), readings
-    assert {entry["cgroup"] for entry in report["oomd_kill_candidates"]} == {
-        "/user.slice", "/user.slice/user-1000.slice", "/user.slice/user-1000.slice/user@1000.service",
-    }, report["oomd_kill_candidates"]
-
-    active = Host(host.proc.parent, oomd_active=True)
-    for name in ("user.slice", "user-1000.slice", "user@1000.service"):
-        active.units[name] = {
-            "ManagedOOMMemoryPressure": "auto", "ManagedOOMSwap": "auto",
-        }
-    with pytest.raises(ar.AutonomousResourceUnavailable, match="systemd-oomd is active"):
-        ar._validate_boundary(active.snapshot(), pid=None)
+@pytest.mark.parametrize("owner,name", [
+    ("system", "-.slice"), ("system", "user.slice"),
+    ("system", "user-1000.slice"), ("system", "user@1000.service"), ("user", "-.slice"),
+])
+@pytest.mark.parametrize("key,value", [
+    ("Id", "other.slice"), ("ControlGroup", "/other"),
+    ("LoadState", "not-found"), ("NeedDaemonReload", "yes"),
+    ("ActiveState", "reloading"), ("ActiveState", "unknown"),
+    ("ManagedOOMMemoryPressure", "unknown"), ("ManagedOOMSwap", ""),
+    ("ManagedOOMSwap", None),
+])
+def test_missing_unsettled_or_wrong_ancestor_evidence_refuses(host, owner, name, key, value):
+    table = host.system_units if owner == "system" else host.units
+    if value is None:
+        del table[name][key]
+    else:
+        table[name][key] = value
+    with pytest.raises(ar.AutonomousResourceUnavailable):
+        host.admit(None)
 
 
-def test_ancestors_are_clean_only_without_oomd(host):
-    """The daemon's state, not the ancestor's marking, is what makes it safe.
+@pytest.mark.parametrize("owner,name", [
+    ("system", "-.slice"), ("system", "user.slice"),
+    ("system", "user-1000.slice"), ("system", "user@1000.service"), ("user", "-.slice"),
+])
+def test_omitted_ancestor_never_means_clean(host, owner, name):
+    del (host.system_units if owner == "system" else host.units)[name]
+    with pytest.raises(ar.AutonomousResourceUnavailable, match="was not read"):
+        host.admit(None)
 
-    This is the positive control for the refusal above: the same ancestors pass with
-    the daemon stopped, so the refusal comes from the daemon and not from the shape of
-    the fixture.
-    """
-    report = host.admit(None)
-    assert report["oomd_active"] is False
-    assert report["oomd_kill_candidates"], "the readings are still reported"
-    assert host.admit(host.add_process(6000, AGGREGATE))["worker_slot_occupied"] is False
+
+@pytest.mark.parametrize("changes", [
+    {"oomd_active": None}, {"oomd_active": "inactive"}, {"observed_at": None},
+    {"observed_at": float("-inf")}, {"oomd_active": True, "oomd_dump": None},
+    {"system_units": {}},
+])
+def test_snapshot_defaults_and_stale_evidence_fail_closed(host, changes):
+    with pytest.raises(ar.AutonomousResourceUnavailable):
+        ar._validate_boundary(replace(host.snapshot(), **changes), pid=None)
+
+
+def test_live_snapshot_does_not_alias_root_units_or_cache_daemon_evidence(host, monkeypatch):
+    calls = []
+
+    def show(names, *, system=False):
+        calls.append((system, tuple(names)))
+        table = host.system_units if system else host.units
+        return {name: dict(table[name]) for name in names}
+
+    monkeypatch.setattr(ar, "_show_units", show)
+    monkeypatch.setattr(ar, "_known_gateway_units", lambda contract: [GATEWAY])
+    monkeypatch.setattr(ar, "_oomd_active", lambda: True)
+    dumps = iter([oomd_dump(pressure=(AGGREGATE,)), oomd_dump(pressure=(MANAGER,))])
+    monkeypatch.setattr(ar, "_oomd_dump", lambda: next(dumps))
+    snapshot = ar._live_snapshot()
+    assert snapshot.units["-.slice"]["ControlGroup"] == MANAGER
+    assert snapshot.system_units["-.slice"]["ControlGroup"] == "/"
+    assert (True, tuple(ar._ancestor_unit_names(MANAGER))) in calls
+    assert ar._validate_boundary(
+        replace(snapshot, proc_root=host.proc, cgroup_root=host.root), pid=None,
+    )["oomd_targets"]["pressure"] == [AGGREGATE]
+    with pytest.raises(ar.AutonomousResourceUnavailable, match="shared failure domain"):
+        ar._validate_boundary(
+            replace(ar._live_snapshot(), proc_root=host.proc, cgroup_root=host.root), pid=None,
+        )
+
+
+@pytest.mark.parametrize("text", [
+    "", "Swap Monitored CGroups:\nMemory Pressure Monitored CGroups:\n",
+    oomd_dump().replace("Memory Pressure Monitored CGroups:\n", ""),
+    oomd_dump(pressure=(AGGREGATE,))[:-1],
+    oomd_dump(pressure=(AGGREGATE,)).replace("\t\tLast Pgscan: 0\n", ""),
+    oomd_dump(pressure=(AGGREGATE,)).replace("Memory Low: 0B", "Unknown: 0B"),
+    oomd_dump(swap=(AGGREGATE,)).replace("\t\tSwap Usage: 0B\n", ""),
+    oomd_dump(pressure=("/bad/../path",)), oomd_dump(swap=("relative",)),
+    oomd_dump(pressure=(AGGREGATE, AGGREGATE)),
+    oomd_dump() + "... truncated ...\n",
+    oomd_dump() + "x" * ar.OOMD_DUMP_MAX_BYTES + "\n",
+])
+def test_partial_malformed_or_unknown_dump_is_not_empty_evidence(text):
+    with pytest.raises(ar.AutonomousResourceUnavailable):
+        ar._parse_oomd_dump(text)
+
+
+@pytest.mark.parametrize("path", ["/", AGGREGATE])
+def test_complete_root_and_nonroot_record_forms(path):
+    assert ar._parse_oomd_dump(oomd_dump(pressure=(path,), swap=(path,))) == {
+        "pressure": [path], "swap": [path],
+    }
+
+
+@pytest.mark.parametrize("operation", ["show", "enumerate", "daemon"])
+def test_failed_systemctl_cannot_use_partial_stdout(monkeypatch, operation):
+    monkeypatch.setattr(ar.subprocess, "run", lambda *args, **kwargs:
+                        subprocess.CompletedProcess([], 1, "LoadState=loaded\nActiveState=inactive\n", "error"))
+    with pytest.raises(ar.AutonomousResourceUnavailable):
+        if operation == "show":
+            ar._show_units(["-.slice"], system=True)
+        elif operation == "enumerate":
+            ar._known_gateway_units(ar.live_contract())
+        else:
+            ar._oomd_active()
+
+
+@pytest.mark.parametrize("changes,accepted", [
+    ({}, True), ({"ActiveState": "inactive", "SubState": "dead"}, False),
+    ({"ActiveState": "unknown"}, None), ({"ActiveState": "failed"}, None),
+    ({"SubState": "start"}, None), ({"LoadState": "not-found"}, None),
+    ({"NeedDaemonReload": "yes"}, None), ({"Id": ""}, None),
+])
+def test_daemon_state_must_be_explicit_and_settled(monkeypatch, changes, accepted):
+    unit = {
+        "Id": "systemd-oomd.service", "LoadState": "loaded", "NeedDaemonReload": "no",
+        "ActiveState": "active", "SubState": "running", **changes,
+    }
+    monkeypatch.setattr(ar.subprocess, "run", lambda *args, **kwargs:
+                        subprocess.CompletedProcess([], 0, "\n".join(f"{k}={v}" for k, v in unit.items()), ""))
+    if accepted is None:
+        with pytest.raises(ar.AutonomousResourceUnavailable):
+            ar._oomd_active()
+    else:
+        assert ar._oomd_active() is accepted
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("exitcode,oversize", [(0, False), (1, False), (0, True)])
+def test_dump_capture_requires_successful_complete_bounded_output(monkeypatch, exitcode, oversize):
+    original = subprocess.Popen
+    text = oomd_dump(pressure=(AGGREGATE,))
+
+    def popen(argv, **kwargs):
+        assert argv == ["oomctl", "--no-pager", "dump"]
+        payload = f"'x' * {ar.OOMD_DUMP_MAX_BYTES + 1}" if oversize else repr(text)
+        return original(
+            [sys.executable, "-c", f"import sys;sys.stdout.write({payload});sys.exit({exitcode})"],
+            **kwargs,
+        )
+
+    monkeypatch.setattr(ar.subprocess, "Popen", popen)
+    if exitcode or oversize:
+        with pytest.raises(ar.AutonomousResourceUnavailable):
+            ar._oomd_dump()
+    else:
+        assert ar._oomd_dump() == text
+
+
+@pytest.mark.parametrize("operation", ["show", "enumerate", "daemon", "dump"])
+@pytest.mark.parametrize("error", [OSError("unreachable"), subprocess.TimeoutExpired("query", 15)])
+def test_command_exception_never_becomes_safe_evidence(monkeypatch, operation, error):
+    def failed(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(ar.subprocess, "run", failed)
+    monkeypatch.setattr(ar.subprocess, "Popen", failed)
+    with pytest.raises(ar.AutonomousResourceUnavailable):
+        if operation == "show":
+            ar._show_units(["-.slice"], system=True)
+        elif operation == "enumerate":
+            ar._known_gateway_units(ar.live_contract())
+        elif operation == "daemon":
+            ar._oomd_active()
+        else:
+            ar._oomd_dump()
+
+
+def test_root_queries_are_option_safe_and_manager_specific(monkeypatch):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        assert argv[-2:] == ["--", "-.slice"]
+        return subprocess.CompletedProcess(argv, 0, "Id=-.slice\n", "")
+
+    monkeypatch.setattr(ar.subprocess, "run", run)
+    monkeypatch.setattr(ar, "_user_manager_env", lambda: {})
+    ar._show_units(["-.slice"])
+    ar._show_units(["-.slice"], system=True)
+    assert "--user" in calls[0] and "--user" not in calls[1]
+
+
+def test_daemon_transition_during_snapshot_refuses(host, monkeypatch):
+    monkeypatch.setattr(ar, "_show_units", lambda names, system=False: {
+        name: (host.system_units if system else host.units)[name] for name in names
+    })
+    monkeypatch.setattr(ar, "_known_gateway_units", lambda contract: [GATEWAY])
+    states = iter((False, True))
+    monkeypatch.setattr(ar, "_oomd_active", lambda: next(states))
+    with pytest.raises(ar.AutonomousResourceUnavailable, match="changed state"):
+        ar._live_snapshot()

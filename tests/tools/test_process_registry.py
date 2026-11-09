@@ -2139,6 +2139,29 @@ class TestReaderLoopOrphanedPipe:
 # =========================================================================
 # systemd cgroup isolation for gateway-spawned local executors (#70716)
 # =========================================================================
+@pytest.mark.platforms("not linux")
+def test_nonlinux_foreground_and_background_argv_skip_admission_and_payload(registry, monkeypatch):
+    from types import SimpleNamespace
+    from tools.environments.local import _autonomous_worker_scope
+    import tools.process_registry as pr
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("non-Linux argv construction must not query admission or execute a payload")
+
+    monkeypatch.setattr(pr, "_is_supervised_gateway_process", forbidden)
+    monkeypatch.setattr(pr, "require_autonomous_boundary", forbidden)
+    monkeypatch.setattr(pr, "autonomous_worker_scope_argv", forbidden)
+    monkeypatch.setattr(pr.subprocess, "Popen", forbidden)
+    monkeypatch.setattr(pr, "_find_shell", lambda: "fixture-shell")
+    argv = ["fixture-command"]
+    assert _autonomous_worker_scope(argv, unit_suffix="nonlinux") == (argv, "")
+    session = SimpleNamespace(systemd_unit="")
+    assert registry._scope_argv(session, "echo unchanged", "nonlinux") == [
+        "fixture-shell", "-lic", "set +m; echo unchanged",
+    ]
+    assert session.systemd_unit == ""
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: systemd scopes")
 class TestSystemdCgroupIsolation:
     """Verify spawn_local wraps the worker in ``systemd-run --user --scope``
@@ -2257,52 +2280,55 @@ class TestSystemdCgroupIsolation:
         # The session must record the unit name so kill_process can stop it.
         assert session.systemd_unit == f"hermes-worker-{session.id}.scope"
 
-    @pytest.mark.parametrize("failure", ["no-boundary", "no-scope-capability"])
-    def test_runs_unscoped_with_a_warning_when_the_host_has_no_boundary(
-        self, registry, monkeypatch, _gateway_identity, caplog, failure,
+    @pytest.mark.platforms("linux")
+    @pytest.mark.parametrize("failure", ["no-boundary", "query-failed", "no-scope-capability"])
+    @pytest.mark.parametrize("mode", ["foreground", "background", "pty"])
+    def test_supervised_admission_refusal_never_runs_unscoped(
+        self, registry, monkeypatch, _gateway_identity, failure, mode, tmp_path,
     ):
-        """A host with no autonomous boundary must not lose its terminal.
-
-        Refusing the command would not contain anything: on such a host the gateway
-        already sits in the interactive slice, so the work is uncontained either way.
-        Run in the gateway's own cgroup, as before this contract, and say so once.
-        """
+        from tools.environments.local import LocalEnvironment
         import tools.process_registry as pr
 
         fake_popen, captured = self._fake_popen_capture()
-
-        monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
-        monkeypatch.setattr("tools.process_registry._gateway_scope_missing_warned", False)
+        monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: True)
         monkeypatch.setattr(
-            "gateway.restart.is_gateway_supervisor_process",
-            lambda environ=None: True,
+            registry, "_spawn_local_pty",
+            lambda session, command, env: registry._scope_argv(session, command, session.id),
         )
-        if failure == "no-boundary":
-            def _unavailable(**_kwargs):
-                raise pr.AutonomousResourceUnavailable(
-                    "autonomous resource boundary unavailable: autonomous aggregate: "
-                    "not installed"
-                )
-
-            monkeypatch.setattr(pr, "require_autonomous_boundary", _unavailable)
+        if failure == "no-scope-capability":
+            monkeypatch.setattr(pr, "_systemd_run_user_scope_available", lambda: False)
         else:
-            monkeypatch.setattr(
-                "tools.process_registry._systemd_run_user_scope_available", lambda: False,
-            )
+            def unavailable(**_kwargs):
+                raise pr.AutonomousResourceUnavailable(
+                    "systemctl query failed" if failure == "query-failed" else "boundary not installed"
+                )
+            monkeypatch.setattr(pr, "require_autonomous_boundary", unavailable)
 
         with (
             patch("subprocess.Popen", side_effect=fake_popen),
             patch("threading.Thread", return_value=MagicMock()),
             patch.object(registry, "_write_checkpoint"),
-            caplog.at_level("WARNING", logger=pr.logger.name),
+            patch.object(LocalEnvironment, "init_session"),
+            patch.object(pr, "require_autonomous_boundary", wraps=pr.require_autonomous_boundary) as admit,
+            pytest.raises(pr.AutonomousResourceUnavailable),
         ):
-            for _ in range(2):
-                registry.spawn_local("echo hello", cwd="/tmp")
+            if mode == "foreground":
+                LocalEnvironment(cwd=str(tmp_path))._run_bash("echo hello")
+            else:
+                registry.spawn_local("echo hello", cwd=str(tmp_path), use_pty=mode == "pty")
+        assert captured == {}, "admission refusal must never reach a payload Popen"
+        assert admit.call_count == 1, "PTY admission refusal must not retry via pipe fallback"
 
-        assert captured["argv"] == ["/bin/bash", "-lic", "set +m; echo hello"], captured["argv"]
-        assert captured["start_new_session"] is True
-        warnings = [r for r in caplog.records if "no autonomous memory boundary" in r.getMessage()]
-        assert len(warnings) == 1, [r.getMessage() for r in caplog.records]
+    @pytest.mark.platforms("linux")
+    def test_interactive_foreground_skips_autonomous_admission(self, monkeypatch):
+        from tools.environments.local import _autonomous_worker_scope
+        import tools.process_registry as pr
+
+        monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: False)
+        monkeypatch.setattr(pr, "require_autonomous_boundary",
+                            lambda: pytest.fail("interactive command consulted autonomous admission"))
+        argv = ["/bin/true"]
+        assert _autonomous_worker_scope(argv, unit_suffix="interactive") == (argv, "")
 
     def test_a_busy_slot_still_refuses(self, registry, monkeypatch, _gateway_identity):
         """With the boundary PRESENT, a taken slot is a real hold: never run unscoped."""

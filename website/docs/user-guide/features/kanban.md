@@ -388,6 +388,28 @@ scopes. The two-worker ceiling is shared by Kanban, cron, and background
 workers, not two slots per board. A third launch is refused by the native
 manager even if two dispatchers race past their read-only precheck.
 
+Admission also proves the shared OOM boundary. It reads the system manager's
+`-.slice` (`/`) and every ancestor through `user@UID.service`, separately from
+the user manager's `-.slice` at that same user-manager cgroup. All identities,
+loaded state, reload state and pressure/swap properties must be known. With an
+active daemon, any shared `kill` marking refuses before target propagation.
+With a proven inactive daemon, kill markings are reported without refusing;
+complete fresh manager evidence is still required and unknown state refuses.
+`auto` alone is not proof: when `systemd-oomd` is active, a fresh, complete,
+successful `oomctl --no-pager dump` must exclude every shared ancestor from
+both pressure and swap monitoring. Autonomous descendants and unrelated
+sibling targets are allowed. Unknown daemon state, failed reads, missing/stale
+evidence or an unrecognised/truncated dump refuse; reports retain the evidence.
+The `oomctl` subprocess receives only `PATH` and fixed locale/color settings,
+not the agent's credentials or profile environment.
+
+This intentionally removes the former unscoped fallback for supervised
+top-level foreground/background tools. Admission and scope failures propagate
+instead of running in the gateway cgroup. Interactive, already-admitted worker
+and non-Linux execution remain unchanged. Source tests do not establish live
+host readiness: installation and effective-target proof require separate
+operator approval.
+
 For a two-profile Kanban trial, keep `kanban.max_in_progress: 2` and
 `kanban.max_in_progress_per_profile: 1`, both across boards in the shared Kanban
 root, not per board. Configure the same limits in every dispatcher's launch
