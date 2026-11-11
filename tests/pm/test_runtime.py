@@ -102,13 +102,14 @@ def test_cold_worker_bootstrap_reuses_the_requests_cache(tmp_path, monkeypatch):
 
 
 @pytest.mark.platforms("macos", "windows")
-def test_sealed_worker_command_uses_only_its_recorded_site(tmp_path, monkeypatch):
+@pytest.mark.parametrize("read_only", [False, True])
+def test_sealed_worker_command_uses_only_its_recorded_site(tmp_path, monkeypatch, read_only):
     from pm import paths
     from pm.runtime import runtime_command
 
     repo = tmp_path / "payload" / "hermes-agent"
     repo.mkdir(parents=True)
-    (repo.parent / "manifest.json").write_text('{"repo":"hermes-agent"}')
+    (repo.parent / "manifest.json").write_text('{"repo":"hermes-agent","venv":"venv"}', encoding="utf-8")
     runtime = repo.parent / "pm-runtime"
     site = runtime / "site"
     site.mkdir(parents=True)
@@ -130,7 +131,7 @@ def test_sealed_worker_command_uses_only_its_recorded_site(tmp_path, monkeypatch
     script = repo / "probe.py"
     script.write_text("import sys,json; print(json.dumps(sys.path))")
     monkeypatch.setattr(paths, "repo_root", lambda: repo)
-    command = runtime_command(script)
+    command = runtime_command(script, read_only=read_only)
     result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     entries = json.loads(result.stdout)
@@ -193,3 +194,65 @@ def test_one_store_through_symlinked_homes_keeps_one_pm_runtime(tmp_path, monkey
     for tools in (home / "tools", task / "tools", real, home / "tools"):
         assert launch(tools) == current
     assert len(staged) == 1
+
+
+@pytest.mark.parametrize("state", ["current", "missing", "stale", "escaped"])
+def test_read_only_runtime_never_locks_leases_or_prepares(tmp_path, monkeypatch, state):
+    from pm import runtime
+    from pm.package import InstallError
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname = 'fixture'\n", encoding="utf-8")
+    (project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    root = tmp_path / "pm-runtime"
+    environment = root / "generations" / "prepared"
+    if state != "missing":
+        environment.mkdir(parents=True)
+        (environment / "pm-runtime.json").write_text("{}", encoding="utf-8")
+        (root / "selected.json").write_text(json.dumps({
+            "inputs": "stale" if state == "stale" else runtime._inputs(project, Path(sys.executable)),
+            "generation": "../foreign" if state == "escaped" else "generations/prepared",
+        }), encoding="utf-8")
+    def forbidden(*args, **kwargs):
+        pytest.fail("passive PM selection acquired or changed runtime state")
+    monkeypatch.setattr("pm.filesystem.lock_fd", forbidden)
+    monkeypatch.setattr("pm.runtime_stage.stage_runtime", forbidden)
+    monkeypatch.setattr(runtime, "_hold_for_children", forbidden)
+    monkeypatch.setattr(runtime, "_validate", lambda python, env: "")
+    def snapshot():
+        return {p.relative_to(tmp_path): (p.stat().st_mode, p.stat().st_mtime_ns,
+                                         p.read_bytes() if p.is_file() else None)
+                for p in tmp_path.rglob("*")}
+    before = snapshot()
+    if state == "current":
+        assert runtime.prepare_runtime(Path("unused"), Path(sys.executable), root,
+                                       project=project, read_only=True) == runtime._python(environment)
+    else:
+        with pytest.raises(InstallError):
+            runtime.prepare_runtime(Path("unused"), Path(sys.executable), root,
+                                    project=project, read_only=True)
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("manifest", ["{", '{"repo":"another-tree","venv":"venv"}'])
+def test_read_only_resident_selection_refuses_unbound_manifests(tmp_path, monkeypatch, manifest):
+    from pm import runtime
+    from pm.package import InstallError
+    repo = tmp_path / "payload/hermes-agent"
+    repo.mkdir(parents=True)
+    (repo.parent / "manifest.json").write_text(manifest, encoding="utf-8")
+    manager = repo.parent / "pm-runtime"
+    (manager / "site").mkdir(parents=True)
+    (manager / "python").touch()
+    (manager / "pm-runtime.json").write_text(
+        '{"python":"python","sitePackages":"site"}', encoding="utf-8")
+    monkeypatch.setattr("pm.paths.repo_root", lambda: repo)
+    monkeypatch.setattr(runtime, "is_runtime", lambda: True)
+    monkeypatch.setattr("pm._uv._toolchain", lambda **kw: pytest.fail("invalid payload fell back to tools"))
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.rglob("*") if p.is_file()}
+    with pytest.raises(InstallError, match="invalid or mismatched payload manifest"):
+        runtime.runtime_command(repo / "pm/worker.py", read_only=True)
+    with pytest.raises(InstallError, match="invalid or mismatched payload manifest"):
+        runtime.runtime_python(read_only=True)
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.rglob("*") if p.is_file()} == before

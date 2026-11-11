@@ -8,7 +8,6 @@ import os
 import shutil
 from pathlib import Path
 from tools import tool_backend_helpers
-from tools.environments.docker import docker_runtime_name, find_docker
 from hermes_cli import nous_subscription
 
 logger = logging.getLogger("hermes_cli.setup")
@@ -131,6 +130,8 @@ def _setup_backend_local(config: dict) -> None:
 
 
 def _setup_backend_docker(config: dict) -> None:
+    from tools.environments.docker import docker_runtime_name, find_docker
+
     _setup.print_success("Terminal backend: Docker / Podman")
     docker_exe = find_docker()
     _report_binary(docker_exe, "Docker or Podman not found in PATH!",

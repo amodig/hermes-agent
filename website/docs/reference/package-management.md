@@ -500,7 +500,7 @@ Use the public `pm` module for Python dependency work:
 | `pm.ensure_environment(name, requirements, explicit=True)` | Prepare and select an isolated dependency generation. Return its Python path. |
 | `pm.ensure_python_tool(name, requirements, executable, explicit=True)` | Prepare an isolated tool and return its executable path. |
 | `pm.environment_python(name)` / `pm.python_tool(name, executable)` | Read selected paths without installing anything. |
-| `pm.venv_is_current()` | Ask a ready PM worker whether application dependencies are current. Return false if the manager runtime is unavailable. |
+| `pm.venv_is_current()` | Ask a ready PM worker whether application dependencies are current, without preparing, locking or leasing a generation. Return false if the manager is unavailable or its selection changes during the query. |
 
 `pm.stage_manager_runtime(...)` is the bootstrap exception. It stages PM's own
 locked runtime through the direct private engine because that runtime cannot
@@ -517,6 +517,47 @@ invoking Python. These builds are not an interpreter bootstrap. They do not modi
 imports or replace its selected environment. Nix's declarative uv2nix builds
 remain Nix-owned. Package-manager commands for unrelated projects or agent
 sandboxes do not manage Hermes itself.
+
+### Passive native inspection
+
+Deployment readers use `hermes_cli.inspection`, not the normal CLI/bootstrap.
+With `runtime` set to the exact installation root and `python` to its already
+committed application interpreter:
+
+```bash
+"$python" -I -B -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from hermes_cli.inspection import main; raise SystemExit(main())' \
+  "$runtime" --root "$runtime" --launcher "$runtime/.hermes/bin/hermes" \
+  --home "$HOME/.hermes/profiles/cto" --profile cto \
+  config-get --key kanban.max_in_progress
+```
+
+The bounded operations are `capabilities`, `config-get`, `profile-exists`,
+`memory-status` and user-systemd `gateway-definition`. Responses are JSON bound to
+the runtime, launcher, committed Python prefix and existing profile home.
+Configuration retains native managed overlays, profile environment expansion and
+the CLI's secret masking, without discovering the unrelated inference-provider
+wizard catalog. Capabilities and profile-existence reads do not load config.
+Memory status separates local availability from authenticated backend health;
+providers must expose a bounded read-only `health_check()` returning `reachable`,
+`authenticated`, `healthy`, `search_degraded` and `extraction_degraded`. Degradation
+is not success; unknown component state is null. Gateway definition returns only
+`service` and boolean `current`, never active state. The trusted deployment helper
+validates this binding, then observes the host user manager separately using only
+`/usr/bin/systemctl --user show <service> --property=Id --property=LoadState --property=ActiveState`.
+It validates all three properties before composing gateway status; native code
+never queries the host bus or leaves its read-only PID namespace.
+
+Missing, stale, changing or recovery-pending installations refuse. Inspection
+does not provision dependencies, initialize homes, back up config, publish
+launchers, acquire generation leases or repair state. Linux `/usr/bin/bwrap` is
+required: all filesystem mounts are read-only, capabilities are dropped, further
+user namespaces are disabled, and network access remains available for health.
+The entrypoint checks kernel mount/process state rather than trusting a marker;
+unsupported or incomplete isolation refuses. Python audit hooks additionally
+reject known mutation attempts, including swallowed ones; they are tripwires,
+not the filesystem boundary. This supports trusted provider health checks, not
+arbitrary hostile plugin execution. Without leases, a disappearing selection is
+a refusal, not permission to recreate it. Normal CLI and provisioning are unchanged.
 
 ## Commands
 

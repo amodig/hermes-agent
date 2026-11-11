@@ -67,6 +67,8 @@ def _worker_command(spec, arguments, worker: Path, environment: dict) -> list[st
             raise _refuse_cold_runtime(cold, arguments) from None
         environment["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
         return command
+    if spec is OPERATIONS["venv_is_current"]:
+        return runtime_command(worker, bootstrap=False, cache=cache, read_only=True)
     if spec.bootstrap == "never":
         return runtime_command(worker, bootstrap=False, cache=cache)
     return runtime_command(worker, cache=cache)
@@ -175,6 +177,9 @@ def _request(operation, arguments, *, callbacks=None, pause_event=None, project_
                 raise callback_error
             if "error" in response:
                 _raise_worker_error(response["error"])
+            if spec is OPERATIONS["venv_is_current"] and _worker_command(spec, arguments, worker, environment) != command:
+                raise InstallError("pm-runtime", "read-only checker selection changed during the query",
+                                   "retry inspection after the installation settles")
             return response["result"]
         finally:
             stopped.set()
@@ -367,14 +372,16 @@ def ensure_python_tool(
 def venv_is_current(*, extras: list[str] | None = None, plugins: Members | Candidates | None = None,
                     project_root: Path | None = None) -> bool:
     """Check through a ready PM, never bootstrap dependencies for a probe."""
-    if is_runtime() and (project_root is None or Path(project_root).resolve() == paths.repo_root().resolve()):
-        from pm.install import venv_is_current as direct
-        return direct(extras=extras, plugins=plugins, project_root=project_root)
     try:
+        if is_runtime() and (project_root is None or Path(project_root).resolve() == paths.repo_root().resolve()):
+            from pm.install import venv_is_current as direct
+            return direct(extras=extras, plugins=plugins, project_root=project_root)
         return bool(_request("venv_is_current", {"extras": extras, "plugins": plugin_inputs.encode(plugins)},
                              project_root=project_root))
+    except (OSError, subprocess.SubprocessError):
+        return False  # A non-leased checker can disappear between selection and exec/read.
     except InstallError as exc:
-        if exc.package == "pm-runtime":
+        if exc.package in ("pm-runtime", "pm"):
             return False  # Without its checker, currency cannot be established.
         raise
 

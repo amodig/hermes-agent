@@ -67,7 +67,9 @@ def main():
     from pm.registry import load_package_definitions
     from pm.runtime import lease_current_runtime
     from pm.worker_operations import OPERATIONS
-    lease_current_runtime()
+    operation = request["operation"]
+    if operation != "venv_is_current":
+        lease_current_runtime()
     context = request["context"]
     paths.repo_root = lambda: Path(context["repo"])
     paths.lockfile_path = lambda: Path(context["lockfile"])
@@ -96,8 +98,8 @@ def main():
     with receipt.worker_context(request.get("update_id")):
         try:
             load_package_definitions(request.get("packages", []))
-            operation = request["operation"]
-            implementation = OPERATIONS[operation].resolve(operation)
+            spec = OPERATIONS[operation]
+            implementation = spec.resolve(operation)
             arguments = request["arguments"]
             if request["operation"] in ("sync_venv", "venv_is_current"):
                 arguments["plugins"] = plugin_inputs.decode(arguments.get("plugins"))

@@ -87,7 +87,9 @@ def _rmtree_force(path: str) -> None:
     shutil.rmtree(path, onerror=_chmod_retry)
 
 def _runner_scratch_root() -> str:
-    """Per-run temp roots live on DISK, never the system temp dir: a full-suite run writes
+    """Use explicit TMPDIR when supplied; otherwise keep the disk-backed default.
+
+    Per-run temp roots live on DISK, never the system temp dir: a full-suite run writes
     gigabytes of tmp_path fixtures and /tmp is RAM-backed tmpfs on many Linux hosts. /var/tmp is
     the FHS disk-backed temp root and is used because the alternatives fail tests that assume
     the root's shape: under the Hermes home conftest relocates the basetemp; under a dot-dir
@@ -100,7 +102,9 @@ def _runner_scratch_root() -> str:
     back that does not need root. Keying by uid means no run is blocked by another's leftovers.
     """
     name = "hermes-pytest" + (f"-{os.getuid()}" if hasattr(os, "getuid") else "")
-    if os.name == "nt" or not os.path.isdir("/var/tmp"):  # no-tmp: ok — probing the disk-backed FHS root
+    if os.environ.get("TMPDIR"):
+        root = os.path.join(os.environ["TMPDIR"], name)
+    elif os.name == "nt" or not os.path.isdir("/var/tmp"):  # no-tmp: ok — probing the disk-backed FHS root
         root = os.path.join(tempfile.gettempdir(), name)
     else:
         root = f"/var/tmp/{name}"  # no-tmp: ok — /var/tmp is disk-backed by FHS, never tmpfs
@@ -517,8 +521,6 @@ def _run_one_file_once(
     file_timeout: float,
 ) -> Tuple[Path, int, str, dict[str, int], float]:
     """Single attempt of a per-file pytest subprocess (see _run_one_file)."""
-    cmd = [sys.executable, "-m", "pytest", str(file), *pytest_args]
-
     # Give this subprocess its own pytest temp root.
     #
     # pytest builds its tmp_path root as <temproot>/pytest-of-<user>/. At the
@@ -534,9 +536,18 @@ def _run_one_file_once(
     # workers it never occurred. At 144 workers it occurs.
     #
     # One root for each subprocess removes the shared directory that the race
-    # needs. The parent deletes the root after the attempt.
+    # needs. The parent deletes the root after the attempt, and ``--basetemp``
+    # below is pytest's own explicit root: it never creates ``pytest-current``,
+    # so the symlink race cannot come back even if two files shared a temproot.
     env = os.environ.copy()
     temproot = tempfile.mkdtemp(prefix="r-", dir=_runner_scratch_root())
+    # ``p`` keeps the path short (AF_UNIX sun_path) and stays a child of this
+    # attempt's root. It precedes the caller's passthrough so an explicitly
+    # supplied --basetemp still wins: pytest's argparse keeps the last value.
+    cmd = [
+        sys.executable, "-m", "pytest", str(file),
+        f"--basetemp={os.path.join(temproot, 'p')}", *pytest_args,
+    ]
     env["PYTEST_DEBUG_TEMPROOT"] = temproot
     # Every tempfile.* call inside the test process lands in the same per-run root, so the
     # parent's cleanup of ``temproot`` removes them too instead of leaving them in /tmp.

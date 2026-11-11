@@ -39,6 +39,7 @@ from hermes_cli import managed_scope
 from hermes_cli.default_soul import DEFAULT_SOUL_MD, is_legacy_template_soul
 from hermes_cli.secret_prompt import masked_secret_prompt
 from hermes_cli.env_loader import _sanitize_env_lines
+from hermes_cli.config_inspection import _INSPECTING_CONFIG
 # Managed-mode, container and HERMES_UID/GID policy live in hermes_constants (import-safe);
 # re-exported here so existing callers/patch targets keep working.
 from hermes_constants import (  # noqa: F401
@@ -2374,7 +2375,8 @@ def _load_config_impl(*, want_deepcopy: bool) -> Dict[str, Any]:
         pass
 
     with _CONFIG_LOCK:
-        ensure_hermes_home()
+        if not _INSPECTING_CONFIG.get():
+            ensure_hermes_home()
         config_path = get_config_path()
         path_key = str(config_path)
 
@@ -2403,9 +2405,12 @@ def _load_config_impl(*, want_deepcopy: bool) -> Dict[str, Any]:
                 # A copy of the file that just parsed is what a FRESH process falls back to when the
                 # next edit breaks the YAML (see _last_known_good_fallback). backup_config() skips
                 # byte-identical repeats and keeps a bounded count, so steady-state loads cost one stat.
-                from hermes_cli.config_backups import backup_config
-                backup_config(config_path, "good")
+                if not _INSPECTING_CONFIG.get():
+                    from hermes_cli.config_backups import backup_config
+                    backup_config(config_path, "good")
             except Exception as e:
+                if _INSPECTING_CONFIG.get():
+                    raise InvalidUserConfigError(f"cannot inspect config: {config_path}") from e
                 lkg_copy = _last_known_good_fallback(config_path, path_key, cache_sig, e)
                 if lkg_copy is not None:
                     return copy.deepcopy(lkg_copy) if want_deepcopy else lkg_copy
@@ -3760,7 +3765,7 @@ def get_config_value(key: str, *, as_json: bool = False, raw: bool = False):
         _exit_invalid(f"Config key not set: {key}")
 
     from agent.redact import _redact_enabled, mask_secret
-    if not raw and _redact_enabled():
+    if _INSPECTING_CONFIG.get() or (not raw and _redact_enabled()):
         if isinstance(value, str):
             if _is_secret_config_key(key) and not _ENV_PLACEHOLDER_RE.match(value):
                 value = mask_secret(value)
@@ -4053,7 +4058,9 @@ def _inject_profile_env_vars() -> None:
         pass
 
 
-_inject_profile_env_vars()
+# Wizard metadata imports provider code; effective config reads do not need it.
+if not _INSPECTING_CONFIG.get():
+    _inject_profile_env_vars()
 
 
 PlatformManifestSource = Literal["all", "bundled", "user"]

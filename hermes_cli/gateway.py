@@ -3137,15 +3137,33 @@ def _stable_service_working_dir() -> str:
 
 def _systemd_watchdog_seconds(hermes_home: str | Path | None = None) -> int:
     """Resolve the managed-overlay-aware watchdog setting for a service home."""
+    from hermes_cli.config_inspection import _INSPECTING_CONFIG
     override_token = reset_home_override = None
     if hermes_home is not None:
         from hermes_constants import (reset_hermes_home_override, set_hermes_home_override)
         override_token = set_hermes_home_override(hermes_home)
         reset_home_override = reset_hermes_home_override
     try:
+        if _INSPECTING_CONFIG.get():
+            # Unit currency needs this scalar, not platform discovery or dependency probes.
+            from gateway.config_loader import bridge_toplevel_keys, read_yaml_layers
+
+            home = get_hermes_home()
+            legacy = home / "gateway.json"
+            data = (json.loads(legacy.read_text(encoding="utf-8-sig")) or {}) if legacy.exists() else {}
+            if not isinstance(data, dict):
+                raise ValueError("cannot inspect legacy gateway configuration")
+            yaml_cfg = read_yaml_layers(home)
+            bridge_toplevel_keys(yaml_cfg, yaml_cfg.get("gateway"), data)
+            value = data.get("systemd_watchdog_seconds")
+            if "systemd_watchdog_seconds" not in data and isinstance(data.get("gateway"), dict):
+                value = data["gateway"].get("systemd_watchdog_seconds")
+            return coerce_systemd_watchdog_seconds(value)
         config = load_gateway_config()
         return coerce_systemd_watchdog_seconds(getattr(config, "systemd_watchdog_seconds", 0))
     except Exception:
+        if _INSPECTING_CONFIG.get():
+            raise
         logger.debug("Could not resolve effective systemd watchdog configuration", exc_info=True)
         return 0
     finally:

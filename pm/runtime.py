@@ -58,11 +58,19 @@ def is_runtime() -> bool:
     return resident is not None and str(resident[1]) in sys.path
 
 
-def _resident_runtime() -> tuple[Path, Path] | None:
+def _resident_runtime(*, read_only: bool = False) -> tuple[Path, Path] | None:
     from pm.paths import repo_root
 
     project = repo_root()
     payload = project.parent if (project.parent / "manifest.json").is_file() else None
+    if read_only and ((project.parent / "manifest.json").exists() or (project.parent / "manifest.json").is_symlink()):
+        from pm.environments import payload_venv
+        try:
+            if payload_venv(project) is None:
+                raise ValueError("payload manifest does not identify this repository")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+            raise InstallError("pm-runtime", "invalid or mismatched payload manifest",
+                               "reinstall this application") from exc
     if payload is not None:
         runtime = payload / "pm-runtime"
     else:
@@ -123,9 +131,24 @@ def _hold_for_children(environment: Path) -> None:
         _HELD[environment] = lease_directory(environment)
 
 
+def _current_runtime(project: Path, python: Path, root: Path, env: dict[str, str]) -> Path | None:
+    try:
+        fact = json.loads((root / "selected.json").read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None
+    if fact.get("inputs") not in (_inputs(project, python), _inputs(project, python, as_spelled=True)):
+        return None
+    environment = root / fact["generation"]
+    if not environment.resolve().is_relative_to(root.resolve()):
+        raise InstallError("pm-runtime", "selected generation escapes its runtime root")
+    if (environment / "pm-runtime.json").is_file() and not _validate(_python(environment), env):
+        return _python(environment)
+    return None
+
+
 def prepare_runtime(uv: Path, python: Path, root: Path, *, offline: bool = False,
                     project: Path | None = None, bootstrap: bool = True,
-                    cache: Path | None = None) -> Path:
+                    cache: Path | None = None, read_only: bool = False) -> Path:
     """Publish a locked PM environment without resolving the application.
 
     Generations are immutable after publication. Failed preparation leaves the
@@ -138,21 +161,20 @@ def prepare_runtime(uv: Path, python: Path, root: Path, *, offline: bool = False
     project = project or Path(__file__).resolve().parent
     identity = _inputs(project, python)
     env = runtime_environment()
+    if read_only:
+        executable = _current_runtime(project, python, root, env)
+        if executable is None:
+            raise InstallError("pm-runtime", "read-only inspection requires a prepared, current PM runtime",
+                               "run `hermes pm install` explicitly before inspection")
+        return executable
     root.mkdir(parents=True, exist_ok=True)
     with (root / ".prepare.lock").open("a+b") as lock:
         lock_fd(lock.fileno(), wait=True)
         selected = root / "selected.json"
-        try:
-            fact = json.loads(selected.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            fact = {}
-        # Records from before canonicalization spell the path as launched; for a
-        # home under a symlink (/home -> /var/home) that is still this interpreter.
-        if fact.get("inputs") in (identity, _inputs(project, python, as_spelled=True)):
-            environment = root / fact["generation"]
-            if (environment / "pm-runtime.json").is_file() and not _validate(_python(environment), env):
-                _hold_for_children(environment)
-                return _python(environment)
+        executable = _current_runtime(project, python, root, env)
+        if executable is not None:
+            _hold_for_children(executable.parent.parent)
+            return executable
         if not bootstrap:
             raise InstallError("pm-runtime", "not installed or outdated and lazy installs are disabled",
                                "run `hermes pm install` to prepare the independent PM runtime")
@@ -213,8 +235,11 @@ def collect_runtime_generations(root: Path) -> list[Path]:
 
 
 
-def runtime_python(*, bootstrap: bool = True, cache: Path | None = None) -> Path:
+def runtime_python(*, bootstrap: bool = True, cache: Path | None = None, read_only: bool = False) -> Path:
     """Resolve PM without selecting, repairing, or importing the app environment."""
+    if read_only:
+        bootstrap = False
+        _resident_runtime(read_only=True)
     if is_runtime():
         return Path(sys.executable)
     from pm.environments import install_state_dir
@@ -222,7 +247,7 @@ def runtime_python(*, bootstrap: bool = True, cache: Path | None = None) -> Path
     from pm.paths import repo_root
 
     project = repo_root()
-    resident = _resident_runtime()
+    resident = _resident_runtime(read_only=read_only)
     if resident is not None:
         return resident[0]
     tools = _toolchain(realize=False)
@@ -250,15 +275,15 @@ def runtime_python(*, bootstrap: bool = True, cache: Path | None = None) -> Path
         raise InstallError("pm-runtime", "pinned uv and Python are unavailable")
     uv, python = tools
     return prepare_runtime(uv, python, install_state_dir(project) / "pm-runtime",
-                           bootstrap=bootstrap, cache=cache)
+                           bootstrap=bootstrap, cache=cache, read_only=read_only)
 
 
 def runtime_command(script: Path, args: tuple[str, ...] | list[str] = (), *,
-                    bootstrap: bool = True, cache: Path | None = None) -> list[str]:
+                    bootstrap: bool = True, cache: Path | None = None, read_only: bool = False) -> list[str]:
     """One launch contract for mutable venvs and resident signed payloads."""
-    resident = _resident_runtime()
+    resident = _resident_runtime(read_only=read_only)
     if resident is None:
-        python = runtime_python(bootstrap=bootstrap, cache=cache)
+        python = runtime_python(bootstrap=bootstrap, cache=cache, read_only=read_only)
         return [str(python), "-I", "-B", str(script), *args]
     python, site = resident
     launcher = (

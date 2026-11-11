@@ -536,6 +536,7 @@ def test_scratch_root_is_per_user(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.syspath_prepend(str(scripts_dir))
     runner = importlib.import_module("run_tests_parallel")
 
+    monkeypatch.delenv("TMPDIR", raising=False)
     # Exercise the non-/var/tmp arm so the probe never mints roots in the real shared dir.
     # (Narrow: on 3.14 ``Path.is_dir()`` itself goes through ``os.path.isdir``.)
     monkeypatch.setattr(runner.tempfile, "gettempdir", lambda: str(tmp_path))
@@ -551,6 +552,64 @@ def test_scratch_root_is_per_user(tmp_path: Path, monkeypatch) -> None:
     assert mine != theirs
     assert mine.is_dir() and theirs.is_dir()
     assert mine.parent == tmp_path and theirs.parent == tmp_path
+
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    monkeypatch.setenv("TMPDIR", str(private))
+    monkeypatch.setattr(runner.os.path, "isdir",
+                        lambda path: True if str(path) == "/var/tmp" else real_isdir(path))
+    assert Path(runner._runner_scratch_root()).parent == private
+
+
+def test_each_file_pytest_gets_its_own_short_basetemp(tmp_path: Path, monkeypatch) -> None:
+    """Every per-file pytest gets a unique --basetemp, a short child of its own root.
+
+    One shared root let two processes race on pytest's ``pytest-current``
+    symlink; an explicit per-file ``--basetemp`` has no symlink to race on.
+    """
+    import importlib
+
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts_dir))
+    runner = importlib.import_module("run_tests_parallel")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(runner, "_runner_scratch_root", lambda: str(scratch))
+
+    class FakeProc:
+        pid = 123
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return "", None
+
+        def kill(self):
+            pass
+
+    spawned = []
+    monkeypatch.setattr(
+        runner.subprocess, "Popen",
+        lambda cmd, **kwargs: spawned.append((cmd, kwargs["env"])) or FakeProc(),
+    )
+    monkeypatch.setattr(runner, "_kill_tree", lambda *args, **kwargs: None)
+
+    explicit = f"--basetemp={tmp_path / 'explicit'}"
+    for name in ("test_a.py", "test_b.py"):
+        runner._run_one_file_once(
+            tmp_path / name, ["-q", explicit], tmp_path, 30.0
+        )
+
+    basetemps = []
+    for cmd, env in spawned:
+        ours = [a for a in cmd if a.startswith("--basetemp=") and a != explicit]
+        assert len(ours) == 1, cmd
+        assert cmd.index(ours[0]) < cmd.index(explicit), cmd
+        basetemp = Path(ours[0].split("=", 1)[1])
+        assert basetemp.parent == Path(env["PYTEST_DEBUG_TEMPROOT"])
+        assert basetemp.name == "p"
+        basetemps.append(basetemp)
+
+    assert basetemps[0] != basetemps[1]
 
 
 def test_off_host_note_names_platforms_specs_that_exclude_this_host(tmp_path: Path) -> None:

@@ -70,6 +70,40 @@ def _current_environment(tmp_path, monkeypatch, members):
     return repo
 
 
+@pytest.mark.parametrize("operation", ["ensure", "venv_is_current"])
+def test_worker_leases_before_context_and_package_loading(client, tmp_path, monkeypatch, isolated_python, operation):
+    repo = _current_environment(tmp_path, monkeypatch, [])
+    worker = Path(client.__file__).with_name("worker.py")
+    code = f"""
+import runpy, sys
+from pathlib import Path
+sys.path.insert(0, {str(worker.parent.parent)!r})
+from pm import paths, runtime, registry
+initial_root = paths.repo_root()
+events = []
+original_lease = runtime.lease_current_runtime
+def lease():
+    assert paths.repo_root() == initial_root, 'lease followed context rebinding'
+    events.append('lease')
+    original_lease()
+runtime.lease_current_runtime = lease
+original_load = registry.load_package_definitions
+def load(packages):
+    assert events == {[] if operation == 'venv_is_current' else ['lease']!r}, 'lease ordering changed'
+    assert paths.repo_root() == Path({str(repo)!r})
+    return original_load(packages)
+registry.load_package_definitions = load
+runpy.run_path({str(worker)!r}, run_name='__main__')
+"""
+    monkeypatch.setattr(client, "runtime_command",
+                        lambda *a, **kw: [str(isolated_python), "-I", "-B", "-c", code])
+    if operation == "venv_is_current":
+        assert client.venv_is_current(project_root=repo, plugins=Members([]))
+    else:
+        with pytest.raises(InstallError, match="not in the lockfile"):
+            client.ensure("node", explicit=True)
+
+
 @pytest.mark.parametrize("member_shape", ["paths", "sources"])
 @pytest.mark.parametrize("route", ["worker", "direct", "foreign-runtime"])
 def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, monkeypatch, isolated_python,
@@ -98,8 +132,8 @@ def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, m
     root_args = {"project_root": repo} if route != "worker" else {}
     acquisitions = []
 
-    def ready_runtime(*, bootstrap, cache):
-        assert bootstrap is False, "currency probe attempted to bootstrap PM"
+    def ready_runtime(*, bootstrap, cache, read_only):
+        assert bootstrap is False and read_only is True, "currency probe attempted to acquire PM"
         acquisitions.append(bootstrap)
         return isolated_python
 
@@ -159,6 +193,55 @@ def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, m
     with pytest.raises(ValueError, match="invalid recorded dependency state"):
         client.venv_is_current(extras=[], plugins=Members(members), **root_args)
     assert snapshot() == malformed
+
+
+def test_currency_worker_never_takes_a_generation_lease(client, tmp_path, monkeypatch, isolated_python, capfd):
+    repo = _current_environment(tmp_path, monkeypatch, [])
+    source = Path(__file__).resolve().parents[2]
+    script = (
+        f"import sys, runpy; sys.path.insert(0, {str(source)!r}); "
+        "import pm.runtime; "
+        "pm.runtime.lease_current_runtime = lambda: (_ for _ in ()).throw(RuntimeError('forbidden lease')); "
+        f"runpy.run_path({str(source / 'pm/worker.py')!r}, run_name='__main__')"
+    )
+    monkeypatch.setattr(client, "runtime_command",
+                        lambda *a, **kw: [str(isolated_python), "-I", "-B", "-c", script])
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.rglob("*") if p.is_file()}
+    assert client.venv_is_current(project_root=repo, plugins=Members([]))
+    assert "forbidden lease" not in capfd.readouterr().err
+    # Staging also forbids bootstrap, but still needs the ordinary worker lease.
+    with pytest.raises(InstallError, match="worker exited without a result") as caught:
+        client.stage_tools([], source_store=tmp_path / "source", out=tmp_path / "out", target="any")
+    assert caught.value.package == "pm"
+    assert "RuntimeError: forbidden lease" in capfd.readouterr().err
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("changed", ["reselected", "disappeared"])
+def test_currency_query_refuses_a_changed_checker(client, tmp_path, monkeypatch, isolated_python, changed):
+    repo = _current_environment(tmp_path, monkeypatch, [])
+    selections = 0
+    def select(**kwargs):
+        nonlocal selections
+        selections += 1
+        if selections == 1:
+            return isolated_python
+        if changed == "disappeared":
+            raise InstallError("pm-runtime", "selected checker disappeared")
+        return Path(sys.executable)
+    monkeypatch.setattr("pm.runtime.runtime_python", select)
+    assert not client.venv_is_current(project_root=repo, plugins=Members([]))
+    assert selections == 2
+
+
+@pytest.mark.parametrize("failure", [
+    FileNotFoundError("checker disappeared before exec"),
+    InstallError("pm", "worker exited without a result"),
+    InstallError("pm", "worker exited unsuccessfully"),
+])
+def test_currency_query_refuses_disappearing_process(client, monkeypatch, failure):
+    monkeypatch.setattr(client, "_request", lambda *a, **kw: (_ for _ in ()).throw(failure))
+    assert client.venv_is_current() is False
 
 
 def _assert_worker_holds_lock(repo):
