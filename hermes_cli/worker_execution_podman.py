@@ -288,7 +288,7 @@ class Engine:
             encoding="utf-8",
         )
         (self.config / "registries.conf").write_text(
-            "[registries.insecure]\nregistries = []\n", encoding="utf-8",
+            "unqualified-search-registries = []\n", encoding="utf-8",
         )
         for name in ("containers.conf", "storage.conf", "registries.conf"):
             os.chmod(self.config / name, 0o600)

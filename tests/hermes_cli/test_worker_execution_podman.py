@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import time
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -171,6 +172,14 @@ def test_attest_refuses_any_boundary_drift(tmp_path, overrides):
     spec = _spec(tmp_path)
     with pytest.raises(podman.VerificationFailure):
         _attest(tmp_path, spec, **overrides)
+
+
+def test_engine_registries_config_is_v2_without_unqualified_search(tmp_path):
+    engine = podman.Engine(tmp_path / "run")
+    engine.prepare()
+    config = tomllib.loads((engine.config / "registries.conf").read_text(encoding="utf-8-sig"))
+    assert config["unqualified-search-registries"] == []
+    assert "registries" not in config
 
 
 def test_create_args_are_fixed_and_generated(tmp_path):
