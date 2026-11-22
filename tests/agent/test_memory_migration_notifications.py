@@ -1,6 +1,10 @@
 """A configured memory provider that cannot be recovered at agent start is shown to the user,
 never only logged (#119769): the CLI prints it; other drivers get a warn notice, which a
 messaging-gateway agent (callbacks wired per turn) replays on its first turn."""
+from types import SimpleNamespace
+
+import pytest
+
 from agent.agent_init import _init_memory
 from agent.status_output import StatusOutputMixin
 from hermes_cli import memory_provider_migration as mig
@@ -45,3 +49,27 @@ def test_gateway_start_replays_the_refusal_once_on_first_turn(tmp_path, monkeypa
     agent._replay_startup_warnings()
     assert len(notices) == 1 and notices[0].level == "warn"
     assert "hermes plugins install scout_missing_provider" in notices[0].text
+
+
+@pytest.mark.parametrize("settings, expected", [
+    ({}, 8.0),
+    ({"external_prefetch_timeout": 25}, 25.0),
+    *[({"external_prefetch_timeout": bad}, 8.0)
+      for bad in (True, "25", -1, 0, float("nan"), float("inf"), 10**100)],
+])
+def test_external_prefetch_timeout_from_active_config(tmp_path, monkeypatch, settings, expected):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    provider = SimpleNamespace(
+        name="fixture", is_available=lambda: True, initialize=lambda **_: None,
+        get_tool_schemas=list,
+    )
+    monkeypatch.setattr("plugins.memory.load_memory_provider", lambda _: provider)
+    monkeypatch.setattr("agent.agent_init._memory_provider_init_kwargs",
+                        lambda agent, platform: {"session_id": agent.session_id})
+    agent = StartupAgent("cli")
+    agent.session_id = "fixture"
+    _init_memory(agent, {"memory": {
+        "provider": "fixture", "memory_enabled": False, "user_profile_enabled": False, **settings,
+    }}, False, "cli")
+    assert agent._memory_manager.get_provider("fixture") is provider
+    assert agent._memory_manager._external_prefetch_timeout == expected

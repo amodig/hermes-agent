@@ -1326,6 +1326,8 @@ DEFAULT_CONFIG = {
         # "mem0", "holographic", "retaindb", "byterover", or a catalog-installed one ("honcho",
         # "hindsight", "supermemory").
         "provider": "",
+        # Outer wait in seconds for external prefetch; null keeps the runtime default (8s).
+        "external_prefetch_timeout": None,
     },
     # Subagent delegation — override the provider:model used by delegate_task so children run on a
     # cheaper/faster model. Uses the same runtime provider resolution as CLI/gateway startup, so

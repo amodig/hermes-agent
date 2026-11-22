@@ -1376,7 +1376,13 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
             if not is_core_memory_provider(_mem_provider_name):
                 from agent.memory_manager import MemoryManager as _MemoryManager
                 from plugins.memory import load_memory_provider as _load_mem
-                agent._memory_manager = _MemoryManager()
+                timeout = mem_config.get("external_prefetch_timeout")
+                if timeout is not None and not (
+                    type(timeout) in (int, float) and 0 < timeout <= threading.TIMEOUT_MAX
+                ):
+                    _ra().logger.warning("Ignoring invalid memory.external_prefetch_timeout")
+                    timeout = None
+                agent._memory_manager = _MemoryManager(external_prefetch_timeout=timeout)
                 _mp = _load_mem(_mem_provider_name)
                 if _mp is None:
                     # The provider left core for the catalog (or was never installed): fetch it once.
