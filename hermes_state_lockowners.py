@@ -46,16 +46,10 @@ def _describe_range(sidecar: str, start: int, end: int) -> str:
     return f"db bytes {start}-{end}"
 
 
-def parse_proc_locks(text: str, inodes: Dict[Tuple[int, int], str]) -> List[Tuple[int, str, str]]:
-    """``(pid, lock kind, sidecar)`` for every WRITE lock on one of ``inodes``.
-
-    ``inodes`` maps ``(st_dev, st_ino)`` to ``""`` (main file), ``"-wal"`` or ``"-shm"``. Read locks
-    are dropped: they never block a writer in WAL mode. An OFD lock is reported with pid ``-1``
-    (the kernel does not export its owner).
-    """
-    found: List[Tuple[int, str, str]] = []
+def _proc_write_locks(text: str):
+    """Parse both /proc/locks and fdinfo, retaining lock identity but not the display index."""
     for line in text.splitlines():
-        fields = line.split()
+        fields = line.removeprefix("lock:").split()
         # "N: POSIX ADVISORY WRITE <pid> MAJ:MIN:INO <start> <end|EOF>"; a blocked waiter is "N: -> POSIX ...".
         if len(fields) < 8 or fields[1] == "->":
             continue
@@ -71,11 +65,50 @@ def parse_proc_locks(text: str, inodes: Dict[Tuple[int, int], str]) -> List[Tupl
             end = start if end_s == "EOF" else int(end_s)
         except ValueError:
             continue
-        sidecar = inodes.get(key)
-        if sidecar is None:
+        yield key, pid, start, end, fields[1:8]
+
+
+def parse_proc_locks(text: str, inodes: Dict[Tuple[int, int], str]) -> List[Tuple[int, str, str]]:
+    """``(pid, lock kind, sidecar)`` for every WRITE lock on one of ``inodes``.
+
+    ``inodes`` maps ``(st_dev, st_ino)`` to ``""`` (main file), ``"-wal"`` or ``"-shm"``. Read locks
+    are dropped: they never block a writer in WAL mode. An OFD lock is reported with pid ``-1``
+    (the kernel does not export its owner).
+    """
+    return [
+        (pid, _describe_range(inodes[key], start, end), inodes[key])
+        for key, pid, start, end, _ in _proc_write_locks(text)
+        if key in inodes
+    ]
+
+
+def _descriptor_lock_sidecar(lock, inodes):
+    """Btrfs may expose a different st_dev than /proc/locks; prove the exact file and lock."""
+    key, pid, _, _, _ = lock
+    if pid <= 0 or not any(ino == key[1] for _, ino in inodes):
+        return None
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return None
+    for fd in fds:
+        fd_path = f"/proc/{pid}/fd/{fd}"
+        try:
+            st = os.stat(fd_path)
+            identity = (st.st_dev, st.st_ino)
+            sidecar = inodes.get(identity)
+            if sidecar is None or st.st_ino != key[1]:
+                continue
+            with open(f"/proc/{pid}/fdinfo/{fd}", encoding="ascii", errors="replace") as handle:
+                if lock not in _proc_write_locks(handle.read()):
+                    continue
+            # Reject a descriptor closed/reused while its lock evidence was being read.
+            st = os.stat(fd_path)
+            if (st.st_dev, st.st_ino) == identity:
+                return sidecar
+        except OSError:
             continue
-        found.append((pid, _describe_range(sidecar, start, end), sidecar))
-    return found
+    return None
 
 
 def state_db_write_lock_holders(db_path) -> List[str]:
@@ -102,7 +135,15 @@ def state_db_write_lock_holders(db_path) -> List[str]:
                 text = handle.read()
         except OSError:
             return []
-        held.extend(entry for entry in parse_proc_locks(text, inodes) if entry not in held)
+        for lock in _proc_write_locks(text):
+            key, pid, start, end, _ = lock
+            sidecar = inodes.get(key)
+            if sidecar is None:
+                sidecar = _descriptor_lock_sidecar(lock, inodes)
+            if sidecar is not None:
+                entry = (pid, _describe_range(sidecar, start, end), sidecar)
+                if entry not in held:
+                    held.append(entry)
     from hermes_state_holders import describe_holder_pid
 
     lines = []

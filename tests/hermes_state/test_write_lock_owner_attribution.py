@@ -12,6 +12,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -48,6 +49,73 @@ def test_holder_skipped_by_one_proc_locks_pass_is_still_named(tmp_path, monkeypa
     monkeypatch.setattr(hermes_state_lockowners, "open", lambda *a, **k: io.StringIO(next(passes)), raising=False)
     lines = state_db_write_lock_holders(db)
     assert len(lines) == 1 and f"PID {os.getpid()} " in lines[0] and "RESERVED" in lines[0], lines
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("fd_devices, fd_lock, expected", [
+    ((31, 31), "POSIX ADVISORY WRITE 42 00:2a:123 120 120", True),
+    ((32, 32), "POSIX ADVISORY WRITE 42 00:2a:123 120 120", False),
+    ((31, 31), "", False),
+    ((31, 31), "POSIX ADVISORY WRITE 42 00:2a:123 121 121", False),
+    ((31, 31), "POSIX ADVISORY WRITE 43 00:2a:123 120 120", False),
+    ((31, 31), "POSIX ADVISORY READ 42 00:2a:123 120 120", False),
+    ((31, 31), "-> POSIX ADVISORY WRITE 42 00:2a:123 120 120", False),
+    ((31, 31), "OFDLCK ADVISORY WRITE -1 00:2a:123 120 120", False),
+    ((31, 31), None, False),
+    ((31, 32), "POSIX ADVISORY WRITE 42 00:2a:123 120 120", False),
+])
+def test_device_mismatch_requires_exact_descriptor_and_lock_proof(
+    monkeypatch, fd_devices, fd_lock, expected,
+):
+    import hermes_state_holders
+    import hermes_state_lockowners
+
+    db = "/db/state.db"
+    record = "POSIX ADVISORY WRITE 42 00:2a:123 120 120"
+    devices = iter(fd_devices * 3)
+
+    def stat(path):
+        if path == db + "-shm":
+            device = 31
+        elif path == "/proc/42/fd/7":
+            device = next(devices)
+        elif path == "/proc/42/fd/8":
+            device = 32
+        else:
+            raise FileNotFoundError(path)
+        return SimpleNamespace(st_dev=os.makedev(0, device), st_ino=123)
+
+    def listdir(path):
+        assert path == "/proc/42/fd"
+        return ["7", "8"]
+
+    reads = []
+
+    def open_proc(path, **kwargs):
+        reads.append(path)
+        text = {
+            "/proc/locks": f"1: {record}\n"
+                          "2: POSIX ADVISORY READ 43 00:2a:123 120 120\n"
+                          "3: -> POSIX ADVISORY WRITE 44 00:2a:123 120 120\n"
+                          "4: OFDLCK ADVISORY WRITE -1 00:2a:123 120 120\n",
+            "/proc/42/fdinfo/7": None if fd_lock is None else f"pos:\t0\nlock:\t7: {fd_lock}\n",
+            # This PID also locks the same inode number in a different subvolume.
+            "/proc/42/fdinfo/8": f"lock:\t8: {record}\n",
+        }[path]
+        if text is None:
+            raise PermissionError(path)
+        return io.StringIO(text)
+
+    monkeypatch.setattr(hermes_state_lockowners, "os", SimpleNamespace(
+        path=SimpleNamespace(realpath=lambda path: path), fspath=os.fspath,
+        makedev=os.makedev, stat=stat, listdir=listdir,
+    ))
+    monkeypatch.setattr(hermes_state_lockowners, "open", open_proc, raising=False)
+    monkeypatch.setattr(hermes_state_holders, "describe_holder_pid", lambda pid: f"PID {pid}")
+    assert state_db_write_lock_holders(db) == (
+        ["PID 42 holds WAL write lock on state.db-shm"] if expected else []
+    )
+    assert reads.count("/proc/locks") == 3
 
 
 @pytest.mark.platforms("linux")

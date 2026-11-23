@@ -11,10 +11,6 @@
 # entry without provenance is indistinguishable from a test someone disabled.
 # Remove an entry as soon as it stops failing; `--fail-on-stale` enforces that.
 
-# Image-provider catalog drift: the OpenRouter model list in the catalog no
-# longer matches what the provider advertises. Observed on base 439d574, 2026-11-04.
-tests/plugins/image_gen/test_openrouter_compat_provider.py::TestImageApiSurface::test_catalog_models_are_offered_only_by_openrouter
-
 # Intermittent: the test budgets the first serialized replay page plus one byte,
 # but a later event's JSON timestamp can serialize longer, so the page budget is
 # exceeded. Reproduces deterministically with .12 then .123456 timestamps on
