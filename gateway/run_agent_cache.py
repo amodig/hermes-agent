@@ -62,7 +62,11 @@ class GatewayAgentCacheMixin:
                 # Legacy ``checkpoints: true``: a live toggle must still rebuild the cached agent.
                 out[f"{section}.{key}"] = section_val if key == "enabled" else default
             else:
-                out[f"{section}.{key}"] = cfg_get(cfg, section, key, default=default)
+                value = cfg_get(cfg, section, key, default=default)
+                if (section, key) == ("memory", "external_prefetch_timeout"):
+                    from agent.memory_manager import configured_external_prefetch_timeout
+                    value = configured_external_prefetch_timeout(value) or default
+                out[f"{section}.{key}"] = value
         try:
             from tools.registry import registry
             out["tools.registry_generation"] = getattr(registry, "_generation", None)

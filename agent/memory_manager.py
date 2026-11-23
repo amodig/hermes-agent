@@ -16,6 +16,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional
 
+from agent.deadline import MAX_SAFE_TIMEOUT_S
 from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, ctx_bound, spawn_context_thread
 from agent.skill_commands import extract_user_instruction_from_skill_message
 from tools.hook_output_spill import get_spill_config, spill_if_oversized
@@ -30,6 +31,13 @@ _LEGACY_PRE_COMPRESS_API_VERSION = 1
 # blocks interpreter exit.
 _SYNC_DRAIN_TIMEOUT_S = 5.0
 _EXTERNAL_PREFETCH_TIMEOUT_S = 8.0
+
+
+def configured_external_prefetch_timeout(value: object) -> Optional[float]:
+    """Normalize a profile override before it reaches Thread.join or the gateway cache key."""
+    if type(value) in (int, float) and 0 < value <= MAX_SAFE_TIMEOUT_S:
+        return float(value)
+    return None
 
 
 # -- Signature introspection (providers are duck-typed; call shapes vary) -----

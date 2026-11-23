@@ -1374,14 +1374,12 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
         try:
             _mem_provider_name = mem_config.get("provider", "") if mem_config else ""
             if not is_core_memory_provider(_mem_provider_name):
-                from agent.memory_manager import MemoryManager as _MemoryManager
+                from agent.memory_manager import MemoryManager as _MemoryManager, configured_external_prefetch_timeout
                 from plugins.memory import load_memory_provider as _load_mem
-                timeout = mem_config.get("external_prefetch_timeout")
-                if timeout is not None and not (
-                    type(timeout) in (int, float) and 0 < timeout <= threading.TIMEOUT_MAX
-                ):
+                raw_timeout = mem_config.get("external_prefetch_timeout")
+                timeout = configured_external_prefetch_timeout(raw_timeout)
+                if raw_timeout is not None and timeout is None:
                     _ra().logger.warning("Ignoring invalid memory.external_prefetch_timeout")
-                    timeout = None
                 agent._memory_manager = _MemoryManager(external_prefetch_timeout=timeout)
                 _mp = _load_mem(_mem_provider_name)
                 if _mp is None:

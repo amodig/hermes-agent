@@ -149,6 +149,20 @@ class TestExtractCacheBustingConfig:
         for section, key in GatewayRunner._CACHE_BUSTING_CONFIG_KEYS:
             assert out[f"{section}.{key}"] == cfg_get(DEFAULT_CONFIG, section, key)
 
+    def test_effective_memory_prefetch_timeout_changes_agent_signature(self):
+        from gateway.run import GatewayRunner
+
+        def signature(memory):
+            keys = GatewayRunner._extract_cache_busting_config({"memory": memory})
+            return GatewayRunner._agent_config_signature("m", {}, [], "", cache_keys=keys)
+
+        key = "external_prefetch_timeout"
+        default = signature({})
+        for equivalent in (8, None, "25", 0):
+            assert signature({key: equivalent}) == default
+        assert signature({key: 25}) != default
+        assert signature({key: 25}) == signature({key: 25.0})
+
     def test_explicit_cap_differs_from_absent(self):
         """Setting or clearing `threshold_tokens` rebuilds the cached agent (the signature changes), while
         absent and an explicit default build the same agent (the signature matches)."""

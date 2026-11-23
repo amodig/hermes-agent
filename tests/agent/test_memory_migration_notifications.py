@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.agent_init import _init_memory
+from agent.deadline import MAX_SAFE_TIMEOUT_S
 from agent.status_output import StatusOutputMixin
 from hermes_cli import memory_provider_migration as mig
 
@@ -55,7 +56,8 @@ def test_gateway_start_replays_the_refusal_once_on_first_turn(tmp_path, monkeypa
     ({}, 8.0),
     ({"external_prefetch_timeout": 25}, 25.0),
     *[({"external_prefetch_timeout": bad}, 8.0)
-      for bad in (True, "25", -1, 0, float("nan"), float("inf"), 10**100)],
+      for bad in (None, True, "25", -1, 0, float("nan"), float("inf"), MAX_SAFE_TIMEOUT_S + 1, 10**100)],
+    ({"external_prefetch_timeout": MAX_SAFE_TIMEOUT_S}, MAX_SAFE_TIMEOUT_S),
 ])
 def test_external_prefetch_timeout_from_active_config(tmp_path, monkeypatch, settings, expected):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))

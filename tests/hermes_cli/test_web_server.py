@@ -2966,6 +2966,18 @@ class TestConfigRoundTrip:
             "Shallow-merge regression: agent.x_dashboard_invisible_test_key " \
             "was wiped when the frontend sent a partial agent dict."
 
+    def test_external_prefetch_timeout_round_trips_as_a_number(self):
+        from hermes_cli.config import read_raw_config
+
+        key = "external_prefetch_timeout"
+        fields = self.client.get("/api/config/schema").json()["fields"]
+        assert fields[f"memory.{key}"]["type"] == "number"
+        config = self.client.get("/api/config").json()
+        config["memory"][key] = 25.5
+        assert self.client.put("/api/config", json={"config": config}).status_code == 200
+        assert read_raw_config()["memory"][key] == 25.5
+        assert self.client.get("/api/config").json()["memory"][key] == 25.5
+
     def test_schema_types_match_config_values(self):
         """Every schema field should have a matching-type value in the config."""
         config = self.client.get("/api/config").json()
