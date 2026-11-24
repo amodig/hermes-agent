@@ -580,6 +580,10 @@ class TelegramAdapter(BasePlatformAdapter):
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.TELEGRAM)
         extra = self.config.extra
+        self._durable_polling_inbox = extra.get("durable_polling_inbox", False)
+        if type(self._durable_polling_inbox) is not bool:
+            raise ValueError("platforms.telegram.extra.durable_polling_inbox must be a boolean")
+        self._durable_inbox = None
         self._app: Optional[Application] = None
         self._seen_update_ids: dict = {}
         self._inflight_update_ids: dict = {}
@@ -1764,6 +1768,16 @@ class TelegramAdapter(BasePlatformAdapter):
         self._polling_progress_accepting = False
         self._send_path_degraded = True
 
+    def _park_durable_polling(self, reason: str) -> None:
+        """Latch a protected failure; only a new explicit connection may reopen transport."""
+        was_running = self._running
+        self._fence_polling()
+        self._disarm_ptb_retry_loop()
+        self._set_fatal_error("telegram_durable_inbox", reason, retryable=False)
+        logger.error("[%s] %s; manual reconciliation and explicit reconnect required", self.name, reason)
+        if was_running:
+            self._spawn_polling_recovery(asyncio.get_running_loop(), self._handoff_polling_fatal_error())
+
     def _begin_polling_generation(self) -> tuple[int, asyncio.Event]:
         """Start accepting progress for a new getUpdates polling generation."""
         if self._teardown_started:
@@ -1869,6 +1883,9 @@ class TelegramAdapter(BasePlatformAdapter):
         ``(generation, progress_event)`` so readiness-gating callers bind to exactly it."""
         if self._teardown_started:
             raise _PollingLifecycleAbort("Telegram polling teardown started")
+        if getattr(self, "_durable_inbox", None) is not None:
+            self._durable_inbox.require_ready()
+            drop_pending_updates = False
         generation, progress = self._begin_polling_generation()
         if not self._polling_progress_accepting:
             raise _PollingLifecycleAbort("Telegram polling teardown started")
@@ -1956,6 +1973,12 @@ class TelegramAdapter(BasePlatformAdapter):
     def _schedule_polling_recovery(self, error: Exception, *, reason: str) -> None:
         """Schedule background polling recovery without failing gateway startup: a transient bootstrap
         failure degrades only this adapter; the reconnect ladder recovers in the background."""
+        if getattr(self, "_durable_inbox", None) is not None:
+            from plugins.platforms.telegram.polling_inbox import InboxError
+            try:
+                self._durable_inbox.fail("Durable Telegram polling requires explicit reconnect after failure")
+            except InboxError:
+                return
         if self._teardown_started or self.has_fatal_error:
             return
         if self._recovery_in_flight():
@@ -1983,6 +2006,10 @@ class TelegramAdapter(BasePlatformAdapter):
     async def _delete_webhook_best_effort(self, *, require_success: bool = False) -> bool:
         """Clear a stale webhook; ``require_success`` (cold start) raises so GatewayRunner disposes the
         partial adapter, while reconnects recover transient errors in background."""
+        if getattr(self, "_durable_inbox", None) is not None:
+            from plugins.platforms.telegram.polling_inbox import refuse_remote_webhook
+            await refuse_remote_webhook(self._bot, self._durable_inbox)
+            return True
         if not self._bot:
             return False
         delete_webhook = getattr(self._bot, "delete_webhook", None)
@@ -2007,7 +2034,8 @@ class TelegramAdapter(BasePlatformAdapter):
         """Cold start: wait for THIS generation's first getUpdates success or the first polling error;
         raises OSError so GatewayRunner disposes the partial adapter and retries fresh."""
         progress_wait = asyncio.ensure_future(progress.wait())
-        error_wait = asyncio.ensure_future(strict_error_event.wait())
+        inbox = getattr(self, "_durable_inbox", None)
+        error_wait = asyncio.ensure_future((inbox.failure_event if inbox is not None else strict_error_event).wait())
         try:
             # Losers are NOT cancelled here; the finally below does it.
             await _await_with_thread_deadline(
@@ -2023,6 +2051,8 @@ class TelegramAdapter(BasePlatformAdapter):
                 if not fut.done():
                     fut.cancel()
             await asyncio.gather(progress_wait, error_wait, return_exceptions=True)
+        if inbox is not None:
+            inbox.require_ready()
         if strict_error and not progress.is_set():
             raise OSError(
                 "Telegram polling errored before first getUpdates success during initial connect: "
@@ -2130,6 +2160,9 @@ class TelegramAdapter(BasePlatformAdapter):
 
         A confirmed polling stall (``_PollingStallError``) skips the ladder entirely: the Updater's long-poll
         action never quiesced, so it is handed to the supervisor for a rebuild before any backoff."""
+        if getattr(self, "_durable_inbox", None) is not None:
+            self._schedule_polling_recovery(error, reason="protected polling")
+            return
         if self._teardown_started or self.has_fatal_error:
             return
         if isinstance(error, _PollingStallError):
@@ -2488,6 +2521,9 @@ class TelegramAdapter(BasePlatformAdapter):
         """Recover a 409 Conflict: the previous gateway process was killed but Telegram holds its
         getUpdates session ~30s. Stop, wait (growing delay), drain, restart — MAX_CONFLICT_RETRIES
         times before going fatal; a failed retry must never return silently (limbo)."""
+        if getattr(self, "_durable_inbox", None) is not None:
+            self._schedule_polling_recovery(error, reason="protected conflict")
+            return
         if self._teardown_started:
             return
         if self.has_fatal_error and self.fatal_error_code == "telegram_polling_conflict":
@@ -3188,6 +3224,8 @@ class TelegramAdapter(BasePlatformAdapter):
         A watcher reconnect always preserves them (#46621); a cold boot follows
         ``platforms.telegram.extra.drop_pending_on_cold_boot`` (default true). The decision is logged
         on every cold boot — a command that never ran is otherwise invisible (#71811)."""
+        if getattr(self, "_durable_polling_inbox", False):
+            return False
         drop_pending = self._drop_pending_on_cold_boot if not is_reconnect else False
         if not is_reconnect:
             logger.info(
@@ -3233,6 +3271,9 @@ class TelegramAdapter(BasePlatformAdapter):
         loop = asyncio.get_running_loop()
 
         def _polling_error_callback(error: Exception) -> None:
+            if getattr(self, "_durable_inbox", None) is not None:
+                self._schedule_polling_recovery(error, reason="protected polling error")
+                return
             if self._teardown_started or self._recovery_in_flight():
                 return
             if self._looks_like_polling_conflict(error):
@@ -3250,7 +3291,10 @@ class TelegramAdapter(BasePlatformAdapter):
         self._polling_error_callback_ref = _polling_error_callback  # reused by _handle_polling_conflict
         drop_pending = self._cold_boot_drop_pending(is_reconnect=is_reconnect)
         polling_started = await self._start_polling_resilient(
-            drop_pending_updates=drop_pending, error_callback=_polling_error_callback, require_progress=not is_reconnect)
+            drop_pending_updates=drop_pending, error_callback=_polling_error_callback,
+            require_progress=getattr(self, "_durable_polling_inbox", False) or not is_reconnect)
+        if getattr(self, "_durable_inbox", None) is not None:
+            self._durable_inbox.require_ready()
         if not polling_started:
             logger.warning(
                 "[%s] Connected in degraded Telegram mode: gateway is alive, polling will be retried in the background", self.name)
@@ -3275,11 +3319,18 @@ class TelegramAdapter(BasePlatformAdapter):
             self._set_fatal_error("missing_credentials", "No bot token configured", retryable=False)
             return False
         try:
+            webhook_url = (_get_scoped_secret("TELEGRAM_WEBHOOK_URL") or "").strip() if self._durable_polling_inbox else ""
+            if self._durable_polling_inbox and (webhook_url or self.config.extra.get("webhook_url")):
+                raise RuntimeError("durable_polling_inbox is polling-only; configured webhook refused")
             if not self._acquire_platform_lock('telegram-bot-token', self.config.token, 'Telegram bot token'):
                 return False
             from plugins.platforms.telegram.update_admission import TelegramApplication, build_update_processor
             builder = Application.builder().token(self.config.token)
             builder.application_class(TelegramApplication, {"adapter": self})
+            if self._durable_polling_inbox:
+                from plugins.platforms.telegram.polling_inbox import DurableUpdateQueue, PollingInbox
+                self._durable_inbox = PollingInbox(self._update_receipt_dir, self._park_durable_polling)
+                builder.update_queue(DurableUpdateQueue(self._durable_inbox))
             custom_base_url = self.config.extra.get("base_url")
             if custom_base_url:
                 builder = builder.base_url(custom_base_url)
@@ -3302,11 +3353,17 @@ class TelegramAdapter(BasePlatformAdapter):
             self._wire_plugin_handlers(self._app)
             self._register_handlers(self._app)
             await self._initialize_app_with_retries(builder)
+            if self._durable_inbox is not None:
+                from plugins.platforms.telegram.polling_inbox import refuse_remote_webhook
+                self._durable_inbox.bind(self._bot.id)
+                await refuse_remote_webhook(self._bot, self._durable_inbox)
+                self._durable_inbox.replay(self._app.update_queue, self._bot)
             await self._app.start()
             # Profile-scoped like TELEGRAM_WEBHOOK_SECRET: under multiplex os.environ holds the DEFAULT
             # profile's URL, and registering it on a secondary bot pushes that bot's updates to the
             # default's listener (and stops polling for it).
-            webhook_url = (_get_scoped_secret("TELEGRAM_WEBHOOK_URL") or "").strip()
+            if not self._durable_polling_inbox:
+                webhook_url = (_get_scoped_secret("TELEGRAM_WEBHOOK_URL") or "").strip()
             if webhook_url:
                 await self._start_webhook_mode(webhook_url, is_reconnect=is_reconnect)
             else:
@@ -3340,6 +3397,13 @@ class TelegramAdapter(BasePlatformAdapter):
             return True
         except Exception as e:
             self._release_platform_lock()
+            if self._durable_polling_inbox:
+                # No exception text: transport/parser errors can contain raw updates or credentials.
+                self._set_fatal_error(
+                    "telegram_durable_inbox", "Durable Telegram startup refused; inspect inbox and transport configuration",
+                    retryable=False)
+                logger.error("[%s] Durable Telegram startup refused; explicit reconnect required", self.name)
+                return False
             safe_error = _redact_telegram_error_text(e)
             # Classify by exception TYPE (never message text): auth failures can never self-heal, so
             # marking them retryable put agents into a silent eternal reconnect loop.
@@ -3527,6 +3591,8 @@ class TelegramAdapter(BasePlatformAdapter):
                 logger.warning("[%s] Error during Telegram disconnect: %s", self.name, _redact_telegram_error_text(e))
         self._app = None
         self._bot = None
+        if getattr(self, "_durable_inbox", None) is not None:
+            self._durable_inbox.parked = True
         # Land the last completed receipts before a replacement adapter reads them.
         flush = getattr(self, "_update_receipt_flush", None)
         if flush is not None and not flush.done():

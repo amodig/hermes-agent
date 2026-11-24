@@ -119,6 +119,9 @@ class _ErrorCallback:
     async def __call__(self, update, context):
         # Registration is a native extension boundary, unlike PTB's internal logger.
         # Resolve the receiving app so a shared callback never accepts another bot's claim.
+        allowed = getattr(context.application, "_protected_callback_allowed", None)
+        if allowed is not None and not allowed(update):
+            return
         admission = getattr(context.application, "_current_claim", None)
         claim = admission.get() if admission is not None else None
         if claim is not None and claim.owners:
@@ -179,7 +182,7 @@ def build_update_processor(extra, name: str) -> PerChatUpdateProcessor:
 
 
 class TelegramApplication(Application):
-    __slots__ = ("adapter", "_current_claim")
+    __slots__ = ("adapter", "_current_claim", "_polling_inbox")
 
     def __init__(self, *, adapter, **kwargs):
         super().__init__(**kwargs)
@@ -187,6 +190,19 @@ class TelegramApplication(Application):
         if adapter._update_admission is None:
             adapter._update_admission = ContextVar[_Claim | None]("telegram_update_claim", default=None)
         self._current_claim: ContextVar[_Claim | None] = adapter._update_admission
+        self._polling_inbox = getattr(adapter, "_durable_inbox", None)
+        if self._polling_inbox is not None:
+            from plugins.platforms.telegram.polling_inbox import guard_bot
+            guard_bot(self.bot, self._polling_inbox)
+
+    def _protected_callback_allowed(self, update):
+        inbox = self._polling_inbox
+        if inbox is None or not isinstance(update, Update):
+            return True
+        claim = self._current_claim.get()
+        return (not inbox.parked and not inbox.held() and not self.adapter._teardown_started
+                and self.adapter._app is self and claim is not None and claim.owners > 0
+                and claim.key == f"{inbox.bot_id}:{update.update_id}")
 
     def add_handler(self, handler, group=0):
         super().add_handler(handler, group)
@@ -206,6 +222,9 @@ class TelegramApplication(Application):
 
         @wraps(callback)
         async def admitted_callback(update, context):
+            allowed = getattr(context.application, "_protected_callback_allowed", None)
+            if allowed is not None and not allowed(update):
+                return
             # Native plugins own arbitrary effects. Entry is the handoff; retrying a partly
             # completed plugin would be unsafe. Core preparation has explicit handoff markers.
             # A plugin may reuse the same handler across applications/reconnects. Resolve
@@ -264,10 +283,12 @@ class TelegramApplication(Application):
         if claim.owners:
             return
         del self.adapter._inflight_update_ids[claim.key]
-        if claim.accepted or (claim.completed and not claim.failed):
+        if self._polling_inbox is None and (claim.accepted or (claim.completed and not claim.failed)):
             _record_receipt(self.adapter, claim.key)
 
     async def process_error(self, update, error, job=None, coroutine=None):
+        if not self._protected_callback_allowed(update):
+            return True
         claim = self._current_claim.get()
         if claim is not None:
             claim.failed = True
@@ -280,12 +301,23 @@ class TelegramApplication(Application):
             return await super().process_update(update)
         bot_id = self.bot.id
         key = f"{bot_id}:{update.update_id}"
-        _load_receipts(self.adapter, bot_id)
-        # Dispatch happened even when preparation fails before the group-99 observer.
+        # Watchdog progress counts dequeues, not effects: held/duplicate updates are not a stall.
         self.adapter._updates_dispatched_total += 1
+        inbox = self._polling_inbox
+        if inbox is not None:
+            if inbox.parked or inbox.held() or self.adapter._teardown_started or self.adapter._app is not self:
+                return
+            if bot_id != inbox.bot_id:
+                inbox.fail("Durable Telegram dispatch bot identity mismatch")
+            # A commit precedes even native check_update/context/error hooks. Completion is
+            # deliberately not inferred from any downstream return value or legacy receipt.
+            if not inbox.claim(update.update_id):
+                return
+        else:
+            _load_receipts(self.adapter, bot_id)
         seen = self.adapter._seen_update_ids
         pending = self.adapter._inflight_update_ids
-        if key in seen or key in pending:
+        if key in pending or (inbox is None and key in seen):
             return
         claim = _Claim(key, asyncio.current_task())
         # Atomic on PTB's event loop: no await between lookup and claim. Dispatch and its
