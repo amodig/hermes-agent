@@ -34,6 +34,16 @@ def home(tmp_path, monkeypatch):
     return path
 
 
+def test_fleet_hold_applies_to_profile_inbox(tmp_path, monkeypatch):
+    profile = tmp_path / "fleet" / "profiles" / "cto"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    inbox = storage.PollingInbox(profile, lambda reason: pytest.fail(reason))
+    assert not inbox.held()
+    (tmp_path / "fleet" / "ESTOP").touch()
+    assert inbox.held()
+
+
 def raw(uid=10):
     return {"update_id": uid, "message": {
         "message_id": uid, "date": 1800000000,
@@ -139,10 +149,14 @@ def adapter_fixture(monkeypatch, *, wire=None, extra=None, callback=None):
 def test_malformed_opt_in_refuses_instead_of_disabling(home, value):
     with pytest.raises(ValueError, match="must be a boolean"):
         TelegramAdapter(PlatformConfig(extra={"durable_polling_inbox": value}))
-    legacy = TelegramAdapter(PlatformConfig())
+
+
+def test_only_legacy_polling_honors_cold_boot_discard(home):
+    extra = {"drop_pending_on_cold_boot": True}
+    legacy = TelegramAdapter(PlatformConfig(extra=extra))
     assert legacy._durable_inbox is None
     assert legacy._cold_boot_drop_pending(is_reconnect=False)
-    protected = TelegramAdapter(PlatformConfig(extra={"durable_polling_inbox": True}))
+    protected = TelegramAdapter(PlatformConfig(extra={**extra, "durable_polling_inbox": True}))
     assert not protected._cold_boot_drop_pending(is_reconnect=False)
 
 
@@ -199,7 +213,8 @@ def test_capacity_is_visible_backpressure_not_eviction(home, monkeypatch, bound)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("callback_fails", [False, True])
-async def test_crash_before_claim_replays_after_claim_never_replays_or_retires(home, monkeypatch, callback_fails):
+async def test_crash_before_claim_replays_after_claim_never_replays_or_retires(home, monkeypatch, caplog, callback_fails):
+    caplog.set_level(logging.INFO, logger="plugins.platforms.telegram.update_admission")
     seed = store(home)
     seed.persist(10, json.dumps(raw()))
     # Legacy completion is NOT evidence for a newly bounded inbox record.
@@ -227,6 +242,7 @@ async def test_crash_before_claim_replays_after_claim_never_replays_or_retires(h
         finally:
             await asyncio.wait_for(adapter.disconnect(), 5)
         assert not {"deleteWebhook", "setWebhook"} & {endpoint for endpoint, _ in wire.calls}
+    assert "matched no core handler" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -234,6 +250,14 @@ async def test_estop_leaves_duplicates_pending_until_next_explicit_connection(ho
     hold = home / "ESTOP"
     hold.touch()
     adapter, wire, callbacks, checks = adapter_fixture(monkeypatch)
+    adopt = adapter._admit_topic_follow
+    routed = []
+
+    def route(message):
+        routed.append(inventory(adapter._durable_inbox)[0]["claimed_at"])
+        return adopt(message)
+
+    monkeypatch.setattr(adapter, "_admit_topic_follow", route)
     wire.batches.put_nowait([raw(), raw()])
     try:
         assert await asyncio.wait_for(adapter.connect(), 5)
@@ -241,16 +265,17 @@ async def test_estop_leaves_duplicates_pending_until_next_explicit_connection(ho
         await asyncio.wait_for(app.update_queue.join(), 5)
         inbox = adapter._durable_inbox
         assert len(inventory(inbox)) == 1 and inventory(inbox)[0]["claimed_at"] is None
-        assert not callbacks and not checks
+        assert not callbacks and not checks and not routed
         hold.unlink()
         await asyncio.wait_for(app.update_queue.join(), 5)
         assert inventory(inbox)[0]["claimed_at"] is None  # release alone does not secretly replay
         await asyncio.wait_for(adapter.disconnect(), 5)
         assert app.update_queue._unfinished_tasks == 0
-        wire.batches.put_nowait([])
+        wire.batches.put_nowait([raw()])  # duplicate of the pending replay
         assert await asyncio.wait_for(adapter.connect(is_reconnect=True), 5)
         await asyncio.wait_for(adapter._app.update_queue.join(), 5)
         assert callbacks == checks == [10]
+        assert len(routed) == 1 and routed[0] is not None
     finally:
         await asyncio.wait_for(adapter.disconnect(), 5)
 

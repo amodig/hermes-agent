@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from hermes_cli import main, main_web_build, update_cmd, update_cmd_maint
+from hermes_cli import main, main_web_build, update_cmd, update_cmd_zip, update_cmd_maint
 from tests.compat.old_updater_support import fresh_child, no_external_work  # noqa: F401
 
 
@@ -103,7 +103,7 @@ def test_completion_allows_pm_workers_but_excludes_concurrent_build_mutations(tm
     import sys
     import pm
     from hermes_cli import main_install_repair, memory_provider_migration, source_build
-    from hermes_cli import source_stamp, update_completion, venv_sync
+    from hermes_cli import source_stamp, update_completion, update_launch_files, venv_sync
 
     for name in ("HOME", "USERPROFILE", "XDG_CACHE_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(name, str(tmp_path))
@@ -132,6 +132,7 @@ def test_completion_allows_pm_workers_but_excludes_concurrent_build_mutations(tm
              "    assert sys.argv[3] == 'locked', 'waiting parent holds the PM worker lock'\n",
              str(repository), str(tmp_path), "locked" if locked else "free", name],
             cwd=tmp_path, env=dict(os.environ), capture_output=True, text=True, timeout=15,
+            encoding="utf-8", check=False,
         )
         assert result.returncode == 0, result.stdout + result.stderr
 
@@ -144,9 +145,12 @@ def test_completion_allows_pm_workers_but_excludes_concurrent_build_mutations(tm
 
     def build(*args, **kwargs):
         assert (tmp_path / "repaired").read_text() == "published"
+        assert (tmp_path / "launch-files-refreshed").read_text(encoding="utf-8-sig") == "published"
         worker("concurrent-build-writer", locked=True)
 
     monkeypatch.setattr(source_build, "build_source_tui", build)
+    monkeypatch.setattr(update_launch_files, "refresh_launch_files",
+                        lambda: worker("launch-files-refreshed", locked=False))
     monkeypatch.setattr(memory_provider_migration, "migrate_all_homes",
                         lambda: worker("migrated", locked=False))
     monkeypatch.setattr(update_cmd, "_sweep_bytecode_after_update",

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -110,50 +110,51 @@ def test_worker_model_override_survives_real_cli_parse(monkeypatch, tmp_path):
     assert args.query == "work kanban task t_spawn_tools"
 
 
-def test_default_spawn_resolves_env_passthrough_under_multiplex(monkeypatch, tmp_path):
-    """Under multiplex a worker spawn with ``terminal.env_passthrough`` configured must
-    forward the ASSIGNEE profile's own value, never crash on an unscoped read or leak the
-    dispatcher's ambient os.environ (#109494).
-    """
+@pytest.mark.parametrize("multiplex", [False, True])
+def test_routed_worker_receives_only_assignee_values(monkeypatch, tmp_path, multiplex):
+    """A routed worker on either host mode must not receive ambient dispatcher settings."""
     root = tmp_path / ".hermes"
     profile = root / "profiles" / "elias"
     profile.mkdir(parents=True)
-    root.joinpath("config.yaml").write_text(
-        "terminal:\n  env_passthrough:\n    - MY_PASSTHROUGH_VAR\n", encoding="utf-8")
     profile.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
     profile.joinpath(".env").write_text("MY_PASSTHROUGH_VAR=elias-value\n", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setenv("MY_PASSTHROUGH_VAR", "dispatcher-value")
+    # Injected into the dispatcher only (systemd, op run): one on its passthrough list, one not.
+    root.joinpath("config.yaml").write_text(
+        "terminal:\n  env_passthrough:\n    - MY_PASSTHROUGH_VAR\n    - DISPATCHER_ONLY_TOKEN\n", encoding="utf-8")
+    monkeypatch.setenv("DISPATCHER_ONLY_TOKEN", "dispatcher-secret")
+    monkeypatch.setenv("SERVICE_INJECTED_SETTING", "dispatcher-setting")
+    monkeypatch.setenv("XDG_SERVICE_TOKEN", "dispatcher-xdg-secret")  # XDG_ is not a safe namespace
+    # An allowlisted name the dispatcher's own .env defines is that profile's, not the host's.
+    root.joinpath(".env").write_text("HTTPS_PROXY=http://user:pw@dispatcher-proxy:3128\n", encoding="utf-8")
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:pw@dispatcher-proxy:3128")
+    # Host policy the cold-started gateway must share with the rest of the host.
+    host = {"HERMES_GATEWAY_LOCK_DIR": str(tmp_path / "locks"), "XDG_STATE_HOME": str(tmp_path / "state"),
+            "HERMES_DISABLE_LAZY_INSTALLS": "1", "HTTP_PROXY": "http://host-proxy:3128",
+            "SSH_AUTH_SOCK": str(tmp_path / "ssh-agent.sock")}
+    for name, value in host.items():
+        monkeypatch.setenv(name, value)
 
     from agent.secret_scope import set_multiplex_active
     from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_dispatch as kbd
+    from hermes_cli.kanban_worker_runtime import _worker_launch_env
 
-    monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda: ["hermes"])
-
-    captured = {}
-
-    class FakeProc:
-        pid = 4243
-
-    def fake_popen(cmd, *args, **kwargs):
-        captured["env"] = dict(kwargs.get("env") or {})
-        return FakeProc()
-
-    monkeypatch.setattr(subprocess, "Popen", fake_popen)
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-
-    set_multiplex_active(True)
+    set_multiplex_active(multiplex)
     try:
-        pid = kbd._default_spawn(_make_task(kb, assignee="elias"), str(workspace))
+        captured = _worker_launch_env(_make_task(kb, assignee="elias"), str(tmp_path))
     finally:
         set_multiplex_active(False)
 
-    assert pid == 4243
-    # The assignee's own scoped value, not the dispatcher's ambient os.environ one.
-    assert captured["env"].get("MY_PASSTHROUGH_VAR") == "elias-value"
+    assert captured["HERMES_HOME"] == str(profile)
+    assert captured["HERMES_KANBAN_RUN_ID"] == "7"
+    assert captured["HERMES_KANBAN_CLAIM_LOCK"] == "lock"
+    assert captured["MY_PASSTHROUGH_VAR"] == "elias-value"
+    for name in ("DISPATCHER_ONLY_TOKEN", "SERVICE_INJECTED_SETTING", "XDG_SERVICE_TOKEN", "HTTPS_PROXY"):
+        assert name not in captured, name
+    for name, value in host.items():
+        assert captured.get(name) == value, name
 
 
 def test_resolve_worker_cli_toolsets_uses_profile_home_not_parent_config(monkeypatch, tmp_path):
@@ -238,3 +239,47 @@ def test_worker_effort_pin_reaches_the_real_cli_parser(monkeypatch, tmp_path):
     parser, _subparsers, _chat_parser = build_top_level_parser()
     args = parser.parse_args(argv[2:])
     assert (args.model, args.provider, args.reasoning) == ("gpt-6-astra", "openai-codex", "xhigh")
+
+
+def claimed_policy(conn, task, profile_home, *, board="default", config=None):
+    from gateway.session_kanban import build_kanban_policy
+
+    params = dict(board=board, task_id=task.id, run_id=task.current_run_id, claim_lock=task.claim_lock)
+    return build_kanban_policy(conn, params, config or {"model": "fixture"}, profile_home=profile_home)[0]
+
+
+def test_worker_toolsets_come_from_the_assignee_profile_not_the_parent_config(tmp_path, monkeypatch):
+    """The worker's toolsets are frozen by the assignee profile's own gateway (its config), never
+    by the dispatcher's root/active profile: a root config that only lists ``kanban`` must not
+    reach a worker whose profile grants ``terminal`` and ``web``."""
+    import json
+    from contextlib import closing
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    from persistence.core.errors import AuthorityRefusal
+    from gateway.session_kanban import build_kanban_policy
+
+    profile = tmp_path / "profiles" / "elias"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    monkeypatch.setattr("hermes_cli.profiles.resolve_profile_env", lambda name: str(profile))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    kb.create_board("owned")  # explicit creation; connect() never creates a board (#43243)
+    with closing(connect(board="owned")) as conn:
+        task_id = kb.create_task(conn, title="t", body="b", assignee="elias",
+                                 workspace_kind="dir", workspace_path=str(workspace))
+        kb.recompute_ready(conn)
+        task = kb.claim_task(conn, task_id)
+        params = dict(board="owned", task_id=task.id, run_id=task.current_run_id, claim_lock=task.claim_lock)
+        assignee_config = {"model": {"default": "m", "provider": "custom"},
+                           "platform_toolsets": {"cli": ["terminal", "web"]}, "toolsets": ["hermes-cli"]}
+        policy, _ = build_kanban_policy(conn, params, assignee_config, profile_home=profile)
+        assert {"terminal", "web", "kanban"} <= set(policy.toolsets)
+        with pytest.raises(AuthorityRefusal, match="profile_mismatch"):
+            build_kanban_policy(conn, params, assignee_config, profile_home=tmp_path)
+    assert json.loads(policy.kanban_json)["profile"] == "elias"

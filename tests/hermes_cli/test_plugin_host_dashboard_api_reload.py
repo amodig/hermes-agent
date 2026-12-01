@@ -172,7 +172,7 @@ def test_parent_dashboard_bridge_preserves_external_urls_and_encoded_bytes(tmp_p
 
     import httpx
     from fastapi import FastAPI
-    from hermes_cli.web_server_dashboard import _mount_hosted_plugin_apis
+    from hermes_cli import web_server, web_server_dashboard
 
     home = _home_with_plugins(tmp_path, monkeypatch, {"bridge": ""})
     dashboard_dir = home / "plugins" / "bridge" / "dashboard"
@@ -188,6 +188,8 @@ def redirect(request: Request):
     return RedirectResponse(str(request.url_for("target", item="x")) + "?q=one%2Ftwo&q=3")
 @router.get("/target/{item}", name="target")
 def target(request: Request, item: str):
+    assert not {"authorization", "cookie", "referer", "x-hermes-session-token", "x-hermes-gateway-ticket"}.intersection(request.headers)
+    assert request.state.hosted_http_authenticated
     return {"url": str(request.url), "base": str(request.base_url)}
 @router.get("/gzip")
 def compressed(request: Request):
@@ -196,7 +198,8 @@ def compressed(request: Request):
                     media_type="application/json", headers={"content-encoding": "gzip"})
 ''')
     app = FastAPI()
-    _mount_hosted_plugin_apis(app)
+    monkeypatch.setattr(web_server, "_dashboard_plugins_cache", None)
+    web_server_dashboard._mount_hosted_plugin_api(app, "bridge")
     host = plugins_mod.get_plugin_manager()._plugin_host()
     root = "https://example.test:9443/external/api/plugins/bridge"
 
@@ -208,7 +211,10 @@ def compressed(request: Request):
                 target = root + "/target/x?q=one%2Ftwo&q=3"
                 assert response.status_code == 307
                 assert response.headers["location"] == target
-                followed = await client.get(response.headers["location"])
+                followed = await client.get(target + "&%74oken=private&ticket=private&profile=current",
+                                            headers={web_server._SESSION_HEADER_NAME: web_server._SESSION_TOKEN,
+                                                     "Authorization": "Bearer private", "Cookie": "a=b",
+                                                     "Referer": root + "?token=private"})
                 assert followed.status_code == 200
                 assert followed.json() == {"url": target, "base": root + "/"}
             else:
@@ -231,8 +237,7 @@ def test_hosted_dashboard_routes_use_only_the_requesting_profile(tmp_path, monke
     import asyncio
 
     import httpx
-    from fastapi import FastAPI
-    from hermes_cli import web_server, web_server_dashboard
+    from hermes_cli import web_server
     from hermes_cli.web_server_profiles import _config_profile_scope
 
     home = _home_with_plugins(tmp_path, monkeypatch, {"shared": "", "launch-only": ""})
@@ -249,16 +254,16 @@ def test_hosted_dashboard_routes_use_only_the_requesting_profile(tmp_path, monke
             (dashboard_dir / "api.py").write_text(
                 "from fastapi import APIRouter\nrouter = APIRouter()\n"
                 f"@router.get('/')\ndef owner(): return {{'owner': {owner!r}}}\n")
-    app = FastAPI()
-    monkeypatch.setattr(web_server, "app", app)
+    app = web_server.app
+    monkeypatch.setattr(app.router, "routes", list(app.router.routes))
     monkeypatch.setattr(web_server, "_dashboard_plugins_cache", None)
-    web_server_dashboard._mount_plugin_api_routes()
     with _config_profile_scope("secondary"):
         secondary_host = plugins_mod.get_plugin_manager()._plugin_host()
     launch_host = plugins_mod.get_plugin_manager()._plugin_host()
 
     async def exercise():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+                                     headers={web_server._SESSION_HEADER_NAME: web_server._SESSION_TOKEN}) as client:
             response = await client.get(f"/api/plugins/{name}/?profile=secondary")
             assert response.status_code == (404 if name == "launch-only" else 200)
             if response.status_code == 200:

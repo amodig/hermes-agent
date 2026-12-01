@@ -126,8 +126,8 @@ def digest_of(value: Any) -> str:
     return "sha256:" + sha256_hex(canonical_bytes(value))
 
 @dataclass(frozen=True)
-class ExecutionGrant:
-    """The dispatcher-prepared authority section, before run/claim binding."""
+class ExecutionIntent:
+    """Dispatcher-resolved permissions. No process is authorized by an intent."""
 
     policy_digest: str
     task_id: str
@@ -143,10 +143,14 @@ class ExecutionGrant:
     recipes: tuple[dict[str, Any], ...]
     review: Optional[dict[str, str]]
     policy_plugin: dict[str, Any]
-    runtime: dict[str, str]
     execution_parent: dict[str, Any]
     journal_dir: dict[str, Any]
     runtime_parent: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ExecutionGrant(ExecutionIntent):
+    runtime: dict[str, str]
 
     def _body(self) -> dict[str, Any]:
         return {

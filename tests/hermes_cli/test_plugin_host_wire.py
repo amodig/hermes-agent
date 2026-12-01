@@ -3,6 +3,7 @@
 import json
 import os
 from dataclasses import dataclass
+from types import MappingProxyType
 
 import pytest
 
@@ -36,7 +37,8 @@ def test_dictionary_escapes_preserve_data_without_changing_live_value_tags():
         pytest.fail(f"ordinary data reached reference resolution: {ref!r}")
 
     payload = _dictionary_payload()
-    for value in (*_TAG_SHAPES, *payload["invalid_tags"], payload):
+    read_only = MappingProxyType({"__object__": 1, "nested": MappingProxyType(_TAG_SHAPES[0])})
+    for value in (*_TAG_SHAPES, *payload["invalid_tags"], payload, read_only):
         encoded = json.loads(json.dumps(encode(value)))
         assert decode(encoded) == value
         assert decode(encoded, reject_reference) == value

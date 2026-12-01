@@ -1,5 +1,6 @@
 """Gateway input evidence ignores status ticks, never reloads away startup history."""
 import json
+from pathlib import Path
 import shutil
 
 import pytest
@@ -20,7 +21,7 @@ def test_startup_input_snapshot_is_published_once_before_reload(
     managed = tmp_path / "managed"
     managed.mkdir()
     project_env = tmp_path / "runtime.env"
-    (home / ".env").write_text(f"HERMES_MANAGED_DIR={managed}\n")
+    (home / ".env").write_text(f"HERMES_MANAGED_DIR={tmp_path / 'not-managed'}\n", encoding="utf-8")
     (home / "config.yaml").write_text("{}")
     (secondary / ".env").write_text("FIXTURE_SECONDARY=metadata-fixture-value\n")
     (secondary / ".op.env").write_text("FIXTURE_BOOTSTRAP=metadata-fixture-value\n")
@@ -32,7 +33,7 @@ def test_startup_input_snapshot_is_published_once_before_reload(
                   "managed": managed / ".env", "secondary": secondary / ".env"}[unterminated]
         source.write_text(source.read_text().rstrip("\n"))
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(tmp_path / "not-managed"))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
     for name, value in (("_started", False), ("_published", False), ("_pending", None), ("_context", None)):
         monkeypatch.setattr(inputs, name, value)
 
@@ -116,6 +117,51 @@ def test_startup_snapshot_refuses_changed_inputs_and_identity(tmp_path, monkeypa
         inputs.require_unchanged_startup_inputs(home, project_env, **identity)
 
 
+def test_marked_profile_is_not_read_or_attested(tmp_path, monkeypatch):
+    from hermes_cli.profiles_run_elsewhere import clear_profile_run_elsewhere, mark_profile_run_elsewhere
+
+    home = tmp_path / "home"
+    remote = home / "profiles" / "remote"
+    remote.mkdir(parents=True)
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    project = tmp_path / "project.env"
+    for path in (project, managed / ".env", remote / ".env", remote / ".op.env"):
+        path.write_bytes(b"FIXTURE=original\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    for name, value in (("_started", False), ("_published", False), ("_pending", None), ("_context", None)):
+        monkeypatch.setattr(inputs, name, value)
+
+    before_mark = inputs.capture_startup_inputs(home, project, [remote])
+    mark_profile_run_elsewhere("remote", "test-plugin", root=home)
+    original_open = Path.open
+
+    def local_open(path, *args, **kwargs):
+        if path.parent == remote:
+            pytest.fail(f"opened marked profile input {path.name}")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", local_open)
+    with pytest.raises(ValueError, match="runs elsewhere"):
+        inputs.write_startup_inputs(home, before_mark)
+    inputs.begin_gateway_startup_inputs(home, project)
+    inputs.extend_gateway_startup_inputs()
+    inputs.publish_gateway_startup_inputs()
+    identity = {key: before_mark[key] for key in ("pid", "start_time")}
+    snapshot = inputs.require_unchanged_startup_inputs(home, project, **identity)
+    for path in (project, managed / ".env"):
+        assert snapshot["inputs"][str(path)]["state"]["sha256"]
+    assert all(Path(path).parent != remote for path in snapshot["inputs"])
+    with pytest.raises(ValueError, match="runs elsewhere"):
+        inputs.require_unchanged_startup_inputs(home, project, [remote], check_authority=False, **identity)
+    with pytest.raises(ValueError, match="runs elsewhere"):
+        inputs.require_unchanged_startup_inputs(remote, project, **identity)
+    clear_profile_run_elsewhere("remote", "test-plugin", root=home)
+    with pytest.raises(ValueError, match="no presence record"):
+        inputs.require_unchanged_startup_inputs(home, project, [remote], **identity)
+
+
 @pytest.mark.parametrize("ignored", [".backup", "default", "ghost", "deleted"])
 def test_startup_snapshot_ignores_non_live_profiles(tmp_path, monkeypatch, ignored):
     from hermes_constants import mark_named_profile_deleted
@@ -149,9 +195,8 @@ def test_startup_snapshot_ignores_non_live_profiles(tmp_path, monkeypatch, ignor
 
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("selector", ["HERMES_MANAGED_DIR", "HERMES_HOME"])
-def test_secret_selected_authority_is_captured_by_the_startup_writer(tmp_path, monkeypatch, selector):
+def test_secret_source_cannot_redirect_recorded_startup_authority(tmp_path, monkeypatch, selector):
     from hermes_cli import env_loader
-    from hermes_cli.managed_scope import get_managed_dir
 
     home = tmp_path / "home"
     managed = tmp_path / "managed"
@@ -159,7 +204,7 @@ def test_secret_selected_authority_is_captured_by_the_startup_writer(tmp_path, m
     for path in (home, managed, alternate):
         path.mkdir()
     helper = tmp_path / "helper"
-    helper.write_text(f"#!/bin/sh\nprintf '{selector}={alternate}\\n'\n")
+    helper.write_text(f"#!/bin/sh\nprintf '{selector}={alternate}\\nFIXTURE_SOURCE_CONTROL=loaded\\n'\n", encoding="utf-8")
     helper.chmod(0o700)
     (home / "config.yaml").write_text(
         "secrets:\n  command:\n    enabled: true\n    override_existing: true\n"
@@ -169,6 +214,7 @@ def test_secret_selected_authority_is_captured_by_the_startup_writer(tmp_path, m
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
     monkeypatch.delenv("FIXTURE_SELECTED", raising=False)
+    monkeypatch.delenv("FIXTURE_SOURCE_CONTROL", raising=False)
     for name, value in (("_started", False), ("_published", False), ("_pending", None), ("_context", None)):
         monkeypatch.setattr(inputs, name, value)
     env_loader.reset_secret_source_cache()
@@ -178,15 +224,11 @@ def test_secret_selected_authority_is_captured_by_the_startup_writer(tmp_path, m
         load_hermes_dotenv(hermes_home=home, project_env=project)
         inputs.publish_gateway_startup_inputs()
         snapshot = json.loads((home / "gateway_startup_inputs.json").read_text())
-        assert snapshot["authority"] == {
-            "home": str(alternate if selector == "HERMES_HOME" else home),
-            "managed_dir": str(get_managed_dir()),
-        }
+        assert env_loader.get_secret_source("FIXTURE_SOURCE_CONTROL") == "command"
+        assert snapshot["authority"] == {"home": str(home), "managed_dir": str(managed)}
         for name in (".env", "config.yaml"):
-            assert snapshot["inputs"][str(alternate / name)]["state"]["sha256"] == (
-                inputs._file_metadata(alternate / name)["sha256"])
-        # Verification starts with exec-time selectors and deliberately skips sources.
-        monkeypatch.setenv(selector, str(managed if selector == "HERMES_MANAGED_DIR" else home))
+            assert str(alternate / name) not in snapshot["inputs"]
+        monkeypatch.setenv("HERMES_MANAGED_DIR", str(alternate))
         with pytest.raises(ValueError, match="authority selection differs"):
             inputs.require_unchanged_startup_inputs(
                 home, project, pid=snapshot["pid"], start_time=snapshot["start_time"])

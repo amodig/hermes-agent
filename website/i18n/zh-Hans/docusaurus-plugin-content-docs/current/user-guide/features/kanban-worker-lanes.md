@@ -30,7 +30,7 @@ Hermes Kanban 拥有生命周期的真实状态——`ready` → `running` → `
 
 ### 2. 生成机制
 
-对于 Hermes profile 通道，调度器的 `_default_spawn` 会在任务固定的工作区内运行 `hermes -p <assignee> chat -q <prompt>`（或当 `hermes` shim 不在 `$PATH` 时使用等效的模块形式），并设置以下环境变量：
+Hermes profile 通道由网关内嵌的调度器执行。调度器先认领任务，再移交给负责该 assignee 的网关；只有通过验证的执行进程才会获得授权。独立调度器会在认领前拒绝执行。worker 的任务上下文包括：
 
 | 变量 | 携带内容 |
 |---|---|
@@ -44,7 +44,7 @@ Hermes Kanban 拥有生命周期的真实状态——`ready` → `running` → `
 | `HERMES_PROFILE` | worker 自身的 profile 名称（用于 `kanban_comment` 作者归因） |
 | `HERMES_TENANT` | 租户命名空间（如果任务有的话） |
 
-对于非 Hermes 通道（通过插件注册），插件提供自己的 `spawn_fn` 可调用对象，接收 `task`、`workspace` 和 `board`，并返回可选的 pid 用于崩溃检测。
+独立的 `spawn_fn` 回调不能代替网关执行进程，也不能获得授权。
 
 ### 3. 生命周期终止器
 

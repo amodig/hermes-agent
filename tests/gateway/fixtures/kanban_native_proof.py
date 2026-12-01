@@ -1,0 +1,425 @@
+"""Private implementation of --native-dispatcher. No command, receipt, or contract overrides."""
+from contextlib import contextmanager
+from functools import partial
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import runpy
+import select
+import stat
+import subprocess
+import sys
+import threading
+from types import ModuleType, SimpleNamespace
+
+
+FIXTURES = Path(__file__).resolve().parent
+UNIT = 'hermes-gateway-lifecycle-proof.service'
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def require_absent(path):
+    try:
+        path.lstat()  # A dangling link, unreadable directory, or special file is not absence.
+    except FileNotFoundError:
+        return
+    raise RuntimeError(f'unexpected native startup input: {path}')
+
+
+def no_ambient_inputs(root):
+    for path in (root / '.env', Path('/etc/hermes')):
+        require_absent(path)
+
+
+def clean_launch(root):
+    """Bootstrap always checks recovery, even when automatic installs are forbidden."""
+    from hermes_cli import _early_recovery as recovery
+    from hermes_cli.venv_sync import completion_pending_path
+    from pm.environments import install_state_dir
+    require(os.environ.get('HERMES_DISABLE_LAZY_INSTALLS') == '1', 'native launch must refuse on-demand installs')
+    state = install_state_dir(root)
+    for path in (recovery.interrupted_pull_marker(root), root / recovery.ZIP_SWAP_JOURNAL,
+                 root / '.update-incomplete', root / '.lazy-refresh-incomplete', state / '.repair-incomplete',
+                 state / 'publication.json', completion_pending_path(root)):
+        require_absent(path)
+    require(not recovery._missing_environment(root), 'selected install requires dependency recovery')
+
+
+def private_interpreter(root):
+    from pm.environments import committed_venv, site_packages, venv_python
+    clean_launch(root)
+    prefix = Path(sys.prefix).resolve()
+    selected = committed_venv(root)
+    # A fresh profile has no PM facts. Bootstrap keeps a venv's own packages in that case.
+    require((selected is None or selected.resolve() == prefix) and Path(sys.executable) == venv_python(prefix)
+            and site_packages(prefix).resolve() in {Path(p).resolve() for p in sys.path},
+            'private launch would select another dependency environment')
+
+
+def private_startup(root, home):
+    no_ambient_inputs(root)
+    private_interpreter(root)
+    from hermes_cli._startup_fast import project_root_str
+    from hermes_cli.gateway_startup_inputs import startup_input_paths
+    from hermes_cli.kanban_db import kanban_home, kanban_db_path
+    from hermes_cli.managed_scope import get_managed_dir
+    from hermes_constants import get_process_hermes_home
+    allowed_pins = {'HERMES_KANBAN_HOME', 'HERMES_KANBAN_CRASH_GRACE_SECONDS'}
+    require(not any(k.startswith('HERMES_KANBAN_') and k not in allowed_pins for k in os.environ),
+            'unexpected native Kanban environment pin')
+    require(root == Path(project_root_str()) and get_managed_dir() is None
+            and get_process_hermes_home().resolve() == kanban_home().resolve() == home
+            and kanban_db_path(board='owned').resolve() == home / 'kanban/boards/owned/kanban.db',
+            'native startup would use a foreign project, managed layer, profile or board')
+    owner = home / 'profiles' / 'implementer'
+    allowed = {home / 'config.yaml', owner / 'config.yaml'}
+    for path in startup_input_paths(home, root / '.env', [owner]):
+        if path in allowed:
+            require(path == path.resolve(strict=True) and path.is_file(), 'unexpected private profile config')
+        else:
+            require_absent(path)
+
+
+class NativePeer(BaseHTTPRequestHandler):
+    # HTTPServer serves synchronously. Count before method, headers or body parsing;
+    # the peer implements no model endpoint and records no request contents.
+    timeout = 2
+
+    def handle_one_request(self):
+        if self.rfile.peek(1):
+            self.server.requests.append(1)
+        super().handle_one_request()
+
+    def log_message(self, *args):
+        pass
+
+
+def observe_grants(home, original):
+    log = home / 'grant-writes'
+    log.touch(mode=0o600, exist_ok=False)
+
+    def write(fd, frame):
+        # Record entry, not success: a partial write or exception is still an attempt.
+        try:
+            info = os.fstat(fd)
+            identity = f'{info.st_dev} {info.st_ino}'
+        except OSError:
+            identity = 'invalid descriptor'
+        with log.open('a') as out:
+            print(identity, file=out)
+        return original(fd, frame)
+
+    return write
+
+
+def final_counts(home, peer, kernel):
+    require(not select.select([peer], [], [], 0)[0], 'unobserved model connection at teardown')
+    attempts = (home / 'grant-writes').read_text().splitlines()
+    pipe = ' '.join(map(str, kernel['grant_pipe']))
+    require(all(line == pipe for line in attempts), 'grant write to an unrecognized executor pipe')
+    require(not attempts and not peer.requests, 'unexpected grant write or model HTTP request')
+    return dict(grant_write_attempts=len(attempts), model_http_requests=len(peer.requests), no_model_requests=True)
+
+
+def armed_guest():
+    # /run is boot-local. An ordinary installation (including a VM) has no authorization.
+    marker = Path('/run/hermes-kanban-native-proof')
+    info = marker.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+            'missing root-owned guest qualification authorization')
+    machine = Path('/etc/machine-id').read_text().strip()
+    require(len(machine) == 32 and marker.read_text().split() == [machine, str(os.getuid())],
+            'guest qualification authorization does not name this machine and user manager')
+    subprocess.run(['/usr/bin/systemd-detect-virt', '--vm', '--quiet'], check=True, timeout=5, env={'PATH': os.defpath})
+
+
+def listed_units():
+    result = subprocess.run(['/usr/bin/systemctl', '--user', 'list-units', '--all', '--plain', '--no-legend',
+                             'hermes-gateway*.service', 'hermes-worker-*.scope'],
+                            capture_output=True, text=True, check=True, timeout=10)
+    return [line.split()[0] for line in result.stdout.splitlines() if line.strip()]
+
+
+def exclusive(*, inside=False):
+    from tools import autonomous_resources as resources
+    units = [UNIT] if inside else []
+    require(listed_units() == units, 'user manager already has a gateway or worker unit')
+    report = resources.check_autonomous_boundary(pid=os.getpid() if inside else None)
+    require([g['unit'] for g in report['gateways']] == units and not report['worker_scopes'],
+            'gateway or worker cgroup already occupied')
+    tree = resources.CGROUP_ROOT / report['manager'].lstrip('/')
+    require(not any(tree.rglob('hermes-worker-*.scope')), 'worker scope has not been collected')
+    if inside:
+        require(report['gateways'][0]['main_pid'] == os.getpid(), 'observer is not the gateway MainPID')
+    return report
+
+
+def placement(pid, gateway_pid, task_id, run_id):
+    from tools import autonomous_resources as resources
+    report = resources.check_autonomous_worker(pid)
+    scope = f"{report['workers']['cgroup']}/hermes-worker-kanban-{task_id}-run-{run_id}.scope"
+    gateway = {'unit': UNIT, 'main_pid': gateway_pid, 'cgroup': f"{report['aggregate']['cgroup']}/{UNIT}"}
+    require(report['gateways'] == [gateway] and report['worker_scopes'] == [scope]
+            and report['worker_cgroup'] == scope and report['worker_pid'] == pid,
+            'foreign gateway, worker PID or task/run scope')
+    for group, member in ((gateway['cgroup'], gateway_pid), (scope, pid)):
+        require(resources.process_cgroup(resources.PROC_ROOT, member) == group
+                and str(member) in (resources.CGROUP_ROOT / group.lstrip('/') / 'cgroup.procs').read_text().split(),
+                'PID is not a kernel member of the claimed cgroup')
+    return {'gateway': gateway, 'executor_pid': pid, 'worker_cgroup': scope, 'task_id': task_id, 'run_id': run_id}
+
+
+def gateway():
+    # stdin is a pipe owned by this invocation, not the user manager. EOF also works
+    # if the controller dies during startup. Never send a stop to a unit or PID by name.
+    def exit_on_eof():
+        os.read(0, 1)
+        os._exit(0)
+
+    threading.Thread(target=exit_on_eof, daemon=True).start()
+    root = Path.cwd()
+    home = Path(os.environ['HERMES_HOME'])
+    private_startup(root, home)
+    exclusive(inside=True)
+    from gateway import session_kanban_dispatch as handoff
+    from hermes_cli.kanban_runtime import runtime_identity
+    from hermes_cli import kanban_worker_runtime
+    kanban_worker_runtime._write_worker_grant = observe_grants(home, kanban_worker_runtime._write_worker_grant)
+    require(Path(handoff.__file__).resolve().is_relative_to(root) and runtime_identity().module_root == str(root),
+            'gateway did not import the selected installation')
+    before_launch = handoff.launch_dispatch_executor
+    before_reserve = handoff.reserve_dispatch_executor
+    claim = None
+
+    def launch(attempt, conn, **kwargs):
+        nonlocal claim
+        context = json.loads(attempt.policy.kanban_json)
+        require(Path(context['db']).resolve(strict=True) == home / 'kanban/boards/owned/kanban.db', 'not the private board')
+        exclusive(inside=True)
+        attempt.check_claim(conn, context)
+        claim = (context['task_id'], context['run_id'], context['claim_lock'], attempt.attempt_id)
+        require(conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND run_id=? AND kind='claimed'",
+                             claim[:2]).fetchone()[0] == 1, 'no persisted claim before executor launch')
+        return before_launch(attempt, conn, **kwargs)
+
+    def reserve(attempt, conn, *, admission_id, process, hello):
+        context = json.loads(attempt.policy.kanban_json)
+        require(claim == (context['task_id'], context['run_id'], context['claim_lock'], attempt.attempt_id)
+                and hello['phase'] == 'pre_import' and hello['ready'] is True and hello['pid'] == process.pid
+                and hello['preparation_id'] == attempt.attempt_id, 'pre-import hello does not belong to this claim')
+        row = placement(process.pid, os.getpid(), *claim[:2])
+        writer = os.fstat(process.stdin.fileno())
+        reader = Path(f'/proc/{process.pid}/fd/0').stat()
+        require(stat.S_ISFIFO(writer.st_mode) and os.path.samestat(reader, writer),
+                'grant writer is not bound to the pre-import executor stdin')
+        pipe = [writer.st_dev, writer.st_ino]
+        require(attempt.execution_intent is not None, 'no guarded execution intent for the claimed task')
+        with (home / 'native-hello.json').open('x') as out:
+            json.dump(dict(kernel=row, claim=list(claim), identity=hello['runtime_identity'],
+                           phase=hello['phase'], grant_pipe=pipe, policy_plugin=attempt.execution_intent.policy_plugin), out)
+        return before_reserve(attempt, conn, admission_id=admission_id, process=process, hello=hello)
+
+    handoff.launch_dispatch_executor = launch
+    handoff.reserve_dispatch_executor = reserve
+    # Load only the observation barrier; never load the synthetic daemon or a second checkout on sys.path.
+    wait = runpy.run_path(str(FIXTURES.parents[1] / 'waiting.py'))['wait_until']
+    runpy.run_path(str(FIXTURES / 'kanban_pregrant.py'))['observe_preparation'](home, wait)
+    runpy.run_module('gateway.run', run_name='__main__')
+
+
+def require_collection(tree, service):
+    from tests.waiting import wait_until
+    from tools.autonomous_resources import AUTONOMOUS_WORKERS_SLICE, WORKER_SCOPE_PREFIX, WORKER_SCOPE_SUFFIX
+    workers = service.parent / AUTONOMOUS_WORKERS_SLICE
+
+    def collected():
+        # pathlib's recursive glob can suppress scan errors. Directly enumerate
+        # both required parents: an unreadable sibling slice is not evidence of absence.
+        return (not listed_units() and service.name not in os.listdir(service.parent)
+                and not any(name.startswith(WORKER_SCOPE_PREFIX) and name.endswith(WORKER_SCOPE_SUFFIX)
+                            for name in os.listdir(workers)) and not any(tree.rglob('hermes-worker-*.scope')))
+
+    wait_until(collected,
+               timeout=20, interval=.2, what='residual gateway unit/cgroup or worker scope after native proof')
+    exclusive()
+
+
+def external_collection(group):
+    """Fresh, read-only observer outside the controller's process group and service."""
+    from tools import autonomous_resources as resources
+    expose_drivers()
+    from tests.waiting import wait_until
+
+    def controller_gone():
+        if group:
+            try:
+                os.killpg(group, 0)  # existence only: never signal the client, gateway or workers
+            except ProcessLookupError:
+                pass
+            else:
+                return False
+        return not listed_units()
+
+    wait_until(controller_gone, timeout=25, interval=.2, what='controller group and transient units to retire')
+    report = resources.check_autonomous_boundary(pid=None)
+    tree = resources.CGROUP_ROOT / report['manager'].lstrip('/')
+    service = resources.CGROUP_ROOT / report['aggregate']['cgroup'].lstrip('/') / UNIT
+    require(tree.is_dir() and service.is_relative_to(tree), 'cannot identify the native manager cgroup')
+    require_collection(tree, service)
+
+
+@contextmanager
+def owned_service(command, root, log, tree, service):
+    proc = subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        yield proc
+    finally:
+        try:
+            proc.stdin.close()
+            if proc.wait(timeout=25) != 0:
+                with Path(log.name).open('rb') as failed:
+                    failed.seek(max(0, os.fstat(failed.fileno()).st_size - 2000))
+                    raise RuntimeError('transient gateway failed: ' + failed.read().decode(errors='replace'))
+        finally:
+            # Also check a failed launch or proof; never stop a scope to make this pass.
+            require_collection(tree, service)
+
+
+def service_python(env):
+    # Forward neither the manager environment nor the operator's shell to the gateway.
+    keys = ('HOME', 'PATH', 'TMPDIR', 'PYTHONPATH', 'PYTHONDONTWRITEBYTECODE', 'HERMES_HOME', 'HERMES_KANBAN_HOME',
+            'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS')
+    return ['/usr/bin/env', '-i', *(f'{k}={env[k]}' for k in keys), 'HERMES_DISABLE_LAZY_INSTALLS=1', sys.executable, '-I', '-B']
+
+
+@contextmanager
+def daemon(root, home, env, **_):
+    from tests.gateway.fixtures.local_recovery_probe import control, seed_offline_models_dev
+    from tests.waiting import wait_until
+    from tools import autonomous_resources as resources
+    from gateway.control_socket import resolve_server_socket_path
+    require(resolve_server_socket_path(home)[1] is None, 'use a shorter private TMPDIR for the control socket')
+    private_startup(root, home)
+    report = exclusive()
+    tree = resources.CGROUP_ROOT / report['manager'].lstrip('/')
+    service = resources.CGROUP_ROOT / report['aggregate']['cgroup'].lstrip('/') / UNIT
+    seed_offline_models_dev(home)
+    command = ['/usr/bin/systemd-run', '--user', '--wait', '--pipe', '--collect', '--quiet', '--same-dir',
+               '--service-type=exec', '--expand-environment=no', '--unit', UNIT, '--slice', resources.AUTONOMOUS_SLICE,
+               '-p', 'RuntimeMaxSec=480', '-p', 'TimeoutStopSec=10', '-p', f'OOMPolicy={resources.GATEWAY_OOMPOLICY}']
+    for name, value in resources.GATEWAY_LIMITS.items():
+        command.extend(['-p', f'{name}={value}'])
+    command.extend(['--', *service_python(env),
+                    '-c', "import runpy,sys; p=sys.argv.pop(); sys.path.insert(0,sys.argv.pop()); runpy.run_path(p)['gateway']()",
+                    str(root), str(FIXTURES / 'kanban_native_proof.py')])
+    with (home / 'first.log').open('w+') as log:
+        with owned_service(command, root, log, tree, service) as proc:
+            def ready():
+                require(proc.poll() is None, 'transient gateway exited before readiness: ' + str(proc.returncode))
+                try:
+                    desc = control(home, 'identify')
+                except (OSError, ValueError):
+                    return None
+                return desc if desc.get('state') == 'ready' else None
+
+            desc = wait_until(ready, timeout=120, interval=.1, what='private native gateway readiness')
+            report = resources.check_autonomous_boundary(pid=None)
+            (owner,) = report['gateways']
+            require(owner['unit'] == UNIT and desc['pid'] == owner['main_pid'] and desc['hermes_home'] == str(home),
+                    'private control socket does not belong to the transient gateway')
+            yield SimpleNamespace(pid=owner['main_pid'], poll=proc.poll), desc
+
+
+def reserved(home, gateway_pid, active, prepared, reservation, desc, *, guard):
+    from hermes_cli.kanban_runtime import process_start_time
+    from hermes_cli.kanban_runtime_generation import generation_manifest
+    from pm.environments import site_packages
+    row = json.loads((home / 'native-hello.json').read_text())
+    current = placement(prepared['pid'], gateway_pid, active.id, active.current_run_id)
+    lease = Path(f"/proc/{prepared['pid']}/cwd").resolve(strict=True)
+    require(lease.is_relative_to(home.parent), 'sealed worker cwd outside private proof tree')
+    manifest = generation_manifest(lease)  # the production reservation has just verified its digest
+    deps = str(site_packages(Path(sys.prefix)).resolve(strict=True))
+    require(manifest['paths'].get(deps) in manifest['imports'] and manifest['paths'][str(Path.cwd())] == 'source'
+            and all(manifest['identity'][k] == row['identity'][k] for k in ('generation', 'dependency_fingerprint')),
+            'worker did not seal the selected install and committed dependency environment')
+    plugins = Path(reservation['profile_id']) / 'plugins'
+    sealed = lease / manifest['paths'][str(plugins)] / 'cto-consequence-guard'
+    require(row['policy_plugin'] == {
+        'id': 'cto-consequence-guard', 'module_sha256': sha256(guard['__init__.py']).hexdigest(),
+        'manifest_sha256': sha256(guard['plugin.yaml']).hexdigest(),
+    } and all(
+        (sealed / name).resolve(strict=True).is_relative_to(lease)
+        and (sealed / name).read_bytes() == data == (plugins / 'cto-consequence-guard' / name).read_bytes()
+        for name, data in guard.items()), 'reserved executor did not bind and seal the frozen consequence guard')
+    require(current == row['kernel'] and row['phase'] == 'pre_import'
+            and row['claim'] == [active.id, active.current_run_id, active.claim_lock, prepared['attempt_id']]
+            and prepared['runtime_identity'] == row['identity'] == reservation['runtime_identity']
+            and row['identity']['pid'] == prepared['pid'] and row['identity']['start_time'] == process_start_time(prepared['pid'])
+            and desc['runtime_identity']['pid'] == gateway_pid
+            and desc['runtime_identity']['start_time'] == process_start_time(gateway_pid)
+            and all(desc['runtime_identity'][k] == row['identity'][k]
+                    for k in ('protocol', 'code_sha', 'fingerprint', 'module_root', 'version')),
+            'kernel witness does not match the reserved claim and gateway')
+    return dict(current, attempt_id=prepared['attempt_id'], execution_id=reservation['execution_id'],
+                gateway_start_time=desc['runtime_identity']['start_time'], instance_id=desc['instance_id'],
+                grant_pipe=row['grant_pipe'], policy_plugin=row['policy_plugin'])
+
+
+def require_same_gateway(kernel, desc, gateways, birth):
+    owner = kernel['gateway']
+    identity = desc['runtime_identity']
+    require(gateways == [owner] and desc['state'] == 'ready' and desc['pid'] == identity['pid'] == owner['main_pid']
+            and birth == identity['start_time'] == kernel['gateway_start_time']
+            and desc['instance_id'] == kernel['instance_id'], 'post-Stop control belongs to a different gateway')
+
+
+def collected(home, store, reservation, kernel):
+    from tests.waiting import wait_until
+    from tests.gateway.fixtures.local_recovery_probe import control
+    from tools.autonomous_resources import CGROUP_ROOT, check_autonomous_boundary
+    from hermes_cli.kanban_runtime import process_start_time
+    scope = CGROUP_ROOT / kernel['worker_cgroup'].lstrip('/')
+    wait_until(lambda: not scope.exists() and listed_units() == [UNIT], timeout=20, interval=.2, what='worker scope collection')
+    require_same_gateway(kernel, control(home, 'identify'), check_autonomous_boundary(pid=None)['gateways'],
+                         process_start_time(kernel['gateway']['main_pid']))
+    require(not (home / 'hook-effect').exists() and not store.execute(
+        "SELECT 1 FROM messages WHERE session_id=? AND role IN ('assistant','tool') LIMIT 1",
+        (reservation['session_id'],)).fetchone(), 'unexpected model or tool activity')
+    return dict(kernel=kernel, placement='native-cgroup-v2', same_gateway=True, post_stop_same_gateway=True,
+                no_tool_calls=True, worker_scope_removed=True)
+
+
+def expose_drivers():
+    # Expose trusted test drivers as tests.* only, not the source runtime.
+    tests = ModuleType('tests')
+    tests.__path__ = [str(FIXTURES.parents[1])]
+    sys.modules['tests'] = tests
+
+
+def run(policy_root):
+    armed_guest()
+    no_ambient_inputs(Path.cwd())
+    private_interpreter(Path.cwd())
+    source = Path(policy_root) / 'plugins/consequence_guard'
+    guard = {name: (source / name).read_bytes() for name in ('__init__.py', 'plugin.yaml')}
+
+    def stage_policy(owner):
+        plugin = owner / 'plugins' / 'cto-consequence-guard'
+        plugin.mkdir(parents=True)
+        for name, data in guard.items():
+            path = plugin / name
+            path.write_bytes(data)
+            path.chmod(0o400)
+
+    expose_drivers()
+    from tests.gateway.fixtures import kanban_owner_probe
+    kanban_owner_probe.main(native=SimpleNamespace(daemon=daemon, reserved=partial(reserved, guard=guard), collected=collected,
+        stage_policy=stage_policy, private_startup=private_startup, final_counts=final_counts,
+        model_peer=lambda: HTTPServer(('127.0.0.1', 0), NativePeer)))

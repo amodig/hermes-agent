@@ -84,7 +84,6 @@ from hermes_cli import kanban_runtime as runtime
 import fixture_early
 import third_party_early
 
-runtime.worker_bootstrap_from_env()
 runtime.worker_bootstrap_post_import(wait_for_grant=False)
 assert os.environ.get("HERMES_KANBAN_RUNTIME_GRANTED") != "1"
 runtime.worker_bootstrap_after_constructor()
@@ -130,10 +129,15 @@ def _prepare_fixture_generation(
     with patch.dict(os.environ, resources), patch.object(
         generations, "_runtime_import_roots", return_value=[root.parent / "site-packages"],
     ):
-        return prepare(
+        generation = prepare(
             runtime_identity(root), workspace=workspace, profile_home=profile_home,
             project_plugins_enabled=project_plugins_enabled,
         )
+    # Fixture controls belong to the prepared test generation, never the worker's host allowlist.
+    for key in ("HERMES_TEST_RUNTIME_RECEIPT", "HERMES_TEST_RUNTIME_RELEASE", "HERMES_TEST_SDK"):
+        if key in os.environ:
+            generation.env[key] = os.environ[key]
+    return generation
 
 
 def _wait_for_receipt(path: Path) -> dict:
@@ -161,6 +165,9 @@ class KanbanConformanceFixture(unittest.TestCase):
             clear=False,
         )
         self.env.start()
+        implementer = Path(self.home.name) / "profiles" / "implementer"
+        implementer.mkdir(parents=True)
+        (implementer / "config.yaml").write_text("{}\n", encoding="utf-8")
         self.conn = sqlite3.connect(":memory:")
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(kb.SCHEMA_SQL)

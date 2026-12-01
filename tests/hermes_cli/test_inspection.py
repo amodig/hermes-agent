@@ -166,7 +166,9 @@ def installation(tmp_path):
                         ignore=shutil.ignore_patterns("__pycache__", "web_dist", "node_modules"))
     # Unchanged dependencies remain source-backed; the inspection and PM owners above are real copies.
     for path in ROOT.iterdir():
-        if path.suffix == ".py" or path.name in {"agent", "gateway", "plugins", "providers", "tools", "hermes_platform"}:
+        if path.suffix == ".py" or path.name in {
+            "agent", "gateway", "plugins", "providers", "tools", "hermes_platform", "utils",
+        }:
             (root / path.name).symlink_to(path, target_is_directory=path.is_dir())
     (root / "pyproject.toml").write_text('[project]\nname="inspection-fixture"\nversion="1.0"\n', encoding="utf-8")
     (root / "uv.lock").write_text("version = 1\n", encoding="utf-8")
@@ -221,8 +223,9 @@ def installation(tmp_path):
         "from pm.lock import Facts; from pm.packages import Venv; from pm.environments import runtime_facts_path; "
         f"Facts(runtime_facts_path(root)).record_state('venv', Venv(root).expected_stamp([]), [], environment=Path({str(environment)!r}))"
     )
-    subprocess.run([str(python), "-I", "-B", "-c", prepare], cwd=root, env=env,
-                   capture_output=True, text=True, encoding="utf-8", check=True)
+    prepared = subprocess.run([str(python), "-I", "-B", "-c", prepare], cwd=root, env=env,
+                              capture_output=True, text=True, encoding="utf-8")
+    assert prepared.returncode == 0, prepared.stderr
     tripwires = """
 def forbidden(*a, **kw): raise AssertionError('inspection called a mutator')
 import hermes_cli.runtime_state as state, hermes_cli._early_recovery as recovery
@@ -487,14 +490,15 @@ def test_native_config_redacts_credentials(installation, redaction_opt_out):
     root, home, state, environment, site, run = installation
     config = home / "profiles/a/config.yaml"
     config.write_text(config.read_text(encoding="utf-8-sig")  # windows-footgun: ok — nested read accepts BOM; outer write uses UTF-8
-                      + "mcp_servers:\n  private:\n    headers:\n      Authorization: Bearer do-not-disclose-this-secret\n",
+                      + "mcp_servers:\n  private:\n    headers:\n      Authorization: Bearer do-not-disclose-this-secret\n      api_key: 912837465019\n",
                       encoding="utf-8")
     if redaction_opt_out:
         (home / "profiles/a/.env").write_text("HERMES_REDACT_SECRETS=false\n", encoding="utf-8")
-    for key in ("mcp_servers.private.headers.Authorization", "mcp_servers"):
+    for key in ("mcp_servers.private.headers.Authorization", "mcp_servers.private.headers.api_key", "mcp_servers"):
         result = run("config-get", key=key)
         assert result.returncode == 0, result.stderr
         assert "do-not-disclose-this-secret" not in result.stdout + result.stderr
+        assert "912837465019" not in result.stdout + result.stderr
 
 
 @pytest.mark.skipif(os.name == "nt", reason="user systemd inspection")

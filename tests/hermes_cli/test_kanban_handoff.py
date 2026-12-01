@@ -879,7 +879,7 @@ def _moved_head_review(conn, repo: Path, base: str, branch: str):
 
 
 def test_moved_head_review_does_not_starve_ready_dispatch(
-    kanban_home, tmp_path, monkeypatch, all_assignees_spawnable
+    kanban_home, tmp_path, monkeypatch, all_assignees_spawnable, fake_executor_dispatch
 ):
     """Cap 1: the ineligible review consumes no slot; the ready card spawns."""
     import hermes_cli.config as cfgmod

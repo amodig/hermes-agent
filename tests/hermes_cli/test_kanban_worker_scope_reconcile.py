@@ -179,6 +179,32 @@ def test_reaping_completed_scope_does_not_touch_a_live_second_worker(conn, monke
         live.wait(timeout=10)
 
 
+def test_closed_embedded_run_reaps_only_after_executor_exit(conn, monkeypatch):
+    import psutil
+    from hermes_cli.process_identity import worker_birth
+    task = kb.create_task(conn, title="separate executor", assignee="implementer")
+    run = 367
+    lock = kb._host_prefix() + "owned"
+    unit = _unit_name(task, run_id=run)
+    stopped = _stub(monkeypatch, f"{WORKERS_GROUP}/{unit}")
+    with subprocess.Popen(["sleep", "60"]) as executor:
+        try:
+            witness = dict(pid=executor.pid, birth=worker_birth(psutil.Process(executor.pid)),
+                started_at=kbd._process_fingerprint(executor.pid), board_file=list(conn._hermes_kanban_file_identity[-2:]),
+                claim_lock=lock, attempt_id=PREPARATION_ID)
+            _insert_run(conn, task, run, worker_pid=_dead_pid(), metadata={
+                "dispatch_attempt": PREPARATION_ID, "dispatch_executor": witness})
+            with kb.write_txn(conn):
+                conn.execute("UPDATE task_runs SET claim_lock=? WHERE id=?", (lock, run))
+                kb._append_event(conn, task, "executor_prepared", witness, run_id=run)
+            assert kwr.reconcile_orphan_worker_scopes(conn)[0]["reason"] == "executor_exit_unproven"
+            assert stopped == []
+        finally:
+            executor.terminate()
+    assert kwr.reconcile_orphan_worker_scopes(conn)[0]["pid"] == executor.pid
+    assert stopped == [unit]
+
+
 def test_scope_is_reaped_only_when_its_own_attempt_ended_and_its_worker_is_gone(conn, monkeypatch):
     """The decision table: one exact reap, and every refusal fail-closed."""
     # --- reaped: the ended attempt's scope, by preparation id and by run id ---

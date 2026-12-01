@@ -75,3 +75,16 @@ def test_external_prefetch_timeout_from_active_config(tmp_path, monkeypatch, set
     }}, False, "cli")
     assert agent._memory_manager.get_provider("fixture") is provider
     assert agent._memory_manager._external_prefetch_timeout == expected
+
+
+def test_a_gateway_hosted_cli_session_prints_the_startup_warning_on_its_first_turn():
+    """``hermes chat`` runs its agent in the gateway: built before the viewer's print sink is wired, a
+    startup line printed during init reached only the gateway's stdout log. It prints on the first turn, once."""
+    agent = StartupAgent("cli")
+    agent._gateway_session_key = "agent:main:cli:dm:local"
+    agent._warning_presentation_enabled = lambda: True
+    agent._emit_startup_warning("✓ Something moved out of core — installed its plugin.")
+    assert agent.printed == []
+    agent._replay_startup_warnings()  # first turn: the viewer's sink is wired now
+    agent._replay_startup_warnings()
+    assert agent.printed == ["✓ Something moved out of core — installed its plugin."]

@@ -667,8 +667,8 @@ def _diagnostics() -> Dict[str, Any]:
 BOUNDED_CONTROL_SCHEMA = {
     "name": TOOL_NAME,
     "description": (
-        "Run one bounded, typed control operation from a fixed table in its own transient "
-        "systemd service inside the autonomous boundary. It never consumes a heavy-worker "
+        "Run one fixed, typed control operation in a transient systemd service. "
+        "It stays inside the autonomous boundary, never consumes a heavy-worker "
         "slot (workers stay capped), never runs arbitrary commands, and never accepts an "
         "executable, argv, environment, cwd, timeout, URL, unit or shell. Use it for the "
         "bounded GitHub issue read/comment operations and for read-only runtime inventory "

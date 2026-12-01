@@ -18,6 +18,7 @@ from telegram.request import RequestData
 from telegram.request._requestparameter import RequestParameter
 
 from hermes_cli.sqlite_util import open_db, transaction
+from hermes_constants import get_default_hermes_root
 
 MAX_ROWS = 10_000
 MAX_PAYLOAD_BYTES = 1_048_576
@@ -39,8 +40,7 @@ class PollingInbox:
         self.allowed_offset = 0
         self.failure_event = asyncio.Event()
         self.on_failure = on_failure
-        from agent.estop import _canonical_root
-        self.hold_paths = (self.path.parent.parent / "ESTOP", _canonical_root() / "ESTOP")
+        self.hold_paths = (self.path.parent.parent / "ESTOP", get_default_hermes_root() / "ESTOP")
 
     def held(self):
         for path in self.hold_paths:

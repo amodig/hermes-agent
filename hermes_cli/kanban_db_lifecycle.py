@@ -1314,12 +1314,14 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
             "acceptance gates are unchanged."
         )
         lines.append("")
-    _kb._ctx_attachments(lines, _kb.list_attachments(conn, task_id))
-    _kb._ctx_prior_attempts(lines, conn, task_id, now)
-    _kb._ctx_header(lines, task, effective_goal=effective_goal)
-    _kb._ctx_parent_results(lines, conn, task_id, now)
-    _kb._ctx_role_history(lines, conn, task, now)
-    _kb._ctx_comments(lines, _kb.list_comments(conn, task_id), now)
+    from hermes_cli import kanban_db_context as context
+
+    context._ctx_attachments(lines, _kb.list_attachments(conn, task_id))
+    context._ctx_prior_attempts(lines, conn, task_id, now)
+    context._ctx_header(lines, task, effective_goal=effective_goal)
+    context._ctx_parent_results(lines, conn, task_id, now)
+    context._ctx_role_history(lines, conn, task, now)
+    context._ctx_comments(lines, _kb.list_comments(conn, task_id), now)
     return "\n".join(lines).rstrip() + "\n"
 from hermes_cli.kanban_db_lifecycle_claims import (
     _CLAIM_EXECUTION_FIELDS,

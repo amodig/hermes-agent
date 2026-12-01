@@ -57,7 +57,7 @@ from hermes_cli.worker_execution_common import (
     MAX_SERVICES_PER_RECIPE, MAX_TIMEOUT_SECONDS, PAGE_DEFAULT_LINES, POLICY_PLUGIN_ID,
     POLICY_PLUGIN_MANIFEST, POLICY_PLUGIN_MODULE, POLICY_PROTOCOL, REQUIRED_HOOK,
     RESERVED_BASENAME_ALLOWED, RESERVED_BASENAME_PREFIX, RESERVED_BASENAMES,
-    RESERVED_COMPONENTS, TOOL_INSPECT, TOOL_VERIFY, ExecutionAuthority, ExecutionGrant,
+    RESERVED_COMPONENTS, TOOL_INSPECT, TOOL_VERIFY, ExecutionAuthority, ExecutionGrant, ExecutionIntent,
     FrozenDict, WorkerExecutionError, WorkerExecutionRefused, WorkerExecutionUnavailable,
     _DIGEST_RE, _GIT, _IMAGE_RE, _OBJECT_ID_RE, _SERVICE_ID_RE, _VERIFY_LOCK, _bounded,
     _freeze_mapping, _freeze_recipes, _record_value, _refuse, canonical_bytes, digest_of,
@@ -280,15 +280,15 @@ def parse_policy(section: Any) -> WorkerExecutionPolicy:
 def load_policy() -> Optional[WorkerExecutionPolicy]:
     """Read ``kanban.worker_execution`` from the dispatcher's own process home.
 
-    The override is pinned to :func:`get_process_hermes_home` so an active profile
+    The override is pinned to :func:`get_routing_process_hermes_home` so an active profile
     scope (or an inherited environment value the worker will later carry) can never
     substitute another home's policy. Only the dispatcher process reads this; the
     worker consumes the frozen grant.
     """
     from hermes_cli.config import load_config_readonly
-    from hermes_constants import get_process_hermes_home, reset_hermes_home_override, set_hermes_home_override
+    from hermes_constants import get_routing_process_hermes_home, reset_hermes_home_override, set_hermes_home_override
 
-    token = set_hermes_home_override(get_process_hermes_home())
+    token = set_hermes_home_override(get_routing_process_hermes_home())
     try:
         config = load_config_readonly()
     except Exception as exc:  # a broken config must grant nothing
@@ -605,13 +605,16 @@ def resolve_review_context(db_path: str, task_id: str) -> tuple[str, Optional[di
     unreadable board yields ``unknown``: metadata startup still works, commit diffs
     and working diffs are both refused.
     """
-    from hermes_cli import kanban_db
     from hermes_cli.worker_startup import _open_board
-
     try:
-        connection = _open_board(db_path)
+        with contextlib.closing(_open_board(db_path)) as connection:
+            return _review_context(connection, task_id)
     except Exception:
         return "unknown", None
+
+
+def _review_context(connection, task_id):
+    from hermes_cli import kanban_db
     try:
         row = connection.execute(
             "SELECT status, lifecycle_contract FROM tasks WHERE id = ?", (task_id,),
@@ -662,13 +665,9 @@ def resolve_review_context(db_path: str, task_id: str) -> tuple[str, Optional[di
         return role, {"base": base, "head": head}
     except Exception:
         return "unknown", None
-    finally:
-        with contextlib.suppress(Exception):
-            connection.execute("ROLLBACK")
-        connection.close()
 
 
-def resolve_execution_grant(
+def resolve_execution_intent(
     *,
     profile_home: Optional[str],
     workspace: str,
@@ -677,9 +676,9 @@ def resolve_execution_grant(
     board: str,
     db_path: str,
     preparation_id: str,
-    runtime_identity: Any,
-) -> tuple[Optional["ExecutionGrant"], Optional[str]]:
-    """Resolve and validate configured authority; ``(None, reason)`` grants nothing."""
+    claim_connection=None,
+) -> tuple[Optional[ExecutionIntent], Optional[str]]:
+    """Resolve in the dispatcher before an executor exists; an intent cannot be sent as a grant."""
     try:
         policy = load_policy()
     except WorkerExecutionError as exc:
@@ -738,7 +737,10 @@ def resolve_execution_grant(
     plugin = _policy_plugin_digests(profile_home)
     if plugin is None:
         return None, "policy_plugin_unavailable"
-    role, review = resolve_review_context(db_path, task_id)
+    role, review = (_review_context(claim_connection, task_id) if claim_connection is not None
+                    else resolve_review_context(db_path, task_id))
+    if claim_connection is not None and role == "unknown":
+        return None, "candidate_workspace_unavailable"
     if role == "review":
         # A reviewer or tester executes against an immutable candidate commit. If the
         # board cannot name that pair, or the workspace is not sitting on it, there is
@@ -749,7 +751,7 @@ def resolve_execution_grant(
         head = _workspace_head_from_identity(git) if git is not None else None
         if head is None or head.lower() != review["head"].lower():
             return None, "candidate_workspace_unavailable"
-    from hermes_constants import get_process_hermes_home
+    from hermes_constants import get_routing_process_hermes_home
 
     parent = Path(tempfile.gettempdir()) / "hermes-worker-execution"
     try:
@@ -757,7 +759,7 @@ def resolve_execution_grant(
         os.chmod(parent, 0o700)
         run_parent = parent / preparation_id
         run_parent.mkdir(mode=0o700, exist_ok=True)
-        journal_dir = get_process_hermes_home() / "worker-executions" / preparation_id
+        journal_dir = get_routing_process_hermes_home() / "worker-executions" / preparation_id
         journal_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         parent_info = os.lstat(parent)
         run_parent_info = os.lstat(run_parent)
@@ -767,8 +769,7 @@ def resolve_execution_grant(
     for path in (parent, run_parent, journal_dir):
         if path.is_symlink() or os.lstat(path).st_mode & 0o077:
             return None, "execution_directory_insecure"
-    identity = runtime_identity
-    grant = ExecutionGrant(
+    intent = ExecutionIntent(
         policy_digest=policy.digest,
         task_id=task_id,
         profile=profile,
@@ -783,11 +784,6 @@ def resolve_execution_grant(
         recipes=tuple({"id": recipe.id, **recipe.as_dict()} for recipe in entry.recipes),
         review=review,
         policy_plugin=plugin,
-        runtime={
-            "generation": str(getattr(identity, "generation", "") or ""),
-            "dependency_fingerprint": str(getattr(identity, "dependency_fingerprint", "") or ""),
-            "code_sha": str(getattr(identity, "code_sha", "") or ""),
-        },
         execution_parent={
             "path": str(run_parent), "device": int(run_parent_info.st_dev),
             "inode": int(run_parent_info.st_ino),
@@ -801,7 +797,26 @@ def resolve_execution_grant(
             "inode": int(parent_info.st_ino),
         },
     )
-    return grant, None
+    return intent, None
+
+
+def resolve_execution_grant(*, runtime_identity, **claim) -> tuple[Optional[ExecutionGrant], Optional[str]]:
+    """The legacy native handshake resolves intent only after verifying its sealed worker."""
+    intent, reason = resolve_execution_intent(**claim)
+    if intent is None:
+        return None, reason
+    return seal_execution_intent(intent, runtime_identity)
+
+
+def seal_execution_intent(intent: ExecutionIntent, runtime_identity) -> tuple[Optional[ExecutionGrant], Optional[str]]:
+    """Bind the dispatcher's earlier decision to the owner's verified generation; do not reload config."""
+    if not runtime_identity.generation or not runtime_identity.dependency_fingerprint:
+        return None, "runtime_unsealed"
+    return ExecutionGrant(**vars(intent), runtime={
+        "generation": runtime_identity.generation,
+        "dependency_fingerprint": runtime_identity.dependency_fingerprint,
+        "code_sha": runtime_identity.code_sha,
+    }), None
 
 
 def _workspace_head_from_identity(git: Mapping[str, Any]) -> Optional[str]:

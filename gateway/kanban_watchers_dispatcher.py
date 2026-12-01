@@ -130,7 +130,7 @@ class _KanbanDispatcher:
     CORRUPT_BOARD_RETRY_AFTER_SECONDS = 300
 
     def __init__(self, kb: Any, settings: _DispatcherSettings, should_stop=None,
-                 grant_guard=None) -> None:
+                 grant_guard=None, handoff=None) -> None:
         self.kb = kb
         self.settings = settings
         # Called on every tick so a drain/stop that starts mid-tick cancels the
@@ -138,6 +138,7 @@ class _KanbanDispatcher:
         self.should_stop = should_stop
         # Held across the final stop re-check and the grant, so a drain cannot
         # land between the decision and the grant (see the gateway mixin).
+        self.handoff = handoff
         self.grant_guard = grant_guard
         self.disabled_corrupt_boards: dict[str, tuple[tuple[str, int | None, int | None], float]] = {}
         _kbd()._freeze_runtime_identity()
@@ -220,6 +221,9 @@ class _KanbanDispatcher:
             from hermes_cli import kanban_db as _kb
             with _kb.pin_first_board_resolution():
                 conn = _kbc().connect(board=slug)
+                _kbc().canonical_dispatch_db(conn, slug)
+                if self.handoff is not None:
+                    kwargs["_embedded"] = self.handoff
                 return _kbd().dispatch_once(
                     conn, board=slug, should_stop=self.should_stop,
                     grant_guard=self.grant_guard, **kwargs,
@@ -242,6 +246,8 @@ class _KanbanDispatcher:
             if conn is not None:
                 with contextlib.suppress(Exception):
                     conn.close()
+            if self.handoff is not None:
+                self.handoff.flush()  # Owner connections attest only after the thread-local tick lock exits.
 
     def tick_once(self) -> list[tuple[str, Optional[object]]]:
         """Run one dispatch_once per board. Returns (slug, result) pairs.
@@ -297,6 +303,7 @@ class _KanbanDispatcher:
         """
         try:
             from hermes_cli import kanban_decompose as _decomp
+            from hermes_cli.kanban_db import scoped_current_board
         except Exception as exc:  # pragma: no cover
             logger.warning("kanban auto-decompose: import failed (%s); skipping", exc)
             return 0
@@ -307,8 +314,10 @@ class _KanbanDispatcher:
             for slug in self._board_slugs():
                 if attempted >= auto_decompose_per_tick:
                     break
-                # The decomposer connects without a board kwarg; scope only this tick.
-                with _kb.scoped_current_board(slug):
+                # The decomposer connects with no board kwarg. Pin the board for this context only: an
+                # env pin is process-wide, so for the whole aux-LLM call every gateway turn, kanban tool
+                # and spawned subprocess that names no board would resolve this one instead.
+                with scoped_current_board(slug):
                     try:
                         triage_ids = _decomp.list_triage_ids()
                     except Exception as exc:
@@ -367,15 +376,14 @@ def _default_profile_secret_scope():
     LLM reads ``auxiliary.*`` from ``get_hermes_home()``, so its credentials come
     from that same home. No-op for single-profile gateways.
     """
-    from agent.secret_scope import (
-        build_profile_secret_scope, is_multiplex_active, reset_secret_scope, set_secret_scope)
+    from agent.secret_scope import is_multiplex_active, reset_secret_scope, set_secret_scope
     from hermes_constants import get_hermes_home
+    from tui_gateway.launch_profile_policy import owner_secret_scope
 
     if not is_multiplex_active():
         yield
         return
-    token = set_secret_scope(
-        build_profile_secret_scope(Path(get_hermes_home())), profile_home=str(get_hermes_home()))
+    token = set_secret_scope(owner_secret_scope(Path(get_hermes_home())), profile_home=str(get_hermes_home()))
     try:
         yield
     finally:

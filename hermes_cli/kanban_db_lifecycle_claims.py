@@ -220,18 +220,26 @@ def _claim_and_open_run(
     )
     return run_id
 
+def _claim_assignee_matches(conn: sqlite3.Connection, task_id: str, expect_assignee: Optional[str]) -> bool:
+    # The caller holds the write lock through every pre-claim side effect and the final CAS.
+    return expect_assignee is None or conn.execute(
+        "SELECT 1 FROM tasks WHERE id = ? AND assignee = ?", (task_id, expect_assignee),
+    ).fetchone() is not None
+
+
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None, runtime_identity: Any = None,
     worker_pid: Optional[int] = None, worker_start_time: Optional[int] = None,
     preparation_id: Optional[str] = None,
     expected_task: Any = None,
+    expect_assignee: Optional[str] = None,
     fire_hook: bool = True,
 ) -> Optional[_kb.Task]:
     """Atomically transition ``ready -> running``.
 
     Returns the claimed ``Task`` on success, ``None`` if the task is not
-    claimable or shared admission is busy/unavailable.
+    claimable, its assignee changed, or shared admission is busy/unavailable.
     """
     runtime_claim = _runtime_claim_metadata(
         runtime_identity, worker_pid, worker_start_time, preparation_id,
@@ -243,6 +251,8 @@ def claim_task(
         if not acquired or not _claim_connection_is_current(conn):
             return None
         with _kb.write_txn(conn):
+            if not _claim_assignee_matches(conn, task_id, expect_assignee):
+                return None
             handoff_error = _parent_handoff_start_error(conn, task_id)
             if handoff_error is not None:
                 _record_parent_handoff_start_error(conn, task_id, handoff_error)
@@ -296,6 +306,7 @@ def claim_review_task(
     worker_pid: Optional[int] = None, worker_start_time: Optional[int] = None,
     preparation_id: Optional[str] = None,
     expected_task: Any = None,
+    expect_assignee: Optional[str] = None,
     fire_hook: bool = True,
 ) -> Optional[_kb.Task]:
     """Atomic ``review -> running`` (None when lost or admission is unavailable).
@@ -313,6 +324,8 @@ def claim_review_task(
         if not acquired or not _claim_connection_is_current(conn):
             return None
         with _kb.write_txn(conn):
+            if not _claim_assignee_matches(conn, task_id, expect_assignee):
+                return None
             handoff_error = _parent_handoff_start_error(conn, task_id)
             if handoff_error is not None:
                 _record_parent_handoff_start_error(conn, task_id, handoff_error)
@@ -390,12 +403,18 @@ def release_stale_claims(
         "WHERE status = 'running' AND claim_expires IS NOT NULL "
         "  AND claim_expires < ?", (now,),
     ).fetchall()
+    from hermes_cli.kanban_owner_recovery import (
+        owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error,
+    )
+
     for row in stale:
+        if owner_reclaim_blocked(conn, row["id"]):
+            continue
         host_local = (row["claim_lock"] or "").startswith(host_prefix)
-        hb = row["last_heartbeat_at"]
+        hb = _kb._to_epoch(row["last_heartbeat_at"])
         # Backstop: a heartbeat older than the max-stale threshold means no
         # observable progress — reclaim even if the PID is alive (logic loop).
-        heartbeat_stale = hb is not None and (now - int(hb)) > _kb.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
+        heartbeat_stale = hb is not None and (now - hb) > _kb.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
         started_at = row["worker_started_at"]
         if (host_local and row["worker_pid"] and _kb._worker_alive(row["worker_pid"], started_at)
                 and not heartbeat_stale):
@@ -413,6 +432,11 @@ def release_stale_claims(
             )
             continue
         with _kb.write_txn(conn):
+            # An interpreter may have bound without changing worker_pid or claim_lock.
+            if owner_reclaim_blocked_after_kill(
+                conn, row["id"], signalled=bool(termination.get("termination_attempted")),
+            ):
+                continue
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
@@ -424,14 +448,15 @@ def release_stale_claims(
             )
             if cur.rowcount != 1:
                 continue
+            error = reclaim_error(conn, row["id"], row["claim_lock"])
             run_id = _kb._record_reclaim(
                 conn, row["id"], termination,
-                error=f"stale_lock={row['claim_lock']}",
+                error=error,
                 payload={
                     "stale_lock": row["claim_lock"],
                     "worker_pid": _kb._opt_int(row["worker_pid"]),
-                    "claim_expires": int(row["claim_expires"]),
-                    "last_heartbeat_at": _kb._opt_int(row["last_heartbeat_at"]),
+                    "claim_expires": _kb._to_epoch(row["claim_expires"]),
+                    "last_heartbeat_at": hb,
                     "now": now,
                     "host_local": host_local,
                     "heartbeat_stale": bool(heartbeat_stale),
@@ -440,7 +465,7 @@ def release_stale_claims(
             )
             reclaimed += 1
             tripped = _kb._record_task_failure(
-                conn, row["id"], f"stale_lock={row['claim_lock']}",
+                conn, row["id"], error,
                 outcome="reclaimed", failure_limit=failure_limit,
                 release_claim=False, end_run=False,
                 event_payload_extra={"worker_pid": _kb._opt_int(row["worker_pid"]), "retry_status": retry_status},

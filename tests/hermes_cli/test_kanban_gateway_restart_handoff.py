@@ -1,4 +1,4 @@
-"""Managed-gateway isolation for dispatcher-owned immutable Kanban workers."""
+"""Sealed-generation components and Kanban resource-boundary controls."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from tests.hermes_cli import kanban_conformance_fixture as MODULE
 REAL_REQUIRE_AUTONOMOUS_BOUNDARY = process_mod.require_autonomous_boundary
 REAL_CHECK_AUTONOMOUS_WORKER = autonomous_mod.check_autonomous_worker
 from tests.hermes_cli.test_kanban_runtime_generation import (
+    _install_profile_readers,
     _install_memory_loaders,
     _write_memory_provider,
 )
@@ -43,9 +44,9 @@ def worker_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     profile.mkdir(parents=True)
     root.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
     profile.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))
-    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_BIN", raising=False)
     monkeypatch.delenv("INVOCATION_ID", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -66,6 +67,8 @@ def worker_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     source = tmp_path / "install"
     MODULE._make_runtime_fixture(source)
+    _install_profile_readers(source)
+    shutil.copy2(MODULE.RUNTIME_ROOT / "hermes_cli/_startup_fast.py", source / "hermes_cli/_startup_fast.py")
     prepared = []
 
     def prepare(_expected, *, workspace=None, profile_home=None, project_plugins_enabled=None):
@@ -101,24 +104,6 @@ def worker_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture
-def worker_boot_boundary(monkeypatch):
-    """Own a private worker slice for real bootstrap on busy Kanban hosts."""
-    if sys.platform != "linux":
-        yield None
-        return
-    from tests._fixtures import autonomous_slice as fixture
-
-    fixture.require_user_bus()
-    with fixture.disposable_boundary(
-        high_bytes=fixture.HERMES_BOOT_HIGH_BYTES,
-        max_bytes=fixture.HERMES_BOOT_MAX_BYTES,
-        swap_bytes=fixture.HERMES_BOOT_SWAP_BYTES,
-    ) as boundary:
-        boundary.install(monkeypatch)
-        yield boundary
-
-
-@pytest.fixture
 def forbid_worker_spawn(monkeypatch: pytest.MonkeyPatch):
     real_popen = subprocess.Popen
     # The one process a failing launch is allowed to run: a bounded, read-only
@@ -138,60 +123,49 @@ def forbid_worker_spawn(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(subprocess, "Popen", guarded_popen)
 
 
-def _finish_launch(launch) -> None:
-    if launch.cancel:
-        launch.cancel()
-    deadline = time.monotonic() + 5
-    while kbd._pid_alive(launch.pid) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    kbd.reap_worker_zombies()
-    generations.sweep_runtime_generations()
+def _capture_component(workspace, task):
+    """Capture the assigned profile for a generation test, without a board claim or executor grant."""
+    from hermes_cli.kanban_worker_runtime import _worker_project_plugins_enabled
+    from hermes_cli.kanban_worker_env import worker_client_env
+    profile = workspace.parent / ".hermes" / "profiles" / task.assignee
+    host = {name: os.environ[name] for name in (
+        "PATH", "SystemRoot", "HOME", "HERMES_MANAGED_DIR", "HERMES_ENABLE_PROJECT_PLUGINS", "ANTHROPIC_API_KEY",
+    ) if name in os.environ}
+    env = worker_client_env(host, profile)
+    env.update(HERMES_HOME=str(profile), HERMES_PROFILE=task.assignee)
+    enabled = _worker_project_plugins_enabled(env)
+    generation = generations.prepare_runtime_generation(None, workspace=str(workspace), profile_home=str(profile),
+                                                       project_plugins_enabled=enabled)
+    return generation, {**env, **generation.env, "HERMES_ENABLE_PROJECT_PLUGINS": str(int(enabled))}
 
 
-@pytest.mark.live_system_guard_bypass  # private transient worker slice on Linux
-def test_worker_generation_scopes_profile_board_and_secrets_before_grant(
-    worker_setup, worker_boot_boundary, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _run_component(workspace, generation, env):
+    result = subprocess.run(generation.command_prefix, cwd=workspace, env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr
+    observed = json.loads((workspace.parent / "receipt.json").read_text())
+    assert not observed["granted"] and not observed["claim"]
+    return observed
+
+
+def test_profile_generation_neither_grants_nor_inherits_dispatcher_secrets(worker_setup, monkeypatch):
     workspace, task = worker_setup
     monkeypatch.setenv("ANTHROPIC_API_KEY", "must-not-cross-profile")
-    monkeypatch.setattr("agent.secret_scope.is_multiplex_active", lambda: True)
-    launch = kbd._default_spawn(task, str(workspace), board="review", defer_grant=True)
-    receipt = workspace.parent / "receipt.json"
-    generation = kbd._worker_runtime_snapshots[launch.launcher_pid]
-    try:
-        assert not receipt.exists()
-        launch.grant(task.current_run_id, task.claim_lock)
-        observed = MODULE._wait_for_receipt(receipt)
-        assert observed["argv"][:2] == ["-p", "coder"]
-        assert observed["argv"][-3:] == ["chat", "-q", f"work kanban task {task.id}"]
-        assert observed["cwd"] == str(workspace)
-        assert observed["profile"] == "coder"
-        assert observed["home"] == str(workspace.parent / ".hermes" / "profiles" / "coder")
-        assert observed["task"] == task.id
-        assert observed["board"] == "review"
-        assert observed["run"] == "23"
-        assert observed["claim"] == task.claim_lock
-        assert observed["secret"] is None
-        assert all(Path(location).is_relative_to(generation) for location in observed["locations"])
-    finally:
-        _finish_launch(launch)
-    assert not generation.exists()
+    generation, env = _capture_component(workspace, task)
+    observed = _run_component(workspace, generation, env)
+    assert observed["secret"] is None and observed["profile"] == task.assignee
+    assert observed["home"] == str(workspace.parent / ".hermes" / "profiles" / task.assignee)
+    assert all(Path(path).is_relative_to(generation.root) for path in observed["locations"])
 
 
-@pytest.mark.live_system_guard_bypass  # private transient worker slice on Linux
 @pytest.mark.parametrize("profile_change", ["mutate", "remove"])
 def test_worker_captures_assigned_profile_plugins_before_child_imports(
-    worker_setup, worker_boot_boundary, monkeypatch, profile_change,
+    worker_setup, monkeypatch, profile_change,
 ):
     workspace, task = worker_setup
     source = workspace.parent / "install"
     dispatcher_home = workspace.parent / ".hermes" / "profiles" / "cto"
     worker_home = dispatcher_home.with_name(task.assignee)
-    repository = Path(__file__).resolve().parents[2]
-    (source / "providers").mkdir()
-    for name in ("__init__.py", "base.py"):
-        shutil.copy2(repository / "providers" / name, source / "providers" / name)
-    shutil.copy2(repository / "hermes_constants.py", source / "hermes_constants.py")
     for home, label in ((dispatcher_home, "dispatcher"), (worker_home, "assigned")):
         plugin = home / "plugins" / "model-providers" / "profile-fixture"
         plugin.mkdir(parents=True)
@@ -205,7 +179,7 @@ def test_worker_captures_assigned_profile_plugins_before_child_imports(
         )
         (plugin / "resource.txt").write_text(f"{label} resource", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(dispatcher_home))
-    # This module loads before the first bootstrap handshake, not just after the grant.
+    # Probe provider discovery from the captured generation.
     (source / "fixture_early.py").write_text(
         """
 import importlib
@@ -222,38 +196,25 @@ value = {
 """,
         encoding="utf-8",
     )
-    restart_safe_argv = kbd._restart_safe_worker_argv
-
-    def change_profile_before_spawn(task, command, *, preparation_id=None):
-        command = restart_safe_argv(task, command, preparation_id=preparation_id)
-        if profile_change == "remove":
-            shutil.rmtree(worker_home)
-        else:
-            plugin = worker_home / "plugins" / "model-providers" / "profile-fixture"
-            (plugin / "__init__.py").write_text("raise RuntimeError('mutable plugin')\n", encoding="utf-8")
-            (plugin / "resource.txt").write_text("mutable resource", encoding="utf-8")
-        return command
-
-    monkeypatch.setattr(kbd, "_restart_safe_worker_argv", change_profile_before_spawn)
-    launch = kbd._default_spawn(task, str(workspace), defer_grant=True)
-    snapshot = kbd._worker_runtime_snapshots[launch.launcher_pid]
-    try:
-        launch.grant(task.current_run_id, task.claim_lock)
-        observed = MODULE._wait_for_receipt(workspace.parent / "receipt.json")
-        plugin = observed["early"][0]
-        assert plugin["provider"] == "assigned"
-        assert plugin["resource"] == "assigned resource"
-        assert all(Path(path).is_relative_to(snapshot) for path in plugin["locations"])
-        assert observed["home"] == str(worker_home)
-        assert os.environ["HERMES_HOME"] == str(dispatcher_home)
-    finally:
-        _finish_launch(launch)
+    generation, env = _capture_component(workspace, task)
+    if profile_change == "remove":
+        shutil.rmtree(worker_home)
+    else:
+        plugin = worker_home / "plugins" / "model-providers" / "profile-fixture"
+        (plugin / "__init__.py").write_text("raise RuntimeError('mutable plugin')\n", encoding="utf-8")
+        (plugin / "resource.txt").write_text("mutable resource", encoding="utf-8")
+    observed = _run_component(workspace, generation, env)
+    plugin = observed["early"][0]
+    assert plugin["provider"] == "assigned"
+    assert plugin["resource"] == "assigned resource"
+    assert all(Path(path).is_relative_to(generation.root) for path in plugin["locations"])
+    assert observed["home"] == str(worker_home)
+    assert os.environ["HERMES_HOME"] == str(dispatcher_home)
 
 
-@pytest.mark.live_system_guard_bypass  # private transient worker slice on Linux
 @pytest.mark.parametrize("source_change", ["mutate", "remove"])
 def test_worker_captures_assigned_profile_memory_loaders_and_resources(
-    worker_setup, worker_boot_boundary, monkeypatch, source_change,
+    worker_setup, monkeypatch, source_change,
 ):
     workspace, task = worker_setup
     source = workspace.parent / "install"
@@ -293,49 +254,37 @@ value = {
     ],
 }
 """, encoding="utf-8")
-    restart_safe_argv = kbd._restart_safe_worker_argv
-
-    def change_profile_before_spawn(task, command, *, preparation_id=None):
-        command = restart_safe_argv(task, command, preparation_id=preparation_id)
-        if source_change == "remove":
-            shutil.rmtree(worker_home / "plugins")
-        else:
-            plugin = worker_home / "plugins" / "profilememory"
-            for name in ("__init__.py", "helper.py", "cli.py", "config_schema.py"):
-                (plugin / name).write_text("raise RuntimeError('live memory code')\n", encoding="utf-8")
-            (plugin / "resource.txt").write_text("live memory resource", encoding="utf-8")
-            (plugin / "plugin.yaml").write_text("description: live manifest\n", encoding="utf-8")
-        # Config and provider data remain live even though executable resources do not.
-        worker_home.joinpath("config.yaml").write_text("memory:\n  provider: profilememory\n", encoding="utf-8")
-        worker_home.joinpath("memory-state.txt").write_text("after capture", encoding="utf-8")
-        return command
-
-    monkeypatch.setattr(kbd, "_restart_safe_worker_argv", change_profile_before_spawn)
-    launch = kbd._default_spawn(task, str(workspace), defer_grant=True)
-    snapshot = kbd._worker_runtime_snapshots[launch.launcher_pid]
-    try:
-        launch.grant(task.current_run_id, task.claim_lock)
-        observed = MODULE._wait_for_receipt(workspace.parent / "receipt.json")
-        memory = observed["early"][0]
-        assert memory["provider"] == "assigned:assigned resource"
-        assert memory["resource"] == memory["schema"] == memory["cli"] == "assigned resource"
-        assert memory["description"] == "assigned memory"
-        assert memory["state"] == "after capture"
-        assert all(Path(path).is_relative_to(snapshot) for path in memory["locations"])
-        assert observed["home"] == str(worker_home)
-        assert os.environ["HERMES_HOME"] == str(dispatcher_home)
-    finally:
-        _finish_launch(launch)
+    generation, env = _capture_component(workspace, task)
+    if source_change == "remove":
+        shutil.rmtree(worker_home / "plugins")
+    else:
+        plugin = worker_home / "plugins" / "profilememory"
+        for name in ("__init__.py", "helper.py", "cli.py", "config_schema.py"):
+            (plugin / name).write_text("raise RuntimeError('live memory code')\n", encoding="utf-8")
+        (plugin / "resource.txt").write_text("live memory resource", encoding="utf-8")
+        (plugin / "plugin.yaml").write_text("description: live manifest\n", encoding="utf-8")
+    # Config and provider data remain live even though executable resources do not.
+    worker_home.joinpath("config.yaml").write_text("memory:\n  provider: profilememory\n", encoding="utf-8")
+    worker_home.joinpath("memory-state.txt").write_text("after capture", encoding="utf-8")
+    observed = _run_component(workspace, generation, env)
+    memory = observed["early"][0]
+    assert memory["provider"] == "assigned:assigned resource"
+    assert memory["resource"] == memory["schema"] == memory["cli"] == "assigned resource"
+    assert memory["description"] == "assigned memory"
+    assert memory["state"] == "after capture"
+    assert all(Path(path).is_relative_to(generation.root) for path in memory["locations"])
+    assert observed["home"] == str(worker_home)
+    assert os.environ["HERMES_HOME"] == str(dispatcher_home)
 
 
-# Split the expensive real worker boot matrix across files: the per-file CI
+# Split the sealed-generation matrix across files: the per-file CI
 # watchdog is shorter than the aggregate runtime of all encoding cases.
 _PROJECT_PLUGIN_CAPTURE_CASES = [
     ("0", "profile", "utf-8", "HERMES_ENABLE_PROJECT_PLUGINS=1\n", True),
     ("1", "profile", "utf-8", "HERMES_ENABLE_PROJECT_PLUGINS=0\n", False),
     ("0", "profile", "utf-8", "WORKER_PROJECT_GATE=on\nHERMES_ENABLE_PROJECT_PLUGINS=${WORKER_PROJECT_GATE}\n", True),
     ("1", "profile", "utf-8", "WORKER_PROJECT_GATE\nHERMES_ENABLE_PROJECT_PLUGINS=${WORKER_PROJECT_GATE:-1}\n", False),
-    ("1", "profile", "utf-8", "HERMES_ENABLE_PROJECT_PLUGINS\n", True),
+    ("1", "profile", "utf-8", "HERMES_ENABLE_PROJECT_PLUGINS\n", False),
     (None, "profile", "utf-8", "HERMES_ENABLE_PROJECT_PLUGINS\n", False),
     ("0", "profile", "utf-16", "HERMES_ENABLE_PROJECT_PLUGINS=1\n", True),
     ("1", "profile", "utf-16-be", "HERMES_ENABLE_PROJECT_PLUGINS=0\n", False),
@@ -350,7 +299,7 @@ _PROJECT_PLUGIN_CAPTURE_CASES = [
 
 
 def _assert_worker_project_plugin_capture_matches_profile_dotenv(
-    worker_setup, worker_boot_boundary, monkeypatch, dispatcher_gate, scope, encoding, profile_env, enabled,
+    worker_setup, monkeypatch, dispatcher_gate, scope, encoding, profile_env, enabled,
 ):
     workspace, task = worker_setup
     source = workspace.parent / "install"
@@ -386,14 +335,19 @@ def _assert_worker_project_plugin_capture_matches_profile_dotenv(
 import importlib
 import os
 from pathlib import Path
-from hermes_cli.env_loader import load_hermes_dotenv
+from hermes_cli.env_loader import _sanitize_env_file_if_needed, resolve_home_dotenv
+from hermes_cli.managed_scope import get_managed_dir
 from hermes_cli.kanban_runtime import RuntimeIdentityError
 from hermes_cli.kanban_runtime_generation import generation_runtime_path
 from plugins.memory import find_provider_dir, list_memory_provider_names, load_memory_provider
 from utils import env_var_enabled
 gate_before = env_var_enabled('HERMES_ENABLE_PROJECT_PLUGINS')
 discovered_before = 'projectmemory' in list_memory_provider_names()
-load_hermes_dotenv(load_external_secrets=False)
+home = Path(os.environ["HERMES_HOME"])
+_sanitize_env_file_if_needed(home / ".env")
+if (managed := get_managed_dir()) is not None:
+    _sanitize_env_file_if_needed(managed / ".env")
+os.environ.update(resolve_home_dotenv(home))
 try:
     generation_runtime_path(Path.cwd() / '.hermes' / 'plugins')
     captured = True
@@ -413,47 +367,56 @@ value = {
     'secret_loaded': bool(os.getenv('DOTENV_PARITY_SECRET')),
 }
 """, encoding="utf-8")
-    restart_safe_argv = kbd._restart_safe_worker_argv
-
-    def change_project_before_spawn(task, command, *, preparation_id=None):
-        command = restart_safe_argv(task, command, preparation_id=preparation_id)
-        # This hook runs after capture but before any child can normalize the live files.
-        assert dict(os.environ) == ambient
-        for path, original in originals.items():
-            assert (path.read_bytes(), path.stat().st_mtime_ns) == original
-        if enabled:
-            shutil.rmtree(plugin.parent)
-        else:
-            # A disabled worker must not discover even a still-present plugin.
-            (plugin / "__init__.py").write_text("raise RuntimeError('disabled plugin imported')\n", encoding="utf-8")
-        return command
-
-    monkeypatch.setattr(kbd, "_restart_safe_worker_argv", change_project_before_spawn)
     ambient = dict(os.environ)
-    launch = kbd._default_spawn(task, str(workspace), defer_grant=True)
-    snapshot = kbd._worker_runtime_snapshots[launch.launcher_pid]
-    try:
-        launch.grant(task.current_run_id, task.claim_lock)
-        plugin = MODULE._wait_for_receipt(workspace.parent / "receipt.json")["early"][0]
-        assert plugin["discovered"] is enabled
-        assert plugin["discovered_before"] is enabled
-        assert plugin["captured"] is enabled
-        assert plugin["gate_before"] is plugin["gate_after"] is enabled
-        assert plugin["secret_loaded"] is True
-        assert not any(path.name in {".env", ".op.env"} for path in snapshot.rglob("*"))
-        assert all(
-            secret.encode() not in path.read_bytes()
-            for path in snapshot.rglob("*") if path.is_file()
-        )
-        if enabled:
-            assert plugin["provider"] == "project:project resource"
-            assert Path(plugin["origin"]).is_relative_to(snapshot)
-        else:
-            assert plugin["provider"] is None
-            assert plugin["origin"] is None
-        assert dict(os.environ) == ambient
-    finally:
-        _finish_launch(launch)
+    generation, env = _capture_component(workspace, task)
+    snapshot = generation.root
+    assert dict(os.environ) == ambient
+    for path, original in originals.items():
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+    if enabled:
+        shutil.rmtree(plugin.parent)
+    else:
+        # A disabled worker must not discover even a still-present plugin.
+        (plugin / "__init__.py").write_text("raise RuntimeError('disabled plugin imported')\n", encoding="utf-8")
+    plugin = _run_component(workspace, generation, env)["early"][0]
+    assert plugin["discovered"] is enabled
+    assert plugin["discovered_before"] is enabled
+    assert plugin["captured"] is enabled
+    assert plugin["gate_before"] is plugin["gate_after"] is enabled
+    assert plugin["secret_loaded"] is True
+    assert not any(path.name in {".env", ".op.env"} for path in snapshot.rglob("*"))
+    assert all(
+        secret.encode() not in path.read_bytes()
+        for path in snapshot.rglob("*") if path.is_file()
+    )
+    if enabled:
+        assert plugin["provider"] == "project:project resource"
+        assert Path(plugin["origin"]).is_relative_to(snapshot)
+    else:
+        assert plugin["provider"] is None
+        assert plugin["origin"] is None
+    assert dict(os.environ) == ambient
+
+
+@pytest.mark.platforms("linux")
+def test_standalone_refusal_precedes_executable_pth_and_cli(worker_setup, monkeypatch):
+    workspace, task = worker_setup
+    base = workspace.parent
+    pth_marker, cli_marker = base / "pth-ran", base / "cli-ran"
+    (base / "site-packages" / "sentinel.pth").write_text(
+        f"import pathlib; pathlib.Path({str(pth_marker)!r}).touch()\n", encoding="utf-8")
+    (base / "install" / "fixture_early.py").write_text(
+        f"from pathlib import Path\nPath({str(cli_marker)!r}).touch()\nvalue = 1\n", encoding="utf-8")
+    # Ambient flags from an earlier worker cannot authorize a standalone claimant.
+    monkeypatch.setenv("HERMES_KANBAN_BOOTSTRAP_DONE", "1")
+    monkeypatch.setenv("HERMES_KANBAN_RUNTIME_GRANTED", "1")
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="no executor", assignee=task.assignee)
+        result = kbd.dispatch_once(conn, max_spawn=1, reconcile_orphans=False)
+        assert result.respawn_guarded == [(tid, "kanban_executor_grant_unavailable")]
+        assert not kb.list_runs(conn, tid) and not result.spawned
+    assert not pth_marker.exists() and not cli_marker.exists()
+    assert not (base / "receipt.json").exists()
 
 
 @pytest.mark.platforms("linux")
@@ -465,7 +428,7 @@ def test_managed_gateway_worker_spawn_fails_closed_without_scope(
     monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: True)
     monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: False)
     with pytest.raises(RuntimeError, match="restart-safe systemd scope"):
-        kbd._default_spawn(task, str(workspace))
+        kbd._restart_safe_worker_argv(task, ["hermes", "chat"])
 
 
 @pytest.mark.platforms("linux")
@@ -479,11 +442,10 @@ def test_managed_gateway_scope_builder_fails_closed_if_binary_disappears(
     monkeypatch.setattr("tools.process_registry._slice_inherit_supported", lambda: True)
     monkeypatch.setattr("shutil.which", lambda _name: None)
     with pytest.raises(RuntimeError, match="restart-safe systemd scope"):
-        kbd._default_spawn(task, str(workspace))
+        kbd._restart_safe_worker_argv(task, ["hermes", "chat"])
 
 
-@pytest.mark.live_system_guard_bypass  # private transient worker slice on Linux
-def test_generation_ignores_workspace_and_pythonpath_before_any_import(worker_setup, worker_boot_boundary, monkeypatch):
+def test_generation_ignores_workspace_and_pythonpath_before_any_import(worker_setup, monkeypatch):
     workspace, task = worker_setup
     marker = workspace / "untrusted-import"
     for name in ("fixture_early", "fixture_lazy", "third_party_early", "third_party_dynamic"):
@@ -492,58 +454,53 @@ def test_generation_ignores_workspace_and_pythonpath_before_any_import(worker_se
             encoding="utf-8",
         )
     monkeypatch.setenv("PYTHONPATH", str(workspace))
-    launch = kbd._default_spawn(task, str(workspace), defer_grant=True)
-    try:
-        launch.grant(task.current_run_id, task.claim_lock)
-        observed = MODULE._wait_for_receipt(workspace.parent / "receipt.json")
-        assert observed["early"] == [1, 1]
-        assert observed["lazy"] == [1, 1]
-        assert not marker.exists()
-    finally:
-        _finish_launch(launch)
+    generation, env = _capture_component(workspace, task)
+    env["PYTHONPATH"] = str(workspace)
+    observed = _run_component(workspace, generation, env)
+    assert observed["early"] == [1, 1] and observed["lazy"] == [1, 1]
+    assert not marker.exists()
 
 
-@pytest.mark.live_system_guard_bypass  # private transient worker slice on Linux
-def test_launcher_exit_does_not_delete_live_worker_generation(worker_setup, worker_boot_boundary, monkeypatch):
+def test_launcher_exit_does_not_delete_live_worker_generation(worker_setup, monkeypatch):
     workspace, task = worker_setup
-    launch = kbd._default_spawn(task, str(workspace), defer_grant=True)
-    generation = kbd._worker_runtime_snapshots[launch.launcher_pid]
+    from hermes_cli.kanban_runtime_generation import write_runtime_generation_owner
+    generation = _capture_component(workspace, task)[0].root
+    child = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+    write_runtime_generation_owner(generation, pid=child.pid, start_time=process_start_time(child.pid))
     launcher = subprocess.Popen([sys.executable, "-c", "pass"])
     launcher.wait(timeout=10)
-    kbd._worker_pid_aliases[launcher.pid] = launch.pid
+    kbd._worker_pid_aliases[launcher.pid] = child.pid
     kbd._worker_runtime_snapshots[launcher.pid] = generation
     try:
         kbd._record_worker_exit(launcher.pid, 0)
-        assert kbd._pid_alive(launch.pid)
+        assert kbd._pid_alive(child.pid)
         assert generation.exists()
         generations.sweep_runtime_generations()
         assert generation.exists()
     finally:
-        _finish_launch(launch)
-        kbd._recent_worker_exits.pop(launch.pid, None)
+        child.stdin.close()
+        child.wait(timeout=5)
+        generations.cleanup_runtime_generation(generation)
+        kbd._recent_worker_exits.pop(child.pid, None)
     assert not generation.exists()
 
 
-@pytest.mark.live_system_guard_bypass  # private transient worker slice on Linux
-def test_explicit_current_install_entrypoint_is_sealed_and_custom_wrapper_is_refused(worker_setup, worker_boot_boundary, monkeypatch):
+def test_explicit_current_install_entrypoint_is_sealed_and_custom_wrapper_is_refused(worker_setup, monkeypatch):
     workspace, task = worker_setup
     entrypoint = Path(sysconfig.get_path("scripts")) / ("hermes.exe" if os.name == "nt" else "hermes")
     monkeypatch.setenv("HERMES_BIN", str(entrypoint))
-    launch = kbd._default_spawn(task, str(workspace), defer_grant=True)
-    try:
-        launch.grant(task.current_run_id, task.claim_lock)
-        observed = MODULE._wait_for_receipt(workspace.parent / "receipt.json")
-        assert observed["early"] == [1, 1]
-        generation = kbd._worker_runtime_snapshots[launch.launcher_pid]
-        assert all(Path(location).is_relative_to(generation) for location in observed["locations"])
-    finally:
-        _finish_launch(launch)
+    from hermes_cli.kanban_worker_runtime import _validate_worker_entrypoint
+    _validate_worker_entrypoint()
+    generation, env = _capture_component(workspace, task)
+    observed = _run_component(workspace, generation, env)
+    assert observed["early"] == [1, 1]
+    assert all(Path(location).is_relative_to(generation.root) for location in observed["locations"])
     wrapper = workspace / "hermes-custom"
     wrapper.write_text("#!/bin/sh\nexit 42\n", encoding="utf-8")
     wrapper.chmod(0o755)
     monkeypatch.setenv("HERMES_BIN", str(wrapper))
     with pytest.raises(RuntimeError, match="HERMES_BIN.*this installation"):
-        kbd._default_spawn(task, str(workspace), defer_grant=True)
+        _validate_worker_entrypoint()
 
 
 @pytest.mark.platforms("linux")
@@ -582,14 +539,8 @@ def test_oneshot_unit_dispatcher_scope_wraps_and_refuses_without_one(
 
 @pytest.mark.platforms("linux")
 @pytest.mark.live_system_guard_bypass  # creates a disposable transient worker slice
-def test_real_user_systemd_scope_preserves_worker_context(worker_setup, monkeypatch):
-    """A REAL scope in the real worker slice preserves the worker's context.
-
-    The worker slice is a disposable transient unit, never the production
-    ``autonomous-workers.slice``: the scope target comes from the live contract,
-    which this test points at its own fixture. Admission itself is stubbed by
-    ``worker_setup`` because the DISPATCHER here is the pytest process, which is
-    not inside any autonomous aggregate."""
+def test_real_user_systemd_places_probe_in_exact_worker_scope(worker_setup, monkeypatch):
+    """Native scope-builder component, not a grant or installed-executor receipt."""
     from tools import process_registry
     from tests._fixtures import autonomous_slice as fixture
 
@@ -598,125 +549,16 @@ def test_real_user_systemd_scope_preserves_worker_context(worker_setup, monkeypa
     # shape rather than the sleeper-sized default budgets.
     with fixture.disposable_boundary(high_bytes=fixture.HERMES_BOOT_HIGH_BYTES, max_bytes=fixture.HERMES_BOOT_MAX_BYTES, swap_bytes=fixture.HERMES_BOOT_SWAP_BYTES) as boundary:
         monkeypatch.setattr(process_registry, "live_contract", boundary.contract)
-        workspace, task = worker_setup
-        monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
-        monkeypatch.setenv("INVOCATION_ID", "managed-gateway-test")
-        launch = kbd._default_spawn(task, str(workspace), defer_grant=True)
-        try:
-            launch.grant(task.current_run_id, task.claim_lock)
-            observed = MODULE._wait_for_receipt(workspace.parent / "receipt.json")
-            assert observed["identity"]["pid"] == launch.pid
-            assert observed["cwd"] == str(workspace)
-            assert observed["task"] == task.id
-            assert observed["run"] == "23"
-            assert ".scope" in observed["cgroup"]
-            assert "hermes-gateway.service" not in observed["cgroup"]
-            # The receipt records the raw unified line, so strip the 0:: prefix.
-            worker_cgroup = observed["cgroup"].strip()
-            assert worker_cgroup.startswith("0::"), worker_cgroup
-            worker_cgroup = worker_cgroup[3:]
-            assert worker_cgroup.startswith(boundary.workers_group + "/"), worker_cgroup
-        finally:
-            _finish_launch(launch)
-
-
-def _assert_worker_and_claim_survive_dispatcher_exit_and_shared_install_replacement(worker_setup, monkeypatch):
-    workspace, _task = worker_setup
-    base = workspace.parent
-    database = base / "restart.db"
-    conn = kbc.connect(database)
-    task_id = kb.create_task(
-        conn, title="restart survivor", assignee="coder", initial_status="blocked",
-        workspace_kind="scratch", workspace_path=str(workspace),
-    )
-    promoted, reason = kb.promote_task(conn, task_id, actor="test")
-    assert promoted, reason
-    assert kb.get_task(conn, task_id).status == "ready"
-    release = base / "release"
-    monkeypatch.setenv("HERMES_TEST_RUNTIME_RELEASE", str(release))
-    # Build the sealed cache before the short-lived dispatcher exits. The child
-    # should exercise the same immutable generation, not spend its bootstrap
-    # deadline copying/hashing the test interpreter under a busy shared host.
-    warm = generations.prepare_runtime_generation(
-        None, workspace=str(workspace),
-        profile_home=str(base / ".hermes" / "profiles" / "coder"),
-        project_plugins_enabled=False,
-    )
-    generations.cleanup_runtime_generation(warm.root, force=True)
-    script = """
-import faulthandler, json, os, sys
-from pathlib import Path
-from unittest.mock import patch
-from hermes_cli import kanban_runtime_generation as generations
-generations._runtime_storage_root = lambda: Path(sys.argv[2])
-from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_db_connect as kbc
-from tests.hermes_cli.kanban_conformance_fixture import _prepare_fixture_generation
-from tools import autonomous_resources as _ar, process_registry as _pr
-# Host policy is stubbed in this child for the same reason as the parent fixture:
-# the dispatcher here is a bare subprocess, not a deployed autonomous gateway.
-_pr.require_autonomous_boundary = lambda **_kw: {'aggregate': {'cgroup': '/fixture/autonomous.slice'}}
-_ar.check_autonomous_worker = lambda pid, **_kw: {'worker_cgroup': '/fixture/hermes-worker-%d.scope' % pid}
-base = Path(sys.argv[1])
-stack_log = open(base / 'dispatcher-stack.log', 'w')
-faulthandler.dump_traceback_later(20, file=stack_log)
-conn = kbc.connect(base / 'restart.db')
-with patch.object(kbd, '_profile_exists_fn', return_value=None), patch.object(
-    kbd, '_restart_safe_worker_argv', side_effect=lambda task, command, preparation_id=None: command,
-), patch.object(generations, 'prepare_runtime_generation', side_effect=lambda expected, workspace=None, profile_home=None, project_plugins_enabled=None: _prepare_fixture_generation(base / 'install', workspace=workspace, profile_home=profile_home, project_plugins_enabled=project_plugins_enabled)):
-    result = kbd.dispatch_once(conn, max_spawn=1, reconcile_orphans=False)
-assert len(result.spawned) == 1, result
-conn.close()
-os._exit(0)
-"""
-    launch_env = {**os.environ, "PYTHONPATH": str(Path(kbd.__file__).resolve().parents[1])}
-    # This child also materializes the sealed interpreter; a cold copy can
-    # consume the old 30-second deadline before the dispatch being exercised.
-    try:
-        completed = subprocess.run(
-            [sys.executable, "-c", script, str(base), str(generations._runtime_storage_root())],
-            env=launch_env, timeout=60,
+        _, task = worker_setup
+        suffix = f"kanban-{task.id}-run-{task.current_run_id}"
+        command, unit = process_registry.autonomous_worker_scope_argv(
+            [sys.executable, "-I", "-c", "from pathlib import Path; print(Path('/proc/self/cgroup').read_text())"],
+            unit_suffix=suffix,
         )
-    except subprocess.TimeoutExpired as exc:
-        stack = base / "dispatcher-stack.log"
-        worker_log = base / ".hermes" / "kanban" / "logs" / f"{task_id}.log"
-        diagnostic = [
-            stack.read_text(encoding="utf-8") if stack.exists() else "no child stack recorded",
-            worker_log.read_text(encoding="utf-8")[-4000:] if worker_log.exists() else "no worker log recorded",
-        ]
-        raise AssertionError("\n".join(diagnostic)) from exc
-    assert completed.returncode == 0
-    claimed = kb.get_task(conn, task_id)
-    assert claimed.status == "running"
-    identity = json.loads(conn.execute(
-        "SELECT metadata FROM task_runs WHERE id = ?", (claimed.current_run_id,),
-    ).fetchone()["metadata"])["runtime_identity"]
-    try:
-        (base / "install" / "fixture_lazy.py").write_text("value = 2\n", encoding="utf-8")
-        (base / "site-packages" / "third_party_dynamic" / "__init__.py").write_text("value = 2\n", encoding="utf-8")
-        generations.sweep_runtime_generations()
-        assert kbd.detect_crashed_workers(conn) == []
-        assert kbd.reconcile_orphaned_running(conn) == []
-        recovered = kb.get_task(conn, task_id)
-        assert recovered.current_run_id == claimed.current_run_id
-        assert recovered.claim_lock == claimed.claim_lock
-        release.touch()
-        observed = MODULE._wait_for_receipt(base / "receipt.json")
-        assert observed["lazy"] == [1, 1]
-        assert observed["run"] == str(claimed.current_run_id)
-        assert observed["claim"] == claimed.claim_lock
-        assert observed["identity"] == identity
-    finally:
-        if kbd._pid_alive(claimed.worker_pid) and process_start_time(claimed.worker_pid) == identity["start_time"]:
-            try:
-                os.kill(claimed.worker_pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass  # The released worker can exit between the identity check and signal.
-        deadline = time.monotonic() + 5
-        while kbd._pid_alive(claimed.worker_pid) and time.monotonic() < deadline:
-            time.sleep(0.02)
-        conn.close()
-        generations.sweep_runtime_generations()
+        result = subprocess.run(command, env=fixture.user_bus_env(), capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        group, = [line[3:] for line in result.stdout.splitlines() if line.startswith("0::")]
+        assert group == f"{boundary.workers_group}/{unit}"
 
 
 def _unit_property(unit: str, name: str) -> str:
@@ -1075,6 +917,8 @@ def test_occupied_slot_dispatch_preserves_retry_budget_across_homes(tmp_path, mo
         )
 
     monkeypatch.setattr(process_mod, "require_autonomous_boundary", occupied)
+    from unittest.mock import Mock
+    handoff = Mock(spec_set=["require_owner", "prepare"])
     for suffix in ("a", "b"):
         home = tmp_path / f"home-{suffix}"
         (home / "profiles" / "coder").mkdir(parents=True)
@@ -1091,9 +935,10 @@ def test_occupied_slot_dispatch_preserves_retry_budget_across_homes(tmp_path, mo
             assert promoted, reason
 
             result = kbd.dispatch_once(
-                conn, max_spawn=5, max_in_progress=5,
+                conn, _embedded=handoff, max_spawn=5, max_in_progress=5,
                 max_in_progress_per_profile=5, reconcile_orphans=False,
             )
+            handoff.prepare.assert_not_called()
             assert result.spawned == [], result
             row = conn.execute(
                 "SELECT status, consecutive_failures, worker_pid FROM tasks WHERE id = ?",

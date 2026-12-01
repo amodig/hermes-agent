@@ -5,7 +5,6 @@ config.
 """
 
 import asyncio
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,10 +15,8 @@ from gateway.config import Platform
 from gateway.run import GatewayRunner
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_notify as kbn
 from hermes_constants import get_hermes_home
-import dataclasses
 
 
 @pytest.fixture
@@ -36,7 +33,7 @@ def served(tmp_path, monkeypatch):
     monkeypatch.setenv("TERMINAL_ENV", "docker")
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: root)
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda *, home=None: root)
     set_multiplex_active(True)
     try:
         yield SimpleNamespace(root=root, alpha=alpha)
@@ -44,34 +41,22 @@ def served(tmp_path, monkeypatch):
         set_multiplex_active(False)
 
 
-def test_worker_for_served_profile_gets_its_own_env_and_toolset_pin(served, monkeypatch):
-    """The dispatcher (root context) spawns alpha's worker: no launch-profile settings leak into the
-    child and the ``--toolsets`` pin (whose probes read credentials) is resolved under alpha's scope."""
-    kb.init_db()
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title="t", assignee="alpha")
-        # A granted worker always has a run; the launch contract refuses to place a
-        # task without one.
-        task = dataclasses.replace(kb.get_task(conn, tid), current_run_id=1)
-    finally:
-        conn.close()
+def test_worker_for_served_profile_gets_its_own_env_and_toolset_pin(served):
+    from gateway.session_local import load_profile_config
+    from hermes_cli.kanban_worker_runtime import _worker_launch_env, _worker_profile_scope
+    from tests.hermes_cli.test_kanban_worker_spawn_toolsets import claimed_policy
 
-    spawned = {}
-
-    def fake_popen(argv, **kwargs):
-        spawned["argv"], spawned["env"] = argv, kwargs["env"]
-        return SimpleNamespace(pid=4242)
-
-    monkeypatch.setattr(subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(kbd, "_open_worker_log", lambda task, board: open("/dev/null", "w"))
-    monkeypatch.setattr(kbd, "_hermes_argv", lambda: ["hermes"], raising=False)
-    kbd._default_spawn(task, str(served.alpha), board=None)
-
-    env = spawned["env"]
+    (served.alpha / "config.yaml").write_text("model: fixture\nplatform_toolsets:\n  cli: [terminal, web]\n")
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="t", assignee="alpha", workspace_kind="dir",
+                             workspace_path=str(served.alpha))
+        task = kb.claim_task(conn, tid)
+        env = _worker_launch_env(task, str(served.alpha))
+        with _worker_profile_scope(str(served.alpha)):
+            policy = claimed_policy(conn, task, served.alpha, config=load_profile_config(served.alpha))
     assert env["HERMES_HOME"] == str(served.alpha)
     assert "HERMES_MODEL" not in env and "TERMINAL_ENV" not in env
-    assert "--toolsets" in spawned["argv"]
+    assert {"kanban", "terminal", "web"} <= set(policy.toolsets)
 
 
 class RecordingAdapter:
@@ -115,7 +100,7 @@ def test_notifier_pings_run_under_the_subscribers_profile(served, monkeypatch):
 
     async def fake_sleep(delay):
         if delay == 5:
-            return None
+            return
         runner._running = False
         await real_sleep(0)
 

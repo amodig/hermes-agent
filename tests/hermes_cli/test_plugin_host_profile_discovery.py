@@ -84,7 +84,8 @@ def test_discovery_then_rpc_reuses_instance_and_refreshes_source_generation(tmp_
         discovered = inspect()
         assert discovered["version"] == "before" and discovered["pid"] != os.getpid()
         # Deliberately use a different import name from providers' per-home discovery name.
-        proxy = load_hosted_profiles(plugin_dir, "_hermes_discovered_rpc")[0]
+        (proxy,), refused = load_hosted_profiles(plugin_dir, "_hermes_discovered_rpc")
+        assert not refused
         assert proxy.ping() == discovered
 
         def host_imports():
@@ -97,7 +98,8 @@ def test_discovery_then_rpc_reuses_instance_and_refreshes_source_generation(tmp_
         late.write_bytes(b"MARK = 'omega'\n")
         os.utime(source, ns=(stamp, stamp))
         os.utime(late, ns=(stamp, stamp))
-        fresh = load_hosted_profiles(plugin_dir, "_hermes_discovered_rpc")[0]
+        (fresh,), refused = load_hosted_profiles(plugin_dir, "_hermes_discovered_rpc")
+        assert not refused
         refreshed = fresh.ping()
         assert refreshed["version"] == "after!" and refreshed["pid"] == discovered["pid"]
         assert refreshed["instance"] != discovered["instance"]
@@ -132,6 +134,7 @@ def test_extraction_keeps_nested_lookups_bundled_only_and_registration_private(t
         'register_provider(ProviderProfile(name="capture-only"))\n'
         'assert get_provider_profile("capture-only") is None\n', encoding="utf-8")
 
-    profiles = load_hosted_profiles(target, "_hermes_capture_only")
+    profiles, refused = load_hosted_profiles(target, "_hermes_capture_only")
+    assert not refused
     assert [profile.name for profile in profiles] == ["capture-only"]
     assert not (home / "unrelated-imported").exists()

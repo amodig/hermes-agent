@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch  # noqa: F401
+
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
@@ -45,6 +47,7 @@ def captured_ticks(monkeypatch):
         mgr._hooks = saved
 
 def test_active_tick_fires_hook_with_outcome_ok(
+    fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, captured_ticks,
 ):
     """A tick that spawns a worker fires the hook with outcome='ok'."""

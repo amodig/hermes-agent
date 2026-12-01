@@ -230,8 +230,15 @@ def test_worker_execution_policy_loads_through_the_config_loader(tmp_path):
         "kanban:\n  worker_execution:\n    protocol: 1\n    image_store: null\n    workspaces: []\n",
         encoding="utf-8",
     )
+    assignee = tmp_path / "reviewer"
+    assignee.mkdir()  # no worker policy here; guessing this home would silently drop the policy
     root = Path(__file__).resolve().parents[2]
     script = (
+        "import os\n"
+        "from hermes_constants import pin_process_hermes_home, set_hermes_home_override\n"
+        f"pin_process_hermes_home({str(home)!r})\n"
+        f"os.environ['HERMES_HOME'] = {str(assignee)!r}\n"
+        f"set_hermes_home_override({str(assignee)!r})\n"
         "from hermes_cli.worker_execution_policy import load_policy\n"
         "policy = load_policy()\n"
         "print(len(policy.workspaces), policy.recipes())\n"

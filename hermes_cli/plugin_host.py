@@ -39,8 +39,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from hermes_cli.plugin_host_wire import (
-    Channel, PluginHostUnavailable, PluginHostUnsupported, decode, encode, signature_from,
+    Channel, Opaque, PluginHostUnavailable, PluginHostUnsupported, declared_return, decode, encode, restore,
+    signature_from,
 )
+from hermes_cli._startup_fast import project_root_str
 
 logger = logging.getLogger("hermes_cli.plugins")
 
@@ -53,17 +55,42 @@ _RESTART_BUDGET = 3
 _RESTART_WINDOW_SECS = 600.0
 
 
+def _hosted_ambient_credentials(home: Path) -> dict[str, str]:
+    """``env_vars`` of this home's hosted ``ambient_credentials`` providers (``GH_TOKEN``-style names the
+    child-env scrub always strips), read the way that provider reads them in-process: ``get_secret``
+    under the home's scope, so the launch home keeps its shell value and a routed home never gets it."""
+    from agent.secret_scope import _is_global_env, build_profile_secret_scope, get_secret, reset_secret_scope, set_secret_scope
+    from hermes_cli.plugin_host_profiles import is_hosted_profile
+    from providers import list_providers
+    from tools.environments.local_env_policy import DEPLOYMENT_STAMP_ENV, _is_hermes_internal_secret
+    names = {name for p in list_providers() if is_hosted_profile(p) and p.ambient_credentials for name in p.env_vars
+             if isinstance(name, str) and not _is_global_env(name.upper()) and name.upper() not in DEPLOYMENT_STAMP_ENV
+             and not _is_hermes_internal_secret(name)}
+    if not names:
+        return {}
+    token = set_secret_scope(build_profile_secret_scope(home), profile_home=str(home))
+    try:
+        return {name: value for name in sorted(names) if (value := get_secret(name))}
+    finally:
+        reset_secret_scope(token)
+
+
 class PluginHost:
     """One host process for one :class:`~hermes_cli.plugins.PluginManager` (one profile home)."""
 
     def __init__(self, manager: Any):
         self._manager = manager
         self._home = Path(manager.home_path)
+        self._base_context = self._build_base_context()
         self._lock = threading.RLock()
         self._proc: Optional[subprocess.Popen] = None
         self._channel: Optional[Channel] = None
-        self._contexts: Dict[str, Any] = {}
-        self._handles: Dict[int, Any] = {}
+        self._contexts: dict[str, Any] = {}
+        # The current load of each plugin_key: a request (and the tasks it spawns) carries the load it ran
+        # in, so code left running from an unloaded load is not taken for a reload of the same plugin.
+        self._loads: dict[str, int] = {}
+        self._load_ids = itertools.count(1)
+        self._handles: dict[int, Any] = {}
         self._handle_ids = itertools.count(1)
         self._loading: Optional[str] = None
         self._pending_loads: set[str] = set()
@@ -76,12 +103,16 @@ class PluginHost:
         # (object ids restart at 1, so a stale id would silently land on a different object).
         self._generation = 0
         self._releases: list = []
-        self.info: Dict[str, Any] = {}
+        self.info: dict[str, Any] = {}
 
     # -- lifecycle ----------------------------------------------------------------------------------
     @property
     def pid(self) -> Optional[int]:
         return self._proc.pid if self._proc is not None else None
+
+    @property
+    def home(self) -> Path:
+        return self._home
 
     @property
     def alive(self) -> bool:
@@ -91,11 +122,17 @@ class PluginHost:
     def _build_base_context(self) -> contextvars.Context:
         # A fresh context, not a copy of whichever caller created the host: requests with no
         # caller (a ``spawn_task`` loop) must not inherit that caller's session or approvals.
+        from hermes_constants import set_hermes_home_override
         context = contextvars.Context()
+        context.run(set_hermes_home_override, self._home)
+        return context
+
+    def _profile_context(self) -> contextvars.Context:
+        # Only the owning home is immutable: secrets can rotate and multiplexing can activate later.
+        context = self._base_context.copy()
 
         def bind() -> None:
-            from hermes_constants import get_process_hermes_home, hermes_home_key, set_hermes_home_override
-            set_hermes_home_override(self._home)
+            from hermes_constants import get_process_hermes_home, hermes_home_key
             from agent.secret_scope import build_profile_secret_scope, is_multiplex_active, set_secret_scope
             set_secret_scope(build_profile_secret_scope(self._home), profile_home=str(self._home))
             launch = hermes_home_key(self._home) == hermes_home_key(get_process_hermes_home())
@@ -110,15 +147,24 @@ class PluginHost:
 
     def _argv(self) -> list:
         from hermes_cli.plugin_isolation import host_launcher
-        return [*host_launcher(), sys.executable, "-m", _HOST_MODULE]
+        # -P: the host starts in the profile home, which ``-m`` would otherwise put first on sys.path, so a
+        # ``hermes_cli/`` package there (a home a plugin's backend writes) would run instead of ours.
+        return [*host_launcher(home=self._manager.owner_home), sys.executable, "-P", "-m", _HOST_MODULE]
 
-    def _env(self) -> Dict[str, str]:
+    def _env(self) -> dict[str, str]:
+        from hermes_cli.plugin_isolation import HOST_PROCESS_ENV, ISOLATION_HOST, isolation_mode
         from tools.environments.local import served_profile_child_env
-        env = self._build_base_context().run(served_profile_child_env, target_home=self._home, inherit_credentials=True)
-        repo_root = str(Path(__file__).resolve().parents[1])
-        env["PYTHONPATH"] = os.pathsep.join(p for p in (repo_root, env.get("PYTHONPATH", "")) if p)
+        env = served_profile_child_env(target_home=self._home, inherit_credentials=True)
+        if isolation_mode() == ISOLATION_HOST:
+            for name, value in _hosted_ambient_credentials(self._home).items():
+                env.setdefault(name, value)
+        repo_root = project_root_str()
+        # Absolute entries only: the host starts in the profile home, where an empty or relative entry
+        # (``PYTHONPATH=:/x``) would put that home back on the import path that -P keeps it off.
+        inherited = env.get("PYTHONPATH")
+        entries = [os.path.abspath(p or os.curdir) for p in inherited.split(os.pathsep)] if inherited else []
+        env["PYTHONPATH"] = os.pathsep.join([repo_root, *entries])
         env.setdefault("HERMES_PLUGIN_HOST_LOG_LEVEL", "WARNING")
-        from hermes_cli.plugin_isolation import HOST_PROCESS_ENV
         env[HOST_PROCESS_ENV] = "1"
         return env
 
@@ -130,18 +176,21 @@ class PluginHost:
             if self.alive:
                 return self._channel  # type: ignore[return-value]
             self._stopping = False
-            argv = self._argv()
+            context = self._profile_context()
+            argv = context.run(self._argv)
             proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, env=self._env(), cwd=str(self._home),
+                                    stderr=subprocess.PIPE, env=context.run(self._env), cwd=str(self._home),
                                     bufsize=0)
             threading.Thread(target=_pump_stderr, args=(proc, self._home.name), daemon=True,
                              name=f"plugin-host-{proc.pid}-stderr").start()
             self._generation += 1
-            channel = Channel(proc.stdout, proc.stdin, self._handle,  # type: ignore[arg-type]
+            generation = self._generation
+            channel = Channel(proc.stdout, proc.stdin, functools.partial(self._handle, generation),  # type: ignore[arg-type]
                               name=f"plugin-host[{proc.pid}]",
-                              on_close=functools.partial(self._on_channel_close, self._generation),
-                              context_for_origin=self._context_for_origin).start()
+                              on_close=functools.partial(self._on_channel_close, generation),
+                              context_for_origin=lambda origin: self._context_for_origin(channel, origin))
             self._proc, self._channel = proc, channel
+            channel.start()
             self._releases = []
         try:
             self.info = channel.call("hello", {}, timeout=_START_TIMEOUT_SECS)
@@ -171,14 +220,14 @@ class PluginHost:
             # already be cleared. An abandoned context must never be recovered as a sibling.
             contexts = {k: ctx for k, ctx in self._contexts.copy().items()
                         if k != culprit and k not in self._pending_loads
-                        and not ctx._load_abandoned and k in self._manager._plugins}
+                        and k in self._manager._plugins and not ctx._load_abandoned}
             now = time.monotonic()
             self._deaths = [t for t in self._deaths if now - t < _RESTART_WINDOW_SECS] + [now]
             shutdown_epoch = self._shutdown_epoch
         logger.warning("Plugin host for %s exited (%s)%s", self._home, self._exit_reason(),
                        f" while loading plugin '{culprit}'" if culprit else "")
         if contexts:
-            threading.Thread(target=self._build_base_context().run,
+            threading.Thread(target=self._profile_context().run,
                              args=(self._restart, contexts, shutdown_epoch), daemon=True,
                              name="plugin-host-restart").start()
 
@@ -249,6 +298,7 @@ class PluginHost:
                 raise PluginLoadTimeout(f"previous load of '{plugin_key}' is still running in the plugin host")
             self._pending_loads.add(plugin_key)
             self._contexts[plugin_key] = ctx
+            self._loads[plugin_key] = load = next(self._load_ids)
         # Enrol before the RPC, not after register() returns: deadline abandonment never raises
         # inside this worker. Internal cleanup must also survive a race with ctx's abandonment guard.
         cleanup = ctx._track("on_unload", "plugin_host", functools.partial(self._unload, plugin_key))
@@ -258,10 +308,10 @@ class PluginHost:
                 raise PluginLoadTimeout("plugin host load was abandoned")
             channel = self.ensure_started()
             params = {
-                "plugin_key": plugin_key, "plugin_id": ctx.plugin_id, "name": manifest.name,
+                "plugin_key": plugin_key, "load": load, "plugin_id": ctx.plugin_id, "name": manifest.name,
                 "path": manifest.path, "module_name": module_name, "entrypoint": entrypoint,
                 "deadline": getattr(ctx, "_load_deadline", None),
-                "profile_name": self._build_base_context().run(lambda: ctx.profile_name),
+                "profile_name": self._base_context.copy().run(lambda: ctx.profile_name),
                 "manifest": dataclasses.asdict(manifest),
                 "ctx_methods": sorted(n for n in dir(PluginContext) if not n.startswith("_")),
             }
@@ -289,7 +339,7 @@ class PluginHost:
         if ref is None:
             return None
 
-        def reload() -> Dict[str, Any]:
+        def reload() -> dict[str, Any]:
             if self._restart_refused(f"{capture} plugin {Path(plugin_dir).name}"):
                 raise PluginHostUnavailable(self._exit_reason())
             if before_reload is not None:
@@ -302,14 +352,20 @@ class PluginHost:
         return self._object_proxy(ref, _import_ref(base_ref), reload=reload)
 
     def _load_instance_ref(self, plugin_dir: Path, *, module_name: str, base_ref: str, capture: str,
-                           ctx: Any) -> Optional[Dict[str, Any]]:
+                           ctx: Any) -> Optional[dict[str, Any]]:
         channel = self.ensure_started()
+        with self._lock:
+            if channel is not self._channel:
+                raise PluginHostUnavailable("plugin host was replaced while loading the provider")
+            generation = self._generation
         plugin_key = f"{capture}:{Path(plugin_dir).name}"
         if ctx is not None:
             self._contexts[plugin_key] = ctx
         from hermes_cli.plugins import PluginContext
         params = {
-            "plugin_key": plugin_key, "plugin_id": getattr(ctx, "plugin_id", Path(plugin_dir).name),
+            # One load per key until it unloads: a fresh instance of the same plugin is not a reload.
+            "plugin_key": plugin_key, "load": self._loads.setdefault(plugin_key, next(self._load_ids)),
+            "plugin_id": getattr(ctx, "plugin_id", Path(plugin_dir).name),
             "name": Path(plugin_dir).name, "path": str(plugin_dir), "module_name": module_name,
             "base": base_ref, "capture": capture, "forward": ctx is not None,
             "manifest": {"name": Path(plugin_dir).name, "path": str(plugin_dir), "source": "user"},
@@ -321,7 +377,7 @@ class PluginHost:
         finally:
             self._loading = None
         if ref is not None:
-            ref["generation"] = self._generation
+            ref["generation"] = generation
         return ref
 
     def config_schema(self, path: Path) -> Any:
@@ -341,13 +397,23 @@ class PluginHost:
                                            "attr": attr, "fingerprint": fingerprint,
                                            "args": encode(list(args)), "kwargs": encode(kwargs)})
 
-    def asgi_request(self, plugin_name: str, dashboard_dir: str, api_file: str, method: str, url: str,
-                     root_path: str, headers: list, body: bytes) -> Dict[str, Any]:
-        """One dashboard ``/api/plugins/<name>/`` request, served by the plugin's router in the host."""
+    def asgi_request(self, plugin_name: str, dashboard_dir: str, api_file: str, method: str, path: str,
+                     query: str, headers: list, body: bytes, *, timeout: Optional[float] = None,
+                     authenticated: bool = False) -> dict[str, Any]:
+        """One dashboard ``/api/plugins/<name>/`` request, served by the plugin's router in the host;
+        ``TimeoutError`` when no answer comes within ``timeout`` seconds (the host is left running)."""
+        # A mounted request supplies its absolute URL and ASGI root; a secondary route supplies
+        # only its local path and its already credential-filtered query string.
+        if path.startswith(("http://", "https://")):
+            url, root_path = path, query
+        else:
+            url, root_path = "http://plugin-host" + path + ("?" + query if query else ""), ""
         self.ensure_started()
         return self._call("asgi", {"plugin": plugin_name, "dashboard_dir": dashboard_dir, "api_file": api_file,
                                    "method": method, "url": url, "root_path": root_path,
-                                   "headers": [list(h) for h in headers], "body": encode(body)})
+                                   "authenticated": authenticated is True,
+                                   "headers": [list(h) for h in headers], "body": encode(body)},
+                          timeout=timeout)
 
     def _cleanup_call(self, plugin_key: str, method: str, params: Dict[str, Any], *,
                       generation: Optional[int] = None) -> Any:
@@ -381,24 +447,29 @@ class PluginHost:
         except Exception:
             logger.warning("Failed to clean up plugin '%s' in the plugin host", plugin_key, exc_info=True)
         finally:
+            self._loads.pop(plugin_key, None)
             self._contexts.pop(plugin_key, None)
             for handle_id, handle in self._handles.copy().items():
                 if handle.plugin_key == plugin_key:
                     self._handles.pop(handle_id, None)
 
     # -- parent -> host -----------------------------------------------------------------------------
-    def _call(self, method: str, params: Dict[str, Any], *, generation: Optional[int] = None) -> Any:
-        channel = self._channel
+    def _call(self, method: str, params: dict[str, Any], *, generation: Optional[int] = None,
+              timeout: Optional[float] = None, returns: Any = None) -> Any:
+        """``returns`` is the type a core ABC declares for the result; the reply is rebuilt as it."""
         try:
-            if channel is None:
-                raise PluginHostUnavailable("not started")
-            if generation is not None and generation != self._generation:
-                raise PluginHostUnavailable("this object belonged to a plugin host process that has exited")
             with self._lock:
+                channel = self._channel
+                if channel is None:
+                    raise PluginHostUnavailable("not started")
+                if generation is not None and generation != self._generation:
+                    raise PluginHostUnavailable("this object belonged to a plugin host process that has exited")
+                generation = self._generation
                 released, self._releases = self._releases, []
             if released:
                 channel.call("release", {"refs": released})
-            return decode(channel.call(method, params), self._resolve_ref)
+            resolve = functools.partial(self._resolve_result_ref, base=_host_object_base(returns), generation=generation)
+            return restore(decode(channel.call(method, params, timeout=timeout), resolve), returns)
         except PluginHostUnavailable as exc:
             raise PluginHostUnavailable(self._exit_reason()) from exc
 
@@ -415,34 +486,36 @@ class PluginHost:
             return self._cleanup_call(cleanup, "invoke", {**params, "cleanup": True}, generation=generation)
         return self._call("invoke", params, generation=generation)
 
-    def obj_invoke(self, slot: "_ObjectSlot", method: str, args: tuple, kwargs: dict) -> Any:
+    def obj_invoke(self, slot: _ObjectSlot, method: str, args: tuple, kwargs: dict, returns: Any = None) -> Any:
         ref, generation = slot.live()
         return self._call("obj_invoke", {"ref": ref, "method": method, "args": encode(list(args)),
-                                         "kwargs": encode(kwargs)}, generation=generation)
+                                         "kwargs": encode(kwargs)}, generation=generation, returns=returns)
 
-    def obj_getattr(self, slot: "_ObjectSlot", name: str) -> Any:
+    def obj_getattr(self, slot: _ObjectSlot, name: str, returns: Any = None) -> Any:
         ref, generation = slot.live()
-        value = self._call("obj_getattr", {"ref": ref, "name": name}, generation=generation)
+        value = self._call("obj_getattr", {"ref": ref, "name": name}, generation=generation, returns=returns)
         if isinstance(value, dict) and set(value) == {"__missing__"}:
             raise AttributeError(name)
         return value
 
-    def obj_setattr(self, slot: "_ObjectSlot", name: str, value: Any) -> None:
+    def obj_setattr(self, slot: _ObjectSlot, name: str, value: Any) -> None:
         ref, generation = slot.live()
         self._call("obj_setattr", {"ref": ref, "name": name, "value": encode(value)}, generation=generation)
 
     # -- host -> parent -----------------------------------------------------------------------------
-    def _context_for_origin(self, origin: Optional[int]) -> contextvars.Context:
-        channel = self._channel
-        caller = channel.context_of(origin) if channel is not None else None
-        # Rebind per callback: multiplexing may activate, or secrets rotate, after host creation.
-        return caller.copy() if caller is not None else self._build_base_context()
+    def _context_for_origin(self, channel: Channel, origin: Optional[int]) -> contextvars.Context:
+        caller = channel.context_of(origin)
+        return caller.copy() if caller is not None else self._profile_context()
 
-    def _handle(self, method: str, params: Dict[str, Any], _origin: Optional[int]) -> Any:
+    def _handle(self, generation: int, method: str, params: dict[str, Any], _origin: Optional[int]) -> Any:
+        if generation != self._generation or self._channel is None:
+            raise PluginHostUnavailable("this request belonged to a retired plugin host")
         if method == "ctx":
-            return self._serve_ctx(params)
+            return self._serve_ctx(params, generation)
         if method == "facade":
-            return self._serve_facade(params)
+            return self._serve_facade(params, generation)
+        if method == "session_event":
+            return self._serve_session_event(params)
         if method == "dispose":
             handle = self._handles.pop(int(params["handle"]), None)
             if handle is not None:
@@ -450,13 +523,14 @@ class PluginHost:
             return None
         raise ValueError(f"unknown plugin host request {method!r}")
 
-    def _plugin_ctx(self, params: Dict[str, Any]) -> Any:
-        ctx = self._contexts.get(str(params.get("plugin")))
-        if ctx is None:
+    def _plugin_ctx(self, params: dict[str, Any]) -> Any:
+        key = str(params.get("plugin"))
+        ctx = self._contexts.get(key)
+        if ctx is None or params.get("load") != self._loads.get(key):
             raise LookupError(f"plugin {params.get('plugin')!r} is not loaded in this host")
         return ctx
 
-    def _serve_ctx(self, params: Dict[str, Any]) -> Any:
+    def _serve_ctx(self, params: dict[str, Any], generation: int) -> Any:
         from hermes_cli.plugin_isolation import (
             HOST_OBJECT_BASES, HOST_SKIPPED_CTX_METHODS, HOST_UNSUPPORTED_CTX_METHODS,
         )
@@ -466,15 +540,37 @@ class PluginHost:
                 or method in HOST_SKIPPED_CTX_METHODS or method == "spawn_task"):
             raise PluginHostUnsupported(f"ctx.{method}() cannot be called across the plugin host")
         base = _import_ref(HOST_OBJECT_BASES[method]) if method in HOST_OBJECT_BASES else None
-        resolve = functools.partial(self._resolve_ref, base=base)
+        resolve = functools.partial(self._resolve_ref, base=base, generation=generation)
         if method == "on_unload":
-            resolve = functools.partial(self._callable_proxy, cleanup=str(params["plugin"]))
+            resolve = functools.partial(self._callable_proxy, cleanup=str(params["plugin"]), generation=generation)
         args = decode(params.get("args") or [], resolve)
         kwargs = decode(params.get("kwargs") or {}, resolve)
         result = getattr(ctx, method)(*args, **kwargs)
         return self._encode_for_host(result)
 
-    def _serve_facade(self, params: Dict[str, Any]) -> Any:
+    def _serve_session_event(self, params: dict[str, Any]) -> bool:
+        """A hosted plugin's ``emit_plugin_session_event``: looked up in this host's profile, the one
+        every plugin it runs belongs to (a plugin thread's call has no caller scope of its own).
+
+        Sent as the plugin whose code made the call (``plugin``, in its load ``load``); False, as before
+        this was forwarded, unless that load is the plugin's current one and ``plugin_id`` is its own."""
+        from hermes_cli.plugin_events import emit_plugin_session_event
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        plugin = str(params.get("plugin") or "")
+        ctx = self._contexts.get(plugin)
+        if ctx is None or getattr(ctx, "_load_abandoned", False) or getattr(ctx, "plugin_id", None) != params.get("plugin_id") \
+                or params.get("load") != self._loads.get(plugin):
+            logger.warning("Plugin host session event %r refused: sender %r (load %r) is not that loaded plugin",
+                           params.get("plugin_id"), params.get("plugin"), params.get("load"))
+            return False
+        token = set_hermes_home_override(self._home)
+        try:
+            return emit_plugin_session_event(str(params.get("plugin_id")), params.get("session_id"),
+                                             str(params.get("event")), params.get("payload"))
+        finally:
+            reset_hermes_home_override(token)
+
+    def _serve_facade(self, params: dict[str, Any], generation: int) -> Any:
         from hermes_cli.plugin_isolation import HOST_REMOTE_FACADES
         ctx = self._plugin_ctx(params)
         facade, method = str(params.get("facade") or ""), str(params.get("method") or "")
@@ -485,8 +581,9 @@ class PluginHost:
             return self._encode_for_host(target)
         if params.get("probe"):
             return {"__method__": True, "async": inspect.iscoroutinefunction(target)}
-        args = decode(params.get("args") or [], self._resolve_ref)
-        kwargs = decode(params.get("kwargs") or {}, self._resolve_ref)
+        resolve = functools.partial(self._resolve_ref, generation=generation)
+        args = decode(params.get("args") or [], resolve)
+        kwargs = decode(params.get("kwargs") or {}, resolve)
         result = target(*args, **kwargs)
         if asyncio.iscoroutine(result):
             result = _run_on_gateway_loop(result)
@@ -505,18 +602,26 @@ class PluginHost:
         return encode(value, refs)
 
     # -- proxies ------------------------------------------------------------------------------------
-    def _resolve_ref(self, ref: Dict[str, Any], base: Optional[type] = None) -> Any:
+    def _resolve_ref(self, ref: dict[str, Any], *, generation: int, base: Optional[type] = None) -> Any:
         if "__callable__" in ref:
-            return self._callable_proxy(ref)
+            return self._callable_proxy(ref, generation=generation)
         if "__object__" in ref:
             if base is None:
                 raise PluginHostUnsupported(f"a {ref.get('type', 'plugin')} object cannot be passed here "
                                             "across the plugin host")
-            return self._object_proxy(ref, base)
+            return self._object_proxy({**ref, "generation": generation}, base)
         raise PluginHostUnsupported("registration handles are owned by the plugin host")
 
-    def _callable_proxy(self, ref: Dict[str, Any], *, cleanup: Optional[str] = None) -> Callable[..., Any]:
-        ref_id, generation = int(ref["__callable__"]), self._generation
+    def _resolve_result_ref(self, ref: dict[str, Any], *, generation: int, base: Optional[type]) -> Any:
+        """A provider object a hosted method returned (``ContextEngine.clone_for_agent``): a proxy when
+        the contract declares that provider type, otherwise a placeholder (and the host drops it)."""
+        if "__object__" in ref and base is None:
+            self._release(generation, int(ref["__object__"]))
+            return Opaque(str(ref.get("type") or "object"))
+        return self._resolve_ref(ref, base=base, generation=generation)
+
+    def _callable_proxy(self, ref: dict[str, Any], *, generation: int, cleanup: Optional[str] = None) -> Callable[..., Any]:
+        ref_id = int(ref["__callable__"])
 
         async def async_proxy(*args: Any, **kwargs: Any) -> Any:
             return await asyncio.to_thread(self.invoke, ref_id, args, kwargs, generation=generation)
@@ -535,23 +640,23 @@ class PluginHost:
         proxy.__hermes_plugin_host_ref__ = ref_id  # type: ignore[attr-defined]
         return proxy
 
-    def _object_proxy(self, ref: Dict[str, Any], base: type,
-                      reload: Optional[Callable[[], Dict[str, Any]]] = None) -> Any:
+    def _object_proxy(self, ref: dict[str, Any], base: type,
+                      reload: Optional[Callable[[], dict[str, Any]]] = None) -> Any:
         """An instance of ``base`` whose methods and public attributes live in the host. Attributes
         Hermes assigns go to the plugin's object when they can cross; live handles stay local."""
         host = self
         slot = _ObjectSlot(self, ref, reload)
         live = set(ref.get("live") or ())
-        namespace: Dict[str, Any] = {}
+        namespace: dict[str, Any] = {}
         for name, meta in (ref.get("methods") or {}).items():
-            namespace[name] = _method_proxy(host, slot, name, meta)
+            namespace[name] = _method_proxy(host, slot, name, meta, declared_return(base, name))
 
-        def __getattribute__(self_: Any, name: str) -> Any:  # noqa: N807
+        def __getattribute__(self_: Any, name: str) -> Any:
             if name in live:
-                return host.obj_getattr(slot, name)
+                return host.obj_getattr(slot, name, declared_return(base, name))
             return object.__getattribute__(self_, name)
 
-        def __getattr__(self_: Any, name: str) -> Any:  # noqa: N807 — set later inside the plugin
+        def __getattr__(self_: Any, name: str) -> Any:
             if name.startswith("_"):
                 raise AttributeError(name)
             try:
@@ -559,7 +664,7 @@ class PluginHost:
             except PluginHostUnavailable as exc:  # ``hasattr``/``getattr(x, n, None)`` probes stay probes
                 raise AttributeError(name) from exc
 
-        def __setattr__(self_: Any, name: str, value: Any) -> None:  # noqa: N807
+        def __setattr__(self_: Any, name: str, value: Any) -> None:
             if not name.startswith("_") and not _holds_live_handle(value):
                 host.obj_setattr(slot, name, value)
                 live.add(name)
@@ -581,7 +686,7 @@ class _ObjectSlot:
     """Which host object (id + host generation) a proxy addresses; re-resolved after a host restart
     when the proxy knows how to load its plugin again."""
 
-    def __init__(self, host: PluginHost, ref: Dict[str, Any], reload: Optional[Callable[[], Dict[str, Any]]]):
+    def __init__(self, host: PluginHost, ref: dict[str, Any], reload: Optional[Callable[[], dict[str, Any]]]):
         self._host, self._reload = host, reload
         self.ref, self.generation = int(ref["__object__"]), int(ref.get("generation") or host._generation)
         self._finalizer: Optional[weakref.finalize] = None
@@ -619,6 +724,13 @@ def _holds_live_handle(value: Any) -> bool:
     return found or (isinstance(encoded, dict) and "__opaque__" in encoded)
 
 
+def is_hosted_object(obj: Any) -> bool:
+    """``obj`` is a proxy for a plugin object whose code runs in the plugin host (``plugins.isolation:
+    host``): its methods run there and anything they return that is not plain data arrives as an
+    :class:`Opaque` placeholder."""
+    return "__hermes_plugin_host_ref__" in vars(type(obj))
+
+
 def _run_on_gateway_loop(coro: Any) -> Any:
     """A facade coroutine (``platform_actions``) uses adapters bound to the gateway's event loop, so
     it runs there when a gateway is up; otherwise on a private loop. Always called off-loop (a
@@ -634,12 +746,13 @@ def _run_on_gateway_loop(coro: Any) -> Any:
     return asyncio.run(coro)
 
 
-def _method_proxy(host: PluginHost, slot: _ObjectSlot, name: str, meta: Dict[str, Any]) -> Callable[..., Any]:
+def _method_proxy(host: PluginHost, slot: _ObjectSlot, name: str, meta: dict[str, Any],
+                  returns: Any) -> Callable[..., Any]:
     async def async_method(self_: Any, *args: Any, **kwargs: Any) -> Any:
-        return await asyncio.to_thread(host.obj_invoke, slot, name, args, kwargs)
+        return await asyncio.to_thread(host.obj_invoke, slot, name, args, kwargs, returns)
 
     def sync_method(self_: Any, *args: Any, **kwargs: Any) -> Any:
-        return host.obj_invoke(slot, name, args, kwargs)
+        return host.obj_invoke(slot, name, args, kwargs, returns)
 
     method: Any = async_method if meta.get("async") else sync_method
     method.__name__ = method.__qualname__ = name
@@ -648,6 +761,14 @@ def _method_proxy(host: PluginHost, slot: _ObjectSlot, name: str, meta: Dict[str
         self_param = inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD)
         method.__signature__ = signature.replace(parameters=[self_param, *signature.parameters.values()])
     return method
+
+
+def _host_object_base(hint: Any) -> Optional[type]:
+    """``hint`` when it is a provider ABC a hosted object may stand in for (``HOST_OBJECT_BASES``)."""
+    from hermes_cli.plugin_isolation import HOST_OBJECT_BASES
+    if isinstance(hint, type) and f"{hint.__module__}:{hint.__qualname__}" in HOST_OBJECT_BASES.values():
+        return hint
+    return None
 
 
 def _import_ref(ref: str) -> type:

@@ -50,6 +50,8 @@ def _source(version, key, extra):
 
 @pytest.mark.platforms("any")  # the host is a child process: it writes the marker itself
 def test_live_host_recaptures_a_rewritten_profile_source(tmp_path, monkeypatch):
+    from providers import get_provider_profile, refresh_bound_home
+
     home = tmp_path / ".hermes"
     home.mkdir(parents=True)
     (home / "config.yaml").write_text("plugins:\n  isolation: host\n", encoding="utf-8")
@@ -71,12 +73,14 @@ def test_live_host_recaptures_a_rewritten_profile_source(tmp_path, monkeypatch):
     os.utime(source, ns=(second * 10**9 + 100_000_000,) * 2)
     os.utime(helper, ns=(second * 10**9 + 100_000_000,) * 2)
 
-    module_name = "_hermes_freshness_provider"
     host = plugins_mod.get_plugin_manager()._plugin_host()
     try:
-        old = {p.name: p for p in load_hosted_profiles(plugin_dir, module_name)}["freshness"]
+        # Discover under the same registry name used when the host looks up ambient credentials.
+        old = get_provider_profile("freshness")
+        assert old is not None
         assert tuple(old.env_vars) == ("OLD_KEY",)
         assert old.ping() == {"code": "v1"}  # first use starts the host, which captures v1 here
+        host_pid = host.pid
         assert old.helper_mark() == "alpha"
 
         source.write_bytes(v2.encode("utf-8"))
@@ -84,7 +88,9 @@ def test_live_host_recaptures_a_rewritten_profile_source(tmp_path, monkeypatch):
         helper.write_text(_HELPER_V2, encoding="utf-8")
         os.utime(helper, ns=(second * 10**9 + 100_000_000,) * 2)
 
-        fresh = {p.name: p for p in load_hosted_profiles(plugin_dir, module_name)}["freshness"]
+        refresh_bound_home()
+        fresh = get_provider_profile("freshness")
+        assert fresh is not None
         assert tuple(fresh.env_vars) == ("NEW_KEY",)  # a new extraction, not the cached v1 payload
         barrier = threading.Barrier(4)
 
@@ -102,6 +108,9 @@ def test_live_host_recaptures_a_rewritten_profile_source(tmp_path, monkeypatch):
     # recapture on every concurrent first call would leave extra lines here.
     lines = (home / "freshness-imports.txt").read_text(encoding="utf-8").splitlines()
     assert sorted(line.split(":", 1)[1] for line in lines) == ["NEW_KEY", "NEW_KEY", "OLD_KEY", "OLD_KEY"]
+    assert sorted(line for line in lines if line.startswith(f"{host_pid}:")) == [
+        f"{host_pid}:NEW_KEY", f"{host_pid}:OLD_KEY"
+    ]
 
 
 @pytest.mark.platforms("any")
@@ -117,14 +126,16 @@ def test_stale_proxy_cannot_relabel_current_profile_source(tmp_path, monkeypatch
     source.write_text(_source("v1", "OLD_KEY", _FILLER), encoding="utf-8")
     host = plugins_mod.get_plugin_manager()._plugin_host()
     try:
-        old = load_hosted_profiles(plugin_dir, "_stale_freshness_provider")[0]
+        (old,), refused = load_hosted_profiles(plugin_dir, "_stale_freshness_provider")
+        assert not refused
         if restart:
             assert old.ping() == {"code": "v1"}
             host.shutdown()
         source.write_text(_source("v2", "NEW_KEY", _ADDED_METHOD), encoding="utf-8")
         with pytest.raises(RuntimeError, match="generation is stale"):
             old.ping()
-        fresh = load_hosted_profiles(plugin_dir, "_stale_freshness_provider")[0]
+        (fresh,), refused = load_hosted_profiles(plugin_dir, "_stale_freshness_provider")
+        assert not refused
         assert tuple(fresh.env_vars) == ("NEW_KEY",)
         assert fresh.ping() == {"code": "v2"}
         with pytest.raises(RuntimeError, match="generation is stale"):

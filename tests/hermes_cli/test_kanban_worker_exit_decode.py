@@ -20,7 +20,7 @@ from hermes_cli import kanban_worker_runtime as runtime
 
 
 def _spawn_exit(code: int) -> subprocess.Popen:
-    proc = subprocess.Popen([sys.executable, "-c", f"raise SystemExit({code})"])  # noqa: S603
+    proc = subprocess.Popen([sys.executable, "-c", f"raise SystemExit({code})"])
     proc.wait()
     return proc
 

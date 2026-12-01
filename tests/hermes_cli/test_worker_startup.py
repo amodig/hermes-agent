@@ -15,6 +15,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -385,30 +386,49 @@ class BootstrapGrantPathTests(WorkerStartupFixture):
         return mock.patch.dict(os.environ, values)
 
     def test_post_import_grant_path_retains_capability(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+        from tools import kanban_tools
+
         self.write_worker_state()
-        with self.environment(), self.bootstrap_environment(), \
-                mock.patch.object(runtime, "_read_bootstrap_message",
-                                  return_value=self.grant(run_id=self.run_id)):
-            runtime._finish_worker_bootstrap_grant(
-                self.identity, PREPARATION_ID, self.identity
-            )
+        release = {"continue_imports": True, "preparation_id": PREPARATION_ID,
+                   "runtime_identity": self.identity.as_dict()}
+        with self.environment(HERMES_KANBAN_DB=str(self.board), HERMES_KANBAN_HOME=str(self.directory),
+                              HERMES_KANBAN_RUNTIME_FENCE="1"), self.bootstrap_environment(), \
+                mock.patch.object(runtime, "_read_bootstrap_message", side_effect=[release, self.grant()]):
+            runtime.worker_bootstrap_from_env()
+            self.assertNotIn("HERMES_KANBAN_RUNTIME_GRANTED", os.environ)
+            runtime.worker_bootstrap_post_import(wait_for_grant=False)
+            runtime.worker_bootstrap_after_constructor()
             self.assertTrue(worker_startup.worker_startup_available())
             self.assertEqual(
                 worker_startup.worker_startup_snapshot()["task_id"], self.task_id
             )
+            # Real lifecycle handlers on the pinned board; the process and grant match this run.
+            with mock.patch.object(kanban_tools, "_auto_heartbeat_last_attempt", float("-inf")):
+                self.assertTrue(kanban_tools.heartbeat_current_worker_from_env())
+            completed = json.loads(kanban_tools._handle_complete({"summary": "Verified the assigned worker grant."}))
+            self.assertTrue(completed.get("ok"), completed)
+            with connect_closing(self.board) as conn:
+                self.assertEqual(kb.get_task(conn, self.task_id).status, "done")
+                self.assertEqual(kb.latest_run(conn, self.task_id).outcome, "completed")
 
-    def test_direct_validated_grant_path_retains_capability(self):
+    def test_final_grant_cannot_skip_the_import_release(self):
+        with self.bootstrap_environment(), mock.patch.object(runtime, "_IMPORT_RELEASE", None), \
+                mock.patch.object(runtime, "_read_bootstrap_message") as read:
+            with self.assertRaisesRegex(runtime.RuntimeIdentityError, "not released"):
+                runtime.worker_bootstrap_after_constructor()
+            read.assert_not_called()
+            self.assertIsNone(worker_startup._GRANT)
+
+    def test_final_grant_is_refused_at_the_import_gate(self):
         self.write_worker_state()
         with self.environment(), self.bootstrap_environment(), \
                 mock.patch.object(runtime, "decode_identity", return_value=self.identity), \
                 mock.patch.object(runtime, "_read_bootstrap_message",
                                   return_value=self.grant(run_id=self.run_id)):
-            payload = runtime.worker_bootstrap_from_env()
-            self.assertTrue(payload["ready"])
-            self.assertTrue(worker_startup.worker_startup_available())
-            self.assertEqual(
-                worker_startup.worker_startup_snapshot()["run_id"], self.run_id
-            )
+            with self.assertRaisesRegex(runtime.RuntimeIdentityError, "import handshake"):
+                runtime.worker_bootstrap_from_env()
+            self.assertIsNone(worker_startup._GRANT)
 
     def test_continue_imports_and_no_wait_never_retain(self):
         self.write_worker_state()
@@ -424,7 +444,8 @@ class BootstrapGrantPathTests(WorkerStartupFixture):
         with self.environment(), \
                 self.bootstrap_environment(HERMES_KANBAN_BOOTSTRAP_WAIT="0"), \
                 mock.patch.object(runtime, "decode_identity", return_value=self.identity):
-            runtime.worker_bootstrap_from_env()
+            with self.assertRaisesRegex(runtime.RuntimeIdentityError, "parent authorization"):
+                runtime.worker_bootstrap_from_env()
         self.assertIsNone(worker_startup._GRANT)
         self.assertFalse(worker_startup.worker_startup_available())
 
@@ -433,6 +454,7 @@ class BootstrapGrantPathTests(WorkerStartupFixture):
         grant = self.grant(run_id=self.run_id)
         grant.pop("worker_context")
         with self.environment(), self.bootstrap_environment(), \
+                mock.patch.object(runtime, "_IMPORT_RELEASE", (PREPARATION_ID, self.identity)), \
                 mock.patch.object(runtime, "_read_bootstrap_message", return_value=grant):
             runtime._finish_worker_bootstrap_grant(
                 self.identity, PREPARATION_ID, self.identity
@@ -634,30 +656,27 @@ class BoardProofTests(WorkerStartupFixture):
             def update_session_tool_names(self, session_id, value):
                 pinned.update(value)
 
+        enabled = ["kanban", "skills", "clarify", "delegation"]
         agent = SimpleNamespace(
-            tools=[], valid_tool_names=set(), quiet_mode=True,
-            enabled_toolsets=["kanban", "skills"], disabled_toolsets=None,
+            tools=[], valid_tool_names=set(), quiet_mode=True, platform="cli",
+            enabled_toolsets=enabled, disabled_toolsets=None,
             _tool_snapshot_generation=0, _session_db=SessionDb(), session_id="fixture",
         )
+        live_controls = {"action", "subagent_id", "message"}
+        offered = {t["function"]["name"]: t["function"] for t in get_tool_definitions(
+            enabled_toolsets=enabled, quiet_mode=True)}
+        self.assertIn("clarify", offered)
+        self.assertTrue(live_controls <= offered["delegate_task"]["parameters"]["properties"].keys())
         with self.environment(HERMES_SINGLE_QUERY_SESSION="1"):
-            # Precondition: the rebuild WOULD offer the pruned tool without the filter.
-            offered = {
-                tool["function"]["name"]
-                for tool in get_tool_definitions(
-                    enabled_toolsets=["kanban", "skills"], quiet_mode=False,
-                )
-            }
-            self.assertIn("skill_manage", offered)
-            refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True)
-            self.assertNotIn("skill_manage", agent.valid_tool_names)
-            self.assertNotIn(
-                "skill_manage",
-                {tool["function"]["name"] for tool in pinned.get("tools", [])},
-            )
-            # A later refresh (compaction boundary calls the same helper) must not
-            # resurrect it from the pinned/current surface.
-            refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True)
-            self.assertNotIn("skill_manage", agent.valid_tool_names)
+            # Explicit reload resolves session exclusions; the later refresh reuses them.
+            for overrides in ({"disabled_override": []}, {}):
+                refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True, **overrides)
+                for definitions in (agent.tools, pinned["tools"]):
+                    tools = {t["function"]["name"]: t["function"] for t in definitions}
+                    self.assertEqual(set(tools), agent.valid_tool_names)
+                    self.assertIn("skill_manage", tools)
+                    self.assertNotIn("clarify", tools)
+                    self.assertTrue(live_controls.isdisjoint(tools["delegate_task"]["parameters"]["properties"]))
 
     def test_refresh_failure_cannot_fail_a_granted_worker(self):
         self.retain()
@@ -730,6 +749,23 @@ class ExecutionDiagnosticsTests(WorkerStartupFixture):
         with self.environment():
             worker_startup._retain_worker_grant(self.grant(**frame), self.identity)
             return worker_startup.worker_startup_snapshot()["execution"]
+
+    def test_worker_bound_event_cannot_replace_sealed_executor_proof(self):
+        from hermes_cli.worker_execution import _reauthorize_live_claim
+        from hermes_cli.worker_execution_common import WorkerExecutionUnavailable
+
+        self.write_worker_state()
+        self.assertTrue(self.retain_with(worker_execution=self.execution_section())["inspect"])
+        grant = worker_startup._retained_grant()
+        _reauthorize_live_claim(grant)
+        with closing(sqlite3.connect(self.board)) as conn, conn:
+            kb._append_event(conn, self.task_id, "worker_bound",
+                             {"pid": self.identity.pid, "claim_lock": CLAIM_LOCK},
+                             run_id=self.run_id)
+        self.append_event({"pid": os.getppid()})  # submitter receipt, not the executor
+        with self.assertRaises(WorkerExecutionUnavailable) as refused:
+            _reauthorize_live_claim(grant)
+        self.assertEqual(refused.exception.code, "claim_lost")
 
     def test_inspect_only_authority_reports_granted_inspection(self):
         """Also the pre-existing frame shape: an authority section and no refusal key."""

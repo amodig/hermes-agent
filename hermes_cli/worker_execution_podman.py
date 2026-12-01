@@ -52,6 +52,7 @@ READINESS_PER_EXEC_SECONDS = 5.0
 CONTAINER_TIMER_GRACE_SECONDS = 30.0  # create/start latency admitted before a payload timer
 CLEANUP_GRACE_SECONDS = 10.0
 JOURNAL_PROTOCOL = 1
+_STORE_REMOVAL = "store-removal"
 MAX_REAP_JOURNALS = 64
 #: Admission needs room for a private engine store and one image load; the running
 #: check only cancels when the owned filesystem is about to run dry. Neither is an
@@ -86,30 +87,32 @@ def _bounded(text: Any, limit: int = 300) -> str:
 
 
 def remove_tree(path: Path) -> bool:
-    """Remove one executor-owned directory tree, including image-layer ownership.
-
-    ``vfs`` extracts image layers with their in-image ownership, which rootless Podman
-    maps to subordinate UIDs on disk; a plain ``rmtree`` then cannot unlink them. The
-    fallback runs in the same user namespace, so it removes exactly this tree without
-    touching anything outside it.
-    """
+    """Remove a private store without opening Podman's default store."""
+    engine = Engine(path)
+    if path.is_symlink() or engine.storage.is_symlink():
+        return False
     for attempt in range(5):
-        shutil.rmtree(path, ignore_errors=True)
-        if not path.exists():
-            return True
-        try:
-            result = subprocess.run(  # noqa: S603 -- fixed executable, owned path
-                [PODMAN, "unshare", "rm", "-rf", str(path)], stdin=subprocess.DEVNULL,
-                capture_output=True, timeout=120.0,
-            )
-        except (OSError, subprocess.SubprocessError):
-            result = None
-        if result is not None and result.returncode == 0 and not path.exists():
-            return True
-        # A shared rootless helper can hold a mount reference for a moment after the
-        # last container is removed; retry briefly, then report the failure.
+        # Preserve the engine config until subordinate-UID layer and payload data are gone.
+        payload = [engine.storage, path / "workspace", *path.glob("scratch-*"), *path.glob("data-*")]
+        for directory in payload:
+            shutil.rmtree(directory, ignore_errors=True)
+        remaining = [str(directory) for directory in payload[1:] if os.path.lexists(directory)]
+        if remaining or os.path.lexists(engine.storage):
+            # Podman may recreate its graphroot while entering the namespace.
+            try:
+                subprocess.run(  # noqa: S603 -- fixed executable, owned paths
+                    engine.prefix + ["unshare", "/usr/bin/rm", "-rf", "--", str(engine.storage), *remaining],
+                    env=engine.env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=120.0,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if not any(os.path.lexists(directory) for directory in payload):
+            shutil.rmtree(path, ignore_errors=True)
+            if not path.exists():
+                return True
+        # The rootless helper can hold a mount reference briefly after container exit.
         time.sleep(0.5 * (attempt + 1))
-    return not path.exists()
+    return False
 
 
 def _sha256_file(path: Path, *, limit: int = 8 * 1024 * 1024 * 1024) -> str:
@@ -555,10 +558,7 @@ def _journal_write(path: Path, payload: dict[str, Any]) -> None:
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temporary, path)
-    try:
-        directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    except OSError:
-        return
+    directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         os.fsync(directory)
     finally:
@@ -579,6 +579,43 @@ def _journal_read(path: Path) -> Optional[dict[str, Any]]:
     if not isinstance(payload, dict) or payload.get("protocol") != JOURNAL_PROTOCOL:
         return None
     return payload
+
+
+def _remove_journal_store(root: Path, path: Path, journal: dict[str, Any]) -> bool:
+    # Inventory must be proven empty before deletion makes it unreadable.
+    try:
+        _journal_write(path, {**journal, "phase": _STORE_REMOVAL})
+    except OSError:
+        return False
+    journal["phase"] = _STORE_REMOVAL
+    return remove_tree(root)
+
+
+def _owns_retired_store(root: Path, path: Path, journal: dict[str, Any]) -> bool:
+    uid = os.getuid() if hasattr(os, "getuid") else -1  # windows-footgun: ok — rootless Podman is POSIX-only
+    if not (
+        re.fullmatch(r"[a-f0-9]{32}", root.name)
+        and re.fullmatch(r"[a-f0-9]{32}", root.parent.name)
+        and root.parent.parent.name == "hermes-worker-execution"
+        and path.parent.parent.name == "worker-executions"
+        and path.parent.name == root.parent.name
+        and path.name == f"{root.name}.json"
+        and journal.get("invocation") == root.name
+        and journal.get("engine_root") == str(root / "storage")
+        and journal.get("run_root", {}).get("path") == str(root)
+    ):
+        return False
+    try:
+        if root.resolve(strict=True) != root or path.resolve(strict=True) != path:
+            return False
+        for directory in (root, root.parent, root.parent.parent, path.parent):
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+                return False
+        info = path.lstat()
+        return stat.S_ISREG(info.st_mode) and info.st_uid == uid and not info.st_mode & 0o022
+    except (OSError, RuntimeError):
+        return False
 
 
 def _write_synthetic_identity(run_root: Path) -> dict[str, Path]:
@@ -1382,15 +1419,17 @@ def run_verification(
         cleanup_ok, cleanup_reasons = _cleanup(
             engine, ([keeper] if keeper is not None else []) + containers,
             creates=tuple(str(name) for name in journal.get("creates") or ()),
+            remove_store=lambda root: _remove_journal_store(root, journal_path, journal),
         )
         result["cleanup_ok"] = cleanup_ok
         result["cleanup_detail"] = cleanup_reasons
         if not cleanup_ok:
             result["accepted"] = False
             result["ok"] = False
-        journal["phase"] = "cleaned" if cleanup_ok else "cleanup-failed"
-        with contextlib.suppress(Exception):
-            _journal_write(journal_path, journal)
+        if cleanup_ok or journal.get("phase") != _STORE_REMOVAL:
+            journal["phase"] = "cleaned" if cleanup_ok else "cleanup-failed"
+            with contextlib.suppress(Exception):
+                _journal_write(journal_path, journal)
         with contextlib.suppress(OSError):
             if cleanup_ok:
                 journal_path.unlink()
@@ -1499,6 +1538,7 @@ def _engine_step(engine: Engine, argv: list[str], *, timeout: float) -> Optional
 
 def _cleanup(
     engine: Engine, containers: list[Container], *, creates: tuple[str, ...] = (),
+    remove_store: Callable[[Path], bool] = remove_tree,
 ) -> tuple[bool, list[str]]:
     ok = True
     reasons: list[str] = []
@@ -1507,11 +1547,11 @@ def _cleanup(
     except VerificationFailure as exc:
         # An engine that cannot start proves nothing was allocated only when this
         # invocation never asked for a container; otherwise the journal must survive.
-        if not containers and not creates and remove_tree(engine.run_root):
+        if not containers and not creates and remove_store(engine.run_root):
             return True, [f"engine_unavailable_no_allocation:{exc.code}"]
         return False, [f"engine_unavailable:{exc.code}"]
     if listed.returncode != 0:
-        if not containers and not creates and remove_tree(engine.run_root):
+        if not containers and not creates and remove_store(engine.run_root):
             return True, ["listing_failed_no_allocation"]
         # An unreadable inventory is not an empty one: never claim cleanup on it.
         ok = False
@@ -1587,7 +1627,7 @@ def _cleanup(
             break
         time.sleep(0.2)
     if ok:
-        removed = remove_tree(engine.run_root)
+        removed = remove_store(engine.run_root)
         ok = removed
         if not removed:
             reasons.append("store_not_removed")
@@ -1718,6 +1758,14 @@ def cleanup_journal(journal_path: Path, *, home: Optional[Path] = None) -> tuple
         with contextlib.suppress(OSError):
             journal_path.unlink()
         return True, "already_cleaned"
+    if payload.get("phase") == _STORE_REMOVAL:
+        if not _owns_retired_store(root, journal_path, payload):
+            return False, "retired_store_ownership_unverified"
+        if not _remove_journal_store(root, journal_path, payload):
+            return False, "store_not_removed"
+        with contextlib.suppress(OSError):
+            journal_path.unlink()
+        return True, "cleaned"
     engine = Engine(root)
     ok = True
     try:
@@ -1809,7 +1857,7 @@ def cleanup_journal(journal_path: Path, *, home: Optional[Path] = None) -> tuple
         # outside exact-ID reclamation.
         return False, "unaccounted_containers:" + ",".join(sorted(leftovers))
     if ok:
-        if not remove_tree(root):
+        if not _remove_journal_store(root, journal_path, payload):
             return False, "store_not_removed"
         with contextlib.suppress(OSError):
             journal_path.unlink()

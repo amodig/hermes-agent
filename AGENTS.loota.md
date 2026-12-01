@@ -59,3 +59,7 @@ runs on the host. Before deploying, run the private ops repo's
 `scripts/rehearse_deploy.sh`; it checks the host contracts (unit properties,
 process environment, startup evidence, receipt provenance) that no source gate
 covers.
+
+For upstream releases, follow [UPSTREAM-MERGE.md](UPSTREAM-MERGE.md) before
+requesting cutover. It records the fork-specific qualification gates and the
+v0.23.4 issues that motivated them.

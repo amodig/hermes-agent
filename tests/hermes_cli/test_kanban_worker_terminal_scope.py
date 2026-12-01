@@ -7,14 +7,13 @@ The authority test is "does this worker act for a ROUTED home", exactly as ``ser
 decides it. The secret scope bound around the env build is what supplies B's OWN values for the
 dispatcher's declared ``terminal.env_passthrough`` names.
 """
+import os
+from pathlib import Path
+
 import pytest
 
 from hermes_cli import kanban_db_dispatch, kanban_worker_runtime
 from tools.terminal_scope import get_terminal_scope
-
-
-class _StopSpawn(Exception):
-    """Abort ``_default_spawn`` after the env is built so no worker process is created."""
 
 
 @pytest.fixture
@@ -24,7 +23,8 @@ def profile_b(tmp_path, monkeypatch):
     served = launch / "profiles" / "b"
     served.mkdir(parents=True)
     (served / "config.yaml").write_text(
-        "terminal:\n  backend: docker\n  docker_image: b-image\n", encoding="utf-8")
+        "terminal:\n  backend: docker\n  docker_image: b-image\n  home_mode: profile\n",
+        encoding="utf-8")
     monkeypatch.setenv("HOME", str(tmp_path / "fakehome"))
     monkeypatch.setenv("HERMES_HOME", str(launch))
     monkeypatch.setenv("TERMINAL_ENV", "local")  # ambient launch-profile policy
@@ -41,34 +41,23 @@ def test_worker_profile_scope_installs_the_assigned_profiles_terminal_policy(pro
         f"worker inherited the launch profile's terminal policy: {scope}")
 
 
-def _spawn_env_for_profile_b(monkeypatch, tmp_path):
-    """Run ``_default_spawn`` far enough to capture the worker env, never spawning anything."""
+def _spawn_env_for_profile_b(tmp_path):
+    """Build the assigned profile’s worker environment without requesting a launch."""
     from hermes_cli.kanban_db import Task
-
-    captured: list[dict] = []
-
-    def _capture(env):
-        captured.append(dict(env))
-        raise _StopSpawn
-
-    monkeypatch.setattr(kanban_worker_runtime, "_worker_project_plugins_enabled", _capture)
 
     task = Task(
         id="t1", title="t", body=None, assignee="b", status="claimed", priority=0,
         created_by=None, created_at=0, started_at=None, completed_at=None,
         workspace_kind="dir", workspace_path=None, claim_lock=None, claim_expires=None,
         tenant=None)
-    with pytest.raises(_StopSpawn):
-        kanban_db_dispatch._default_spawn(task, str(tmp_path / "ws"))
-    assert captured, "_default_spawn never built a worker env"
-    return captured[0]
+    return kanban_worker_runtime._worker_launch_env(task, str(tmp_path / "ws"))
 
 
 def test_worker_for_another_profile_never_inherits_the_dispatchers_credentials(
         profile_b, tmp_path, monkeypatch):
     """Single-profile host (multiplex OFF) — the case the gateway-wide flag left unprotected."""
     monkeypatch.setenv("OPENAI_API_KEY", "dispatcher-launch-key")
-    env = _spawn_env_for_profile_b(monkeypatch, tmp_path)
+    env = _spawn_env_for_profile_b(tmp_path)
     assert "OPENAI_API_KEY" not in env, (
         "B's worker inherited the dispatcher's provider credential")
 
@@ -80,22 +69,77 @@ def test_launch_profiles_own_worker_keeps_its_credentials(tmp_path, monkeypatch)
     monkeypatch.setenv("HOME", str(tmp_path / "fakehome"))
     monkeypatch.setenv("HERMES_HOME", str(launch))
     monkeypatch.setenv("OPENAI_API_KEY", "dispatcher-launch-key")
+    monkeypatch.setenv("HERMES_KANBAN_BOOTSTRAP_DONE", "1")
+    monkeypatch.setenv("HERMES_KANBAN_RUNTIME_GRANTED", "1")
+    monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", "prior-worker")
 
     from hermes_cli.kanban_db import Task
 
-    captured: list[dict] = []
-
-    def _capture(env):
-        captured.append(dict(env))
-        raise _StopSpawn
-
-    monkeypatch.setattr(kanban_worker_runtime, "_worker_project_plugins_enabled", _capture)
     task = Task(
         id="t1", title="t", body=None, assignee="default", status="claimed", priority=0,
         created_by=None, created_at=0, started_at=None, completed_at=None,
         workspace_kind="dir", workspace_path=None, claim_lock=None, claim_expires=None,
         tenant=None)
-    with pytest.raises(_StopSpawn):
-        kanban_db_dispatch._default_spawn(task, str(tmp_path / "ws"))
+    env = kanban_worker_runtime._worker_launch_env(task, str(tmp_path / "ws"))
+    assert env.get("OPENAI_API_KEY") == "dispatcher-launch-key"
+    for key in ("HERMES_KANBAN_BOOTSTRAP_DONE", "HERMES_KANBAN_RUNTIME_GRANTED", "HERMES_KANBAN_CLAIM_LOCK"):
+        assert key not in env
 
-    assert captured and captured[0].get("OPENAI_API_KEY") == "dispatcher-launch-key"
+
+def test_unresolved_assignee_cannot_inherit_launch_credentials(profile_b, tmp_path, monkeypatch):
+    (profile_b / "config.yaml").unlink()
+    monkeypatch.setenv("OPENAI_API_KEY", "dispatcher-launch-key")
+    with pytest.raises(FileNotFoundError, match="Profile 'b' does not exist"):
+        _spawn_env_for_profile_b(tmp_path)
+
+
+def test_routed_worker_ignores_ambient_checkout_on_pythonpath(profile_b, tmp_path, monkeypatch):
+    """The sealed worker uses its own bootstrap, never the launch checkout's import path."""
+    repo_root = Path(kanban_db_dispatch.__file__).resolve().parent.parent
+    monkeypatch.setenv("PYTHONPATH", str(repo_root))
+    env = _spawn_env_for_profile_b(tmp_path)
+    assert str(repo_root) not in env.get("PYTHONPATH", "").split(os.pathsep)
+
+
+
+def test_worker_for_another_profile_keeps_the_instance_config_deployment(profile_b, tmp_path, monkeypatch):
+    """The config backend's deployment usually arrives in the launch profile's ``.env``, which is
+    launch residue for B's worker. It is the instance's, so B's worker (and the gateway it may
+    cold-start for B) keeps it; anything else from that ``.env`` does not reach B. The selected
+    backend names the deployment (``deployment_env_names``); the file backend names none, so a
+    stand-in backend names one here, through the real dispatch path."""
+    from hermes_cli import config_backend
+
+    launch = Path(os.environ["HERMES_HOME"])
+    (launch / ".env").write_text("FIXTURE_CONFIG_PLANE=plane-1\nFIXTURE_PLANE_TOKEN=secret\n", encoding="utf-8")
+    monkeypatch.setenv("FIXTURE_CONFIG_PLANE", "plane-1")
+    monkeypatch.setenv("FIXTURE_PLANE_TOKEN", "secret")
+    monkeypatch.setattr(config_backend, "deployment_env_names", lambda: frozenset({"FIXTURE_CONFIG_PLANE"}))
+    env = _spawn_env_for_profile_b(tmp_path)
+    assert env.get("FIXTURE_CONFIG_PLANE") == "plane-1", "B's worker lost the instance's config deployment"
+    assert "FIXTURE_PLANE_TOKEN" not in env, "B's worker inherited the launch profile's .env credential"
+
+
+def test_worker_profile_scope_reports_the_assigned_profiles_home_mode(profile_b):
+    """``terminal.home_mode`` must survive the profile projection as a terminal policy value.
+
+    ``TERMINAL_HOME_MODE`` is the variable ``hermes_constants.get_subprocess_home`` reads, so a
+    mode the profile pins in its own ``config.yaml`` has to reach the bound scope the dispatcher
+    reads through; otherwise the profile's isolation silently is not policy at all (#146103).
+    """
+    with kanban_db_dispatch._worker_profile_scope(str(profile_b)):
+        scope = get_terminal_scope() or {}
+    assert scope.get("TERMINAL_HOME_MODE") == "profile", (
+        f"the profile's own home_mode is missing from its terminal policy: {scope!r}")
+
+
+def test_served_child_env_for_another_profile_drops_the_launch_home_mode(profile_b, monkeypatch):
+    """A child acting for B (``hermes -p b`` workers, ``key_cmd`` helpers, browser drivers) must not
+    inherit the LAUNCH profile's bridged ``TERMINAL_HOME_MODE``: B's child bridges its own
+    ``terminal.home_mode``, and an inherited one wins wherever B's config leaves it unset (#146103)."""
+    from tools.environments.local import served_profile_child_env
+
+    monkeypatch.setenv("TERMINAL_HOME_MODE", "profile")  # what the dispatcher's bridge exported
+    env = served_profile_child_env(target_home=str(profile_b))
+    assert "TERMINAL_HOME_MODE" not in env, (
+        f"B's child inherited the launch profile's home mode: {env['TERMINAL_HOME_MODE']!r}")

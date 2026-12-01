@@ -13,7 +13,9 @@ from pathlib import Path
 
 import pytest
 
-import hermes_state_wal
+from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch  # noqa: F401
+
+import sqlite_support
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
@@ -469,6 +471,41 @@ def test_respawn_guard_defers_rate_limited_within_cooldown(
         assert kbd.check_respawn_guard(conn, tid) is None
 
 
+def test_failed_preparation_does_not_charge_new_assignee(fake_executor_dispatch, kanban_home, monkeypatch, all_assignees_spawnable):
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="reassigned during preparation", assignee="first")
+
+        def failed_preparation(task, **kwargs):
+            assert kb.assign_task(conn, task.id, "second")
+            raise RuntimeError("old launch failed")
+
+        from types import SimpleNamespace
+        from hermes_cli import kanban_db_workspace
+        monkeypatch.setattr(kanban_db_workspace, "resolve_workspace_created", failed_preparation)
+        result = kbd.dispatch_once(conn, _embedded=SimpleNamespace(require_owner=lambda _: None),
+                                   failure_limit=1, reconcile_orphans=False)
+        task = kb.get_task(conn, task_id)
+        assert not result.auto_blocked and not result.spawned
+        assert (task.assignee, task.status, task.consecutive_failures, task.last_failure_error) == (
+            "second", "ready", 0, None,
+        )
+        assert not kb.list_runs(conn, task_id)
+        assert not any(event.kind == "spawn_refused" for event in kb.list_events(conn, task_id))
+
+
+def test_late_launcher_preserves_adopted_worker_and_both_pid_identities(kanban_home, monkeypatch):
+    monkeypatch.setattr(kbd, "_process_fingerprint", lambda pid: f"boot|{pid}")
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="adoption race", assignee="default")
+        claim = kb.claim_task(conn, task_id)
+        assert kbd.adopt_worker_pid(conn, task_id, claim.current_run_id, 222)
+        kbd._set_worker_pid(conn, task_id, 111, run_id=claim.current_run_id, claim_lock=claim.claim_lock)
+        assert kb.get_task(conn, task_id).worker_pid == kb.get_run(conn, claim.current_run_id).worker_pid == 222
+        event, = [e for e in kb.list_events(conn, task_id) if e.kind == "spawned"]
+        assert event.run_id == claim.current_run_id
+        assert event.payload == {"pid": 111, "started_at": "boot|111"}
+
+
 def test_board_guard_projection_agrees_with_single_task_projection(kanban_home):
     """The batched and per-task guard projections are one contract.
 
@@ -591,6 +628,7 @@ def test_respawn_guard_ignores_auth_words_in_crashed_worker_output(kanban_home):
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("native_preclaim", [False, True])
 def test_infrastructure_spawn_refusal_never_charges_the_card(
+    fake_executor_dispatch,
     kanban_home, monkeypatch, all_assignees_spawnable, native_preclaim,
 ):
     """The host refusing to place a worker (managed gateway, user bus gone —
@@ -599,7 +637,7 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
     never parks the card as a bare ``blocked``, the run is tagged
     ``infrastructure`` and the guard spaces the retries. A control spawn
     failure on the same card still counts."""
-    import tools.process_registry as process_registry
+    from tools import process_registry
 
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway")
@@ -610,9 +648,12 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
         kbd._restart_safe_worker_argv(task, ["hermes", "chat"])  # raises: real probe verdict, real _degrade()
         raise AssertionError("unreachable")
 
+    from types import SimpleNamespace
+    handoff = SimpleNamespace(require_owner=lambda _: None, prepare=lambda conn, board, claim, task, workspace, *args:
+                              spawn_via_real_boundary(task, workspace, board))
     if native_preclaim:
-        monkeypatch.setattr(kbd, "_default_spawn", spawn_via_real_boundary)
-    dispatch_kwargs = {} if native_preclaim else {"spawn_fn": spawn_via_real_boundary}
+        monkeypatch.setattr(kbd, "refuse_unresolved_model", lambda *a: None)
+    dispatch_kwargs = {"_embedded": handoff} if native_preclaim else {"spawn_fn": spawn_via_real_boundary}
 
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="bus is down", assignee="a")
@@ -649,8 +690,8 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
             raise RuntimeError("profile launcher exploded")
 
         if native_preclaim:
-            monkeypatch.setattr(kbd, "_default_spawn", spawn_broken)
-            kbd.dispatch_once(conn, failure_limit=2)
+            handoff.prepare = lambda conn, board, claim, task, workspace, *args: spawn_broken(task, workspace)
+            kbd.dispatch_once(conn, failure_limit=2, **dispatch_kwargs)
         else:
             kbd.dispatch_once(conn, spawn_fn=spawn_broken, failure_limit=2)
         assert conn.execute(
@@ -1185,16 +1226,10 @@ class TestSharedBoardPaths:
         for key in sc._VAR_MAP:
             monkeypatch.setenv(key, "stale-routing-value")
 
-        captured = {}
+        from hermes_cli.kanban_worker_runtime import _worker_launch_env
 
-        class _FakePopen:
-            def __init__(self, cmd, **kwargs):
-                captured["cmd"] = cmd
-                captured["env"] = kwargs.get("env", {})
-                self.pid = 4242
-
-        monkeypatch.setattr("subprocess.Popen", _FakePopen)
-
+        (default_home / "profiles" / "coder").mkdir(parents=True)
+        (default_home / "profiles" / "coder" / "config.yaml").write_text("{}")
         task = kb.Task(
             id="t_dispatch_env",
             title="x",
@@ -1216,9 +1251,7 @@ class TestSharedBoardPaths:
             # one that does not.
             current_run_id=1,
         )
-        kbd._default_spawn(task, str(tmp_path / "ws"))
-
-        env = captured["env"]
+        env = _worker_launch_env(task, str(tmp_path / "ws"))
         assert env["HERMES_KANBAN_DB"] == str(default_home / "kanban.db")
         assert env["HERMES_KANBAN_WORKSPACES_ROOT"] == str(
             default_home / "kanban" / "workspaces"
@@ -1246,7 +1279,7 @@ class TestSharedBoardPaths:
 
 
 # ---------------------------------------------------------------------------
-# NFS / network-filesystem fallback (see hermes_state_wal.apply_wal_with_fallback)
+# NFS / network-filesystem fallback (see sqlite_support.apply_wal_with_fallback)
 # ---------------------------------------------------------------------------
 
 def test_connect_falls_back_to_delete_on_locking_protocol(tmp_path, monkeypatch, caplog):
@@ -1276,16 +1309,15 @@ def test_connect_falls_back_to_delete_on_locking_protocol(tmp_path, monkeypatch,
 
     # These tests exercise the WAL-attempt path; assume a fixed SQLite so the
     # WAL-reset vulnerability gate doesn't short-circuit before the pragma.
-    import hermes_state_wal as _hermes_state_wal
     monkeypatch.setattr(
-        _hermes_state_wal, "is_sqlite_wal_reset_vulnerable",
+        sqlite_support, "is_sqlite_wal_reset_vulnerable",
         lambda version_info=None: False,
     )
-    _hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
 
     # Clear module cache so a fresh connect() is attempted
     kb._INITIALIZED_PATHS.clear()
-    hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
 
     real_connect = _sqlite3.connect
 
@@ -1336,10 +1368,10 @@ def test_connect_works_when_wal_is_silently_refused(tmp_path, monkeypatch, caplo
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
     kb._INITIALIZED_PATHS.clear()
-    hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
     # Assume a fixed SQLite so the WAL-reset gate doesn't short-circuit.
     monkeypatch.setattr(
-        hermes_state_wal, "is_sqlite_wal_reset_vulnerable",
+        sqlite_support, "is_sqlite_wal_reset_vulnerable",
         lambda version_info=None: False,
     )
 
@@ -1697,7 +1729,6 @@ def test_resolve_hermes_argv_prefers_module_form_over_path_shim(monkeypatch):
 
 
 
-
 def test_resolve_hermes_argv_module_actually_runs():
     """The fallback module name must be importable + runnable.
 
@@ -1710,13 +1741,14 @@ def test_resolve_hermes_argv_module_actually_runs():
     import subprocess
     from hermes_cli import kanban_db_dispatch as kbd
     import shutil
-    import unittest.mock as mock
+    from unittest import mock
 
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("HERMES_BIN", None)
         with mock.patch.object(shutil, "which", return_value=None):
             argv = kbd._resolve_hermes_argv()
-    r = subprocess.run(argv + ["--version"], capture_output=True, text=True, timeout=30)
+    offline = {**os.environ, "HTTPS_PROXY": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9", "NO_PROXY": "", "no_proxy": ""}
+    r = subprocess.run(argv + ["--version"], capture_output=True, text=True, timeout=30, check=False, env=offline)
     assert r.returncode == 0, (
         f"`{' '.join(argv)} --version` failed (rc={r.returncode}); "
         f"stderr={r.stderr[:200]!r}"

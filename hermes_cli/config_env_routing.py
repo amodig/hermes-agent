@@ -28,9 +28,15 @@ def is_registered_env_name(name: str) -> bool:
     """True when Hermes itself enumerates ``name``: ``OPTIONAL_ENV_VARS`` / ``_EXTRA_ENV_KEYS``, or a
     self-configuring platform suffix so plugin adapters nobody listed (``IRC_HOME_CHANNEL``) count."""
     from hermes_cli.config import _EXTRA_ENV_KEYS, OPTIONAL_ENV_VARS
+    from hermes_cli.config_inspection import _INSPECTING_CONFIG
     from hermes_cli.setup_hidden_env import is_setup_hidden_env
 
-    return name in OPTIONAL_ENV_VARS or name in _EXTRA_ENV_KEYS or is_setup_hidden_env(name)
+    if name in _EXTRA_ENV_KEYS or is_setup_hidden_env(name):
+        return True
+    if _INSPECTING_CONFIG.get():
+        # A membership check on the lazy mapping can initialize the provider catalog.
+        return dict.__contains__(OPTIONAL_ENV_VARS, name)
+    return name in OPTIONAL_ENV_VARS
 
 
 def is_env_setting_key(key: str) -> bool:

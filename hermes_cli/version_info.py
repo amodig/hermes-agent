@@ -15,11 +15,13 @@ import json
 import subprocess
 import tomllib
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Literal, cast
+from typing import Callable, Literal, cast
 
 from hermes_cli.steward import UPDATE_MECHANISMS
 from hermes_cli.update_channel import STABLE_TAG_RE
+from hermes_cli._startup_fast import project_root_str
 
 
 @dataclass(frozen=True)
@@ -58,10 +60,11 @@ def _derived_version(
     return base_version
 
 
-def _run_git(repo_dir: Path, *args: str) -> str | None:
+def _run_git(repo_dir: Path, *args: str, env: dict[str, str] | None = None) -> str | None:
     try:
         result = subprocess.run(
-            ["git", *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3, cwd=str(repo_dir)
+            ["git", *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3, cwd=str(repo_dir),
+            check=False, env=env,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -71,7 +74,7 @@ def _run_git(repo_dir: Path, *args: str) -> str | None:
 
 def _resolve_repo_dir() -> Path | None:
     """Use the executing checkout before a profile's optional clone."""
-    repo_dir = Path(__file__).parent.parent.resolve()
+    repo_dir = Path(project_root_str())
     if (repo_dir / ".git").exists():
         return repo_dir
     # The PROCESS home: this is the running code's identity and is cached
@@ -92,7 +95,7 @@ def _parse_nonnegative(value: str | None) -> int | None:
     return parsed if parsed >= 0 else None
 
 
-def _calver_release_version(repo_dir: Path) -> tuple[str, int] | None:
+def _calver_release_version(git: Callable[..., str | None]) -> tuple[str, int] | None:
     """The version the nearest CalVer release shipped, and the commits since it.
 
     Releases before semver tags existed are tagged ``vYYYY.M.D`` only; the
@@ -100,19 +103,29 @@ def _calver_release_version(repo_dir: Path) -> tuple[str, int] | None:
     checkout past such a release would compare as "unknown" against plugins'
     ``requires_hermes``.
     """
-    described = _run_git(repo_dir, "describe", "--tags", "--long", "--match", "v2[0-9][0-9][0-9].*", "HEAD")
+    described = git("describe", "--tags", "--long", "--match", "v2[0-9][0-9][0-9].*", "HEAD")
     if not described:
         return None
     tag, count, _ = described.rsplit("-", 2)
     distance = _parse_nonnegative(count)
     try:
-        project = tomllib.loads(_run_git(repo_dir, "show", f"{tag}:pyproject.toml") or "").get("project", {})
+        project = tomllib.loads(git("show", f"{tag}:pyproject.toml") or "").get("project", {})
     except tomllib.TOMLDecodeError:
         return None
-    version = project.get("version")
+    version = project.get("version") if isinstance(project, dict) else None
     if distance is None or not isinstance(version, str) or not STABLE_TAG_RE.fullmatch(f"v{version}"):
         return None
     return version, distance
+
+
+def _git_release(git: Callable[..., str | None]) -> tuple[str, int | None]:
+    """Release base and distance for the HEAD selected by the caller's Git reader."""
+    tags = git("tag", "--merged", "HEAD", "--list", "v[0-9]*")
+    releases = [tag[1:] for tag in (tags or "").splitlines() if STABLE_TAG_RE.fullmatch(tag)]
+    if not releases:
+        return _calver_release_version(git) or ("unknown", None)
+    base = max(releases, key=lambda value: tuple(int(part) for part in value.split(".")))
+    return base, _parse_nonnegative(git("rev-list", "--count", f"v{base}..HEAD"))
 
 
 # --- Install stamp reader ---------------------------------------------------
@@ -130,10 +143,19 @@ def _stamp_version_info() -> VersionInfo | None:
     stamp_file = _resolve_stamp_file()
     if stamp_file is None:
         return None
+    info = _read_stamp_file(stamp_file)
+    if info and info.source == "git" and (stamp_file.parent / ".git").exists():
+        live_commit = _run_git(stamp_file.parent, "rev-parse", "HEAD")
+        if live_commit and live_commit != info.commit:
+            return None
+    return info
+
+
+def _read_stamp_file(stamp_file: Path) -> VersionInfo | None:
     try:
         raw = stamp_file.read_text(encoding="utf-8-sig")
         data = json.loads(raw)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
 
     if not isinstance(data, dict) or "commit" not in data:
@@ -158,14 +180,10 @@ def _stamp_version_info() -> VersionInfo | None:
         )
 
     commit = data.get("commit") or None
-    if not commit or set(commit) == {"0"}:
+    if not isinstance(commit, str) or not commit or set(commit) == {"0"}:
         # All-zero placeholder = fallback stamp, not real provenance.
         return None
     stamp_source = str(data.get("source") or "")
-    if stamp_source == "git" and (stamp_file.parent / ".git").exists():
-        live_commit = _run_git(stamp_file.parent, "rev-parse", "HEAD")
-        if live_commit and live_commit != commit:
-            return None
 
     base_version = data.get("baseVersion") or "unknown"
     display_version = data.get("displayVersion") or base_version
@@ -181,7 +199,7 @@ def _stamp_version_info() -> VersionInfo | None:
         else "build"
     )
     distribution = data.get("distribution")
-    if distribution not in {"docker", "nix", "desktop-app"}:
+    if distribution not in ("docker", "nix", "desktop-app"):
         distribution = None
 
     commit_date = data.get("commitDate")
@@ -217,7 +235,11 @@ def _git_version_info(repo_dir: Path, *, include_untracked: bool = False) -> Ver
         # -uno: skip the untracked-file scan. This runs on the startup-banner
         # path, and a full working-tree walk costs real time on large or cold
         # checkouts. Same semantics as write_install_stamp.py.
-        status_command = ["git", "status", "--porcelain"]
+        # The 3 s timeout kills a slow status (a partial clone lazily fetching a tree, a cold or
+        # scanned disk), and a status killed while refreshing the index strands .git/index.lock:
+        # the update's own merge then dies on "File exists" (#132089). A read-only probe takes
+        # no optional lock.
+        status_command = ["git", "--no-optional-locks", "status", "--porcelain"]
         if not include_untracked:
             status_command.append("-uno")
         dirty_result = subprocess.run(
@@ -226,26 +248,13 @@ def _git_version_info(repo_dir: Path, *, include_untracked: bool = False) -> Ver
             text=True, encoding="utf-8", errors="replace",
             timeout=3,
             cwd=str(repo_dir),
+            check=False,
         )
         dirty = dirty_result.returncode == 0 and bool((dirty_result.stdout or "").strip())
     except (OSError, subprocess.SubprocessError):
         dirty = False
 
-    tags = _run_git(repo_dir, "tag", "--merged", "HEAD", "--list", "v[0-9]*")
-    releases = [
-        tag[1:]
-        for tag in (tags or "").splitlines()
-        if STABLE_TAG_RE.fullmatch(tag)
-    ]
-    base_version = (
-        max(releases, key=lambda value: tuple(int(part) for part in value.split(".")))
-        if releases else "unknown"
-    )
-    distance = _parse_nonnegative(
-        _run_git(repo_dir, "rev-list", "--count", f"v{base_version}..HEAD")
-    ) if releases else None
-    if not releases:
-        base_version, distance = _calver_release_version(repo_dir) or ("unknown", None)
+    base_version, distance = _git_release(partial(_run_git, repo_dir))
     short_commit = _run_git(repo_dir, "rev-parse", "--short=7", "HEAD")
     if base_version == "unknown" and short_commit:
         display_version = f"git.{short_commit}{'.dirty' if dirty else ''}"
@@ -268,6 +277,21 @@ def _reset_version_info_cache() -> None:
     _cached_version_info = None
 
 
+def _stamp_or_none() -> VersionInfo | None:
+    """The install stamp's provenance, or None without a valid stamp.
+
+    A malformed stamp (missing/illegal updateMechanism, mispackaged "light"
+    payload) raises RuntimeError — the build lane that wrote it must be
+    fixed, but a crashing CLI is the wrong failure mode for every uncached
+    caller. Degrade to live git / "unknown" and let the authoring lane's own
+    tests surface the malformed stamp.
+    """
+    try:
+        return _stamp_version_info()
+    except RuntimeError:
+        return None
+
+
 def get_version_info() -> VersionInfo:
     """Return cached provenance from install stamp, git, or unknown."""
     global _cached_version_info
@@ -275,15 +299,7 @@ def get_version_info() -> VersionInfo:
         return _cached_version_info
 
     # 1. Install stamp (packaged builds: Docker, Nix)
-    # A malformed stamp (missing/illegal updateMechanism, mispackaged "light"
-    # payload) raises RuntimeError — the build lane that wrote it must be
-    # fixed, but a crashing CLI is the wrong failure mode for every uncached
-    # caller. Degrade to "unknown" and let the authoring lane's own tests
-    # surface the malformed stamp.
-    try:
-        info = _stamp_version_info()
-    except RuntimeError:
-        info = None
+    info = _stamp_or_none()
 
     # 2. Live git (source/dev installs)
     if info is None:
@@ -297,6 +313,16 @@ def get_version_info() -> VersionInfo:
 
     _cached_version_info = info
     return info
+
+
+def hermes_user_agent(product: str = "hermes-cli") -> str:
+    """``<product>/<base version>`` for an outbound request.
+
+    Call it where the request is built, never at module level: a source checkout resolves the
+    release from git, so a module-level read made every Hermes start pay that walk whether or not
+    it ever sent the request.
+    """
+    return f"{product}/{get_version_info().base_version}"
 
 
 def get_code_identity(refresh: bool = False) -> dict:
@@ -324,3 +350,28 @@ def get_code_identity(refresh: bool = False) -> dict:
         "source": info.source,
         "commit_date": info.commit_date,
     }
+
+
+def read_checkout_sha() -> str | None:
+    """The running install's commit, re-read now: the stamp's, else ``git rev-parse HEAD``.
+
+    Same answer as ``get_code_identity(refresh=True)["sha"]`` for one git call instead of the
+    whole provenance walk (the tag scan alone costs ~0.35 s in a large clone), which the
+    pending-restart check on every CLI start was paying just to compare SHAs. Drops the cached
+    identity like that refresh does: the checkout may have moved under this process.
+    """
+    _reset_version_info_cache()
+    return installed_commit_sha()
+
+
+def installed_commit_sha() -> str | None:
+    """The commit installed on disk now (:func:`read_checkout_sha`'s answer), keeping the cache.
+
+    For a long-lived process that must report both: :func:`get_code_identity` stays the code it
+    booted from, this names what an update has since put on disk.
+    """
+    stamp = _stamp_or_none()
+    if stamp is not None:
+        return stamp.commit
+    repo_dir = _resolve_repo_dir()
+    return _run_git(repo_dir, "rev-parse", "HEAD") if repo_dir is not None else None

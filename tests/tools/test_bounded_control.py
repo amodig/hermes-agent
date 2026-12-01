@@ -152,30 +152,30 @@ class _FakeProc:
 
     def __init__(self, output: bytes, exit_code: int = 0, *, stderr_bytes: bytes = b"",
                  stdin=None):
-        read_fd, write_fd = os.pipe()
-        os.write(write_fd, output)
-        os.close(write_fd)
-        self.stdout = os.fdopen(read_fd, "rb", 0)
-        self.stdin = stdin if stdin is not None else _RecordingStdin()
-        self.stderr = None
-        self.stderr_done = threading.Event()
-        self._exit = exit_code
-        if stderr_bytes:
-            err_read, err_write = os.pipe()
-            self.stderr = os.fdopen(err_read, "rb", 0)
+        def pipe(data, done=None):
+            read_fd, write_fd = os.pipe()
 
-            def _writer() -> None:
+            def write():
                 try:
-                    view = memoryview(stderr_bytes)
+                    view = memoryview(data)
                     while view:
-                        view = view[os.write(err_write, view[:65536]):]
+                        view = view[os.write(write_fd, view[:65536]):]
                 finally:
-                    os.close(err_write)
-                    self.stderr_done.set()
+                    os.close(write_fd)
+                    if done is not None:
+                        done.set()
 
-            threading.Thread(target=_writer, daemon=True).start()
-        else:
+            # A real child writes concurrently: even its first stdout write can exceed pipe capacity.
+            threading.Thread(target=write, daemon=True).start()
+            return os.fdopen(read_fd, "rb", 0)
+
+        self.stdout = pipe(output)
+        self.stdin = stdin if stdin is not None else _RecordingStdin()
+        self.stderr_done = threading.Event()
+        self.stderr = pipe(stderr_bytes, self.stderr_done) if stderr_bytes else None
+        if self.stderr is None:
             self.stderr_done.set()
+        self._exit = exit_code
 
     def poll(self):
         return self._exit
@@ -351,7 +351,7 @@ def test_bounded_output_and_grant_on_a_proven_launch(monkeypatch):
     _stub_launch(
         monkeypatch,
         lambda argv: recorded.setdefault(
-            "proc", _ready(argv, (b"x" * 60_000) + b"\n")),
+            "proc", _ready(argv, (b"x" * 200_000) + b"\n")),
         properties=_properties(),
     )
     result = bc._run_operation("github_status", {"operation": "github_status"})

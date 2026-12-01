@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch  # noqa: F401
+
 
 @pytest.fixture()
 def isolated_kanban_home(tmp_path, monkeypatch):
@@ -30,7 +32,7 @@ def _fake_spawn(*args, **kwargs):
 
 
 
-def test_unassigned_task_auto_assigned_with_default_assignee(isolated_kanban_home):
+def test_unassigned_task_auto_assigned_with_default_assignee(fake_executor_dispatch, isolated_kanban_home):
     """Core #27145 contract: with default_assignee set, an unassigned ready
     task gets the assignment applied and dispatched on the same tick. The
     DB row is mutated (assignee column + an 'assigned' event)."""
@@ -71,7 +73,7 @@ def test_unassigned_task_auto_assigned_with_default_assignee(isolated_kanban_hom
 
 
 
-def test_explicitly_assigned_task_untouched_by_default_assignee(isolated_kanban_home):
+def test_explicitly_assigned_task_untouched_by_default_assignee(fake_executor_dispatch, isolated_kanban_home):
     """A task with an explicit assignee must NOT be touched by the
     default_assignee logic — that fallback only applies to genuinely
     unassigned rows."""

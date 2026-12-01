@@ -353,10 +353,12 @@ class GatewayKanbanWatchersMixin:
         # The in-flight tick must see a drain/stop the moment it starts (the
         # signal handler sets ``_draining`` before any diagnostics), so read the
         # live flags instead of sampling them once at boot.
+        from gateway.session_kanban_dispatch import EmbeddedHandoff
         dispatcher = _KanbanDispatcher(
             _kb, settings,
             should_stop=self._kanban_shutdown_requested,
             grant_guard=self._kanban_grant_guard,
+            handoff=EmbeddedHandoff(self, asyncio.get_running_loop()),
         )
 
         # Initial delay so adapters are wired before workers spawn (matches the notifier).

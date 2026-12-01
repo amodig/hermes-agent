@@ -13,8 +13,8 @@ import types
 
 import pytest
 
-from hermes_cli import kanban_runtime as runtime
 from hermes_cli import kanban_runtime_generation as generation
+from hermes_cli.kanban_runtime import runtime_identity
 from scripts.verify_kanban_lifecycle import _dispatcher_materialization_check
 from tests.hermes_cli.test_kanban_runtime_generation import installation, runtime_storage
 
@@ -47,19 +47,20 @@ def _write_plugin(root: Path, module: str, label: str) -> None:
     )
     (root / "resource.txt").write_text(f"{module}-sealed\n", encoding="utf-8")
 
-@pytest.mark.live_system_guard_bypass
+@pytest.mark.platforms("linux")
 def test_dispatcher_materialization_ignores_churning_profile_state(tmp_path: Path) -> None:
-    identity = runtime.runtime_identity(REPOSITORY).as_dict()
     check = _dispatcher_materialization_check(
-        "source", REPOSITORY, sys.executable, identity, temp_root=tmp_path,
+        "source", REPOSITORY, sys.executable, runtime_identity(REPOSITORY).as_dict(), temp_root=tmp_path,
     )
     assert check["status"] == "pass", check
-    assert check["evidence"]["profile_churn"] is True
-    assert check["evidence"]["worker_bootstrap"] is True
-    assert check["evidence"]["cancelled_before_grant"] is True
-    assert check["evidence"]["launched_before_claim"] is True
-    assert check["evidence"]["claim_persisted_identity"] is True
-    assert check["evidence"]["runtime_identity"]["module_root"] == str(REPOSITORY)
+    evidence = check["evidence"]
+    assert evidence["worker_bootstrap"] and evidence["bootstrap_phase"] == "pre_import"
+    assert evidence["launched_before_claim"] is False
+    assert evidence["placement"] == "synthetic-kernel"
+    assert evidence["runtime_identity"]["module_root"] == str(REPOSITORY)
+    assert evidence["profile_churn"] and evidence["profile_state_excluded"]
+    assert evidence["claim_before_executor"] and evidence["claim_persisted_identity"]
+    assert evidence["cancelled_before_grant"] and evidence["executor_lease_removed"]
 
 
 def test_source_snapshot_omits_frontend_dependencies_but_keeps_runtime_resources(tmp_path: Path) -> None:

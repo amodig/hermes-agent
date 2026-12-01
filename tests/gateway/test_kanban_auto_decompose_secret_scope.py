@@ -9,11 +9,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+from functools import partial
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch  # noqa: F401
 
 from agent import secret_scope as ss
 from gateway import kanban_watchers_dispatcher as kwd
@@ -92,6 +95,7 @@ def dispatcher_boards(tmp_path, monkeypatch):
 @pytest.mark.parametrize("pinned", [False, True])
 @pytest.mark.parametrize("operation", ["dispatch", "probe", "decompose"])
 def test_dispatcher_visits_each_resolved_board_once(
+    fake_executor_dispatch,
     dispatcher_boards, monkeypatch, pinned, operation,
 ):
     """Real board resolution and SQLite work, with only native/LLM I/O replaced."""
@@ -131,7 +135,7 @@ def test_dispatcher_visits_each_resolved_board_once(
                 grant=lambda run_id, claim_lock: grants.append((board, task.id)),
             )
 
-        monkeypatch.setattr(kbd, "_default_spawn", spawn)
+        monkeypatch.setattr(kbd, "dispatch_once", partial(kbd.dispatch_once, spawn_fn=spawn))
         results = dispatcher.tick_once()
         assert [slug for slug, _ in results] == expected_boards
         assert [slug for slug, _ in grants] == expected_boards
@@ -176,7 +180,7 @@ def test_auto_decompose_does_not_redirect_concurrent_board_writes(dispatcher_boa
 
 
 @pytest.mark.parametrize("stop_at", ["grant_boundary", "after_grant"])
-def test_dispatcher_stops_before_later_boards(dispatcher_boards, monkeypatch, stop_at):
+def test_dispatcher_stops_before_later_boards(fake_executor_dispatch, dispatcher_boards, monkeypatch, stop_at):
     dispatcher, ready, _ = dispatcher_boards
     identity = prospective_identity()
     stopped = False
@@ -207,7 +211,7 @@ def test_dispatcher_stops_before_later_boards(dispatcher_boards, monkeypatch, st
             cancel=lambda: cancelled.append(task.id),
         )
 
-    monkeypatch.setattr(kbd, "_default_spawn", spawn)
+    monkeypatch.setattr(kbd, "dispatch_once", partial(kbd.dispatch_once, spawn_fn=spawn))
     dispatcher.should_stop = lambda: stopped
     dispatcher.grant_guard = grant_guard
     results = dispatcher.tick_once()
@@ -228,3 +232,36 @@ def test_dispatcher_stops_before_later_boards(dispatcher_boards, monkeypatch, st
         with kbc.connect_closing(board=slug) as conn:
             assert all(kb.get_task(conn, tid).status == "ready" for tid in ready[slug])
     assert dispatcher.tick_once() == []
+
+
+def test_auto_decompose_board_pin_stays_inside_the_tick(monkeypatch, tmp_path):
+    """Boards are an isolation boundary: while the tick decomposes one board, every other thread
+    in the gateway (turns, kanban tools, spawned subprocesses) must keep resolving its own board."""
+    import threading
+
+    import hermes_cli
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
+    kb.create_board("work")
+    kb.create_board("clientb")
+    kb.set_current_board("work")
+    monkeypatch.setattr(kwd, "_board_slugs", lambda kb: ["clientb"])
+
+    seen = {}
+
+    def fake_decompose(task_id, author=None):
+        seen["tick"] = kb.get_current_board()
+        other = threading.Thread(target=lambda: seen.update(other=kb.get_current_board()))
+        other.start()
+        other.join()
+        return SimpleNamespace(ok=True, fanout=False, child_ids=None, reason=None)
+
+    fake = SimpleNamespace(list_triage_ids=lambda: ["t1"], decompose_task=fake_decompose)
+    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_decompose", fake)
+    monkeypatch.setattr(hermes_cli, "kanban_decompose", fake, raising=False)
+
+    assert asyncio.run(_to_thread_process_service(_dispatcher().auto_decompose_tick, 5)) == 1
+    assert seen["tick"] == "clientb"
+    assert seen["other"] == "work"

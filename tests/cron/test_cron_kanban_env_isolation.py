@@ -198,6 +198,7 @@ class TestKanbanGatesRespectContext:
 # run_job wiring
 # ---------------------------------------------------------------------------
 
+@pytest.mark.usefixtures("cron_owner")
 class TestRunJobKanbanIsolation:
     @staticmethod
     def _install_stubs(monkeypatch, observed: dict, agent_cls=None):
@@ -209,6 +210,8 @@ class TestRunJobKanbanIsolation:
 
         class FakeAgent:
             def __init__(self, **kwargs):
+                self.session_id = kwargs["session_id"]
+                self.task_id = self.session_id
                 observed["dispatcher_owned_during_init"] = (
                     is_dispatcher_owned_worker_context()
                 )
@@ -257,7 +260,7 @@ class TestRunJobKanbanIsolation:
     @staticmethod
     def _job(job_id="kanban-iso"):
         return {
-            "id": job_id, "name": "kanban-iso-job",
+            "id": job_id, "name": "kanban-iso-job", "prompt": "hi", "model": "test-model",
             "workdir": None, "schedule_display": "manual",
         }
 
@@ -303,7 +306,8 @@ class TestRunJobKanbanIsolation:
 
         class ExplodingAgent:
             def __init__(self, **kwargs):
-                pass
+                self.session_id = kwargs["session_id"]
+                self.task_id = self.session_id
 
             def run_conversation(self, *_a, **_kw):
                 raise RuntimeError("boom")
@@ -354,34 +358,16 @@ class TestRunJobKanbanIsolation:
         assert after == before, "worker identity must survive concurrent cron jobs"
 
 
-@pytest.mark.platforms("linux")
-def test_dispatcher_grants_only_the_assigned_worker_scope(worker_setup, monkeypatch):
-    from tests.hermes_cli.test_kanban_gateway_restart_handoff import _finish_launch
-    from tests.hermes_cli import kanban_conformance_fixture as fixture
-    from hermes_cli import kanban_db_dispatch as dispatch
+def test_projected_environment_replaces_parent_identity_without_grant(worker_setup, monkeypatch):
+    from hermes_cli.kanban_worker_runtime import _worker_launch_env
 
     workspace, task = worker_setup
-    # This assertion executes inside the real sealed worker, before its imports complete.
-    probe = workspace.parent / "install" / "fixture_early.py"
-    probe.write_text(
-        "import os\n"
-        "assert 'HERMES_DELEGATED_CHILD_CONTEXT' not in os.environ\n"
-        "assert os.environ['HERMES_KANBAN_TASK'] != 'prior-task'\n"
-        "value = 1\n", encoding="utf-8",
-    )
     monkeypatch.setenv("HERMES_KANBAN_TASK", "prior-task")
     monkeypatch.setenv("HERMES_DELEGATED_CHILD_CONTEXT", str(workspace.parent))
-    launch = dispatch._default_spawn(task, str(workspace), board="default", defer_grant=True)
-    receipt = workspace.parent / "receipt.json"
-    try:
-        assert not receipt.exists()
-        launch.grant(task.current_run_id, task.claim_lock)
-        result = fixture._wait_for_receipt(receipt)
-        assert result["task"] == task.id
-        assert result["run"] == str(task.current_run_id)
-        assert result["claim"] == task.claim_lock
-        assert result["granted"] == "1"
-        assert os.environ["HERMES_KANBAN_TASK"] == "prior-task"
-        assert os.environ["HERMES_DELEGATED_CHILD_CONTEXT"] == str(workspace.parent)
-    finally:
-        _finish_launch(launch)
+    env = _worker_launch_env(task, str(workspace), board="default")
+    assert env["HERMES_KANBAN_TASK"] == task.id and env["HERMES_KANBAN_BOARD"] == "default"
+    assert env["HERMES_KANBAN_RUN_ID"] == str(task.current_run_id)
+    assert env["HERMES_KANBAN_CLAIM_LOCK"] == task.claim_lock
+    assert "HERMES_DELEGATED_CHILD_CONTEXT" not in env and "HERMES_KANBAN_RUNTIME_GRANTED" not in env
+    assert os.environ["HERMES_KANBAN_TASK"] == "prior-task"
+    assert os.environ["HERMES_DELEGATED_CHILD_CONTEXT"] == str(workspace.parent)

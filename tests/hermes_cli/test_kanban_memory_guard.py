@@ -21,6 +21,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch  # noqa: F401
+
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_connect as kbc
@@ -79,7 +81,7 @@ def test_resolve_max_in_progress_derives_when_unset(monkeypatch):
 
 
 def test_resolve_max_in_progress_unset_and_unknown_memory_is_uncapped(monkeypatch):
-    monkeypatch.setattr(kbd, "_system_memory_sample", lambda: {})
+    monkeypatch.setattr(kbd, "_system_memory_sample", dict)
     assert kbd.resolve_max_in_progress(None) is None
 
 
@@ -129,6 +131,7 @@ def test_dispatch_spawns_nothing_under_critical_pressure(
 
 
 def test_dispatch_critical_pressure_defers_not_drops(
+    fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
     """Tasks skipped under pressure stay 'ready' and spawn once memory clears."""
@@ -155,6 +158,7 @@ def test_dispatch_critical_pressure_defers_not_drops(
 
 
 def test_dispatch_elevated_pressure_spawns_at_most_one(
+    fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
     monkeypatch.setattr(
@@ -199,9 +203,10 @@ def test_dispatch_elevated_pressure_does_not_widen_tighter_budget(
 
 
 def test_dispatch_unknown_pressure_imposes_no_restriction(
+    fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
-    monkeypatch.setattr(kbd, "_system_memory_sample", lambda: {})
+    monkeypatch.setattr(kbd, "_system_memory_sample", dict)
     spawns = []
 
     def fake_spawn(task, workspace, board=None):

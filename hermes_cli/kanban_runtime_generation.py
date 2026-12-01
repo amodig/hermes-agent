@@ -843,7 +843,7 @@ def prepare_runtime_generation(expected_identity, *, workspace=None, profile_hom
         env = {_GENERATION_ENV: str(root), "HERMES_DISABLE_LAZY_INSTALLS": "1", "HERMES_LAZY_INSTALL_TARGET": ""}
         library_variable = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
         library_roots = [root / "python"] if os.name == "nt" else [root / "python" / "lib", root / "python" / "lib64"]
-        env[library_variable] = os.pathsep.join([*map(str, library_roots), os.environ.get(library_variable, "")])
+        env[library_variable] = os.pathsep.join(map(str, library_roots))
         for variable, origin in resources.items():
             env[variable] = str(_mapped_path(Path(origin), root, mappings))
         return RuntimeGeneration(root, [str(root / executable), "-I", "-S", str(root / "bootstrap.py")], env, identity)
@@ -940,6 +940,52 @@ class _GenerationMetaPath(list):
         super().insert(max(1, index if index >= 0 else len(self) + index), finder)
 
 
+def _activation_pin(nonce, db, board_file):
+    # argv carries a commitment, never the private pipe nonce or a caller-selected board.
+    return hashlib.sha256(json.dumps([nonce, db, list(board_file)]).encode()).hexdigest()
+
+
+def _managed_activation(actual, attempt_id, pin):
+    import signal
+    from contextlib import closing
+    from hermes_cli import worker_startup
+
+    limit = 4 * 1024 * 1024  # managed_worker.MAX_FRAME, without importing the worker before release
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.alarm(60)  # Also bounds a partial line from a stalled owner.
+    try:
+        line = sys.stdin.buffer.readline(limit + 1)
+    finally:
+        signal.alarm(0)
+    if len(line) > limit or not line.endswith(b"\n"):
+        raise ValueError("invalid activation frame")
+    packet = json.loads(line)
+    if set(packet) != {"nonce", "grant", "bootstrap", "reservation"}:
+        raise ValueError("invalid activation frame")
+    grant, frame, reserved = packet["grant"], packet["bootstrap"], packet["reservation"]
+    db = grant["worker_context"]["db_path"]
+    if _activation_pin(packet["nonce"], db, reserved["board_file"]) != pin:
+        raise ValueError("invalid activation pin")
+    info = Path(db).stat()
+    if reserved["board_file"] != [info.st_dev, info.st_ino]:
+        raise ValueError("invalid activation board")
+    digest = hashlib.sha256(line).hexdigest()
+    with closing(worker_startup._open_board(db)) as conn:
+        row = conn.execute(
+            "SELECT json_extract(metadata,'$.dispatch_activation') FROM task_runs WHERE id=? AND task_id=?",
+            (grant["run_id"], grant["worker_context"]["task_id"])).fetchone()
+        if not row or row[0] != digest:
+            raise ValueError("uncommitted activation")
+        scope = frame["scope"]
+        if (grant["runtime_identity"] != actual.as_dict() or grant["preparation_id"] != attempt_id
+                or grant.get("worker_execution") is None or reserved["profile_id"] != frame["home"]
+                or any(scope[k] != reserved[k] for k in ("pid", "birth", "generation", "epoch", "execution_id", "session_id", "profile_id"))):
+            raise ValueError("invalid activation scope")
+        worker_startup._retain_worker_grant(grant, actual, dispatch=(json.dumps(reserved), digest))
+        worker_startup._read_startup(conn, worker_startup._retained_grant())
+    return frame
+
+
 def _bootstrap():
     root = Path(__file__).resolve().parent
     # Adopt only an allocated lease at our script root, not an env-supplied path.
@@ -956,17 +1002,51 @@ def _bootstrap():
         raise RuntimeError("runtime generation is incomplete or changed")
     sys.dont_write_bytecode = True
     stdlib = [entry for entry in sys.path if _is_stdlib(Path(entry)) or Path(entry).name == f"python{sys.version_info.major}{sys.version_info.minor}.zip"]
-    sys.path[:] = [str(root / entry) for entry in manifest["imports"]] + stdlib
+    sealed_imports = [str(root / entry) for entry in manifest["imports"]]
     # The absent stdlib zip is part of Python's standard search path, not an install root.
     mappings = dict(manifest["paths"])
     mappings.update((entry, entry) for entry in stdlib)
     sys.meta_path = _GenerationMetaPath([_GenerationFinder(root, mappings), *sys.meta_path])
+    managed = None
+    if sys.argv[1:2] == ["--kanban-managed-executor"]:
+        if sys.platform != "linux" or len(sys.argv) != 4 or uuid.UUID(hex=sys.argv[2]).hex != sys.argv[2]:
+            raise RuntimeError("invalid managed executor attempt")
+        sys.path[:] = stdlib + sealed_imports[:1]
+        from hermes_cli.kanban_runtime import assert_runtime_import_root
+        actual = assert_runtime_import_root(expected=manifest["identity"])
+        write_runtime_generation_owner(root, pid=actual.pid, start_time=actual.start_time)
+        # Same Linux birth clock as worker_birth; no psutil/site import to send the managed hello.
+        print(json.dumps(dict(type="hello", phase="pre_import", ready=True, pid=actual.pid,
+                              birth=actual.start_time / os.sysconf("SC_CLK_TCK"), ancestors=[os.getppid()],
+                              preparation_id=sys.argv[2], runtime_identity=actual.as_dict())), flush=True)
+        try:
+            managed = _managed_activation(actual, sys.argv[2], sys.argv[3])
+        except Exception:
+            raise SystemExit("kanban_executor_grant_unavailable") from None
+        stream = os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0)
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())  # .pth output is never a protocol frame.
+        os.environ["HERMES_HOME"] = managed["home"]
+    elif os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH") or os.environ.get("HERMES_KANBAN_RUNTIME_FENCE"):
+        # Executable .pth files are startup code just as much as the CLI is.
+        # Do not let a captured package shadow the stdlib used for attestation.
+        # Linux proves process birth via procfs; other platforms also need the sealed psutil.
+        sys.path[:] = stdlib + (sealed_imports[:1] if sys.platform.startswith("linux") else sealed_imports)
+        from hermes_cli.kanban_runtime import worker_bootstrap_from_env
+        if worker_bootstrap_from_env() is None:
+            raise RuntimeError("worker bootstrap environment is incomplete")
+    sys.path[:] = sealed_imports + stdlib
     write_runtime_generation_owner(root)
     import site
     for entry in manifest["imports"][1:]:
         if (root / entry).is_dir():
             site.addsitedir(str(root / entry))
     sys.path[:] = [_mapped_search_path(entry, root, mappings) for entry in sys.path]
+    if managed is not None:
+        if assert_runtime_import_root(expected=actual) != actual:
+            raise SystemExit("invalid post-import runtime")
+        os.environ["HERMES_KANBAN_RUNTIME_GRANTED"] = "1"
+        from agent.managed_worker import _run_framed
+        raise SystemExit(_run_framed(stream, managed))
     import runpy
     runpy.run_module("hermes_cli.main", run_name="__main__")
 

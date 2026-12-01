@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import update_cmd
-from tests.hermes_cli.test_update_target_identity import git, update_tree  # noqa: F401
+from tests.hermes_cli.test_update_target_identity import git, update_tree
 
 
 def init_repo(root, monkeypatch):
@@ -72,14 +72,14 @@ def test_existing_main_counts_from_running_detached_code(checkout):
 
 
 def test_same_commit_switch_is_still_a_noop(checkout):
-    root, old, tip = checkout
+    root, _old, tip = checkout
     git(root, "checkout", "-q", "--detach", tip)
     assert prepare(root).commit_count == 0
 
 
 @pytest.mark.parametrize("parked", [False, True])
 def test_syntax_failure_returns_to_original_checkout_without_rewriting_main(checkout, parked):
-    root, old, tip = checkout
+    root, old, _tip = checkout
     if parked:
         git(root, "checkout", "-qb", "feature")
         (root / "local.txt").write_text("local work\n", encoding="utf8")
@@ -105,7 +105,7 @@ def test_syntax_failure_returns_to_original_checkout_without_rewriting_main(chec
 
 def test_rollback_restores_the_commit_when_the_parked_branch_is_taken(checkout, tmp_path):
     """Another worktree holding the parked branch must not leave the install on broken code."""
-    root, old, tip = checkout
+    root, _old, _tip = checkout
     git(root, "checkout", "-qb", "feature")
     git(root, "commit", "--allow-empty", "-qm", "local")
     feature_tip = git(root, "rev-parse", "HEAD")
@@ -123,7 +123,7 @@ def test_rollback_restores_the_commit_when_the_parked_branch_is_taken(checkout, 
     assert (root / "cli.py").read_text(encoding="utf8") == "value = 1\n"
 
 def test_locally_ahead_switch_still_needs_completion(checkout):
-    root, old, tip = checkout
+    root, _old, tip = checkout
     git(root, "checkout", "-q", "--detach", tip)
     git(root, "commit", "--allow-empty", "-qm", "local detached commit")
     before = git(root, "rev-parse", "HEAD")
@@ -138,7 +138,7 @@ def test_merge_that_reports_success_without_moving_stale_main_is_refused(checkou
     """Detached on a side commit with a stale local main: the switch moves HEAD, so a baseline
     taken from the running code (or a bypass for "the switch already moved") would accept a
     merge that returned 0 but left HEAD on the stale main."""
-    root, old, tip = checkout
+    root, old, _tip = checkout
     git(root, "checkout", "-q", "--detach", old)
     git(root, "commit", "--allow-empty", "-qm", "side")
     git(root, "branch", "-f", "main", old)
@@ -200,7 +200,7 @@ def test_fork_sync_after_stale_branch_repair(checkout, monkeypatch, upstream_res
 
 
 def test_early_fork_sync_without_push_still_completes(checkout, monkeypatch):
-    root, old, tip = checkout
+    root, _old, tip = checkout
     git(root, "checkout", "-q", "main")
     git(root, "commit", "--allow-empty", "-qm", "upstream")
     upstream_tip = git(root, "rev-parse", "HEAD")
@@ -287,15 +287,16 @@ def test_interrupted_source_publication_retains_completion_obligation(update_tre
     t.args.channel = "main"
     if mutation == "checkout":
         git(t.clone, "fetch", "-q", "origin", "main")
-        git(t.clone, "branch", "-f", "main", "origin/main")
+        git(t.clone, "branch", "-f", "main", "FETCH_HEAD")
     else:
         git(t.clone, "checkout", "-q", "main")
     run = update_cmd._git_run
 
+    boundary = ["checkout", "--no-guess", "main"] if mutation == "checkout" else ["merge", "--ff-only"]
+
     def interrupt_after_publication(command, args, **kwargs):
         result = run(command, args, **kwargs)
-        boundary = ["checkout", "main"] if mutation == "checkout" else ["merge", "--ff-only"]
-        if args[:2] == boundary and result.returncode == 0:
+        if args[:len(boundary)] == boundary and result.returncode == 0:
             # Exit inside source selection, before its caller can hand off to PM.
             raise KeyboardInterrupt()
         return result
@@ -315,7 +316,7 @@ def test_refused_update_does_not_discard_existing_completion_obligation(update_t
     t = update_tree
     pending = arm_completion(t.clone)
 
-    def refuse():
+    def refuse(**_kwargs):
         raise RuntimeError("Git unavailable")
 
     monkeypatch.setattr(update_cmd, "_prepare_git_command", refuse)
@@ -324,3 +325,47 @@ def test_refused_update_does_not_discard_existing_completion_obligation(update_t
     assert git(t.clone, "rev-parse", "HEAD") == t.base
     assert pending.is_file()
     assert t.requests == []
+
+
+def test_a_refused_branch_switch_prints_the_refusal_not_a_missing_branch(checkout, capsys):
+    """CP0's commit point refused (no marker can be written): the user used to read "Branch 'main'
+    does not exist locally or on origin." above the real reason (review C8)."""
+    from hermes_cli import update_cmd_commit
+    from hermes_cli._early_recovery import interrupted_pull_marker
+
+    root, old, _tip = checkout
+    update_cmd_commit.begin_update_attempt()
+    interrupted_pull_marker(root).mkdir()
+    try:
+        with pytest.raises(SystemExit):
+            prepare(root)
+    finally:
+        update_cmd_commit.begin_update_attempt()
+
+    out = capsys.readouterr().out
+    assert "could not arm the update" in out and "does not exist" not in out
+    assert git(root, "rev-parse", "HEAD") == old
+
+
+def test_a_torn_branch_switch_leaves_the_autostash_parked(checkout, monkeypatch, capsys):
+    """A switch that stopped part-way keeps its marker for the next launch's restore; re-applying the
+    autostash onto that half-written tree mixed the user's edits into git's partial writes (C8)."""
+    from hermes_cli._early_recovery import interrupted_pull_marker
+
+    root, _old, _tip = checkout
+    (root / "cli.py").write_text("value = 'local edit'\n", encoding="utf8")
+    restored = []
+    monkeypatch.setattr(update_cmd._m(), "_restore_stashed_changes", lambda *a, **k: restored.append(a))
+
+    def torn_switch(git_cmd, branch, target_ref, *, pre, stash):
+        interrupted_pull_marker(root).write_text(f"pid=1\npre={pre}\ntarget={pre}\nstash={stash}\n",
+                                                 encoding="utf-8")
+        return subprocess.CompletedProcess(["checkout", branch], 1, "", "error: unable to write file cli.py")
+
+    monkeypatch.setattr(update_cmd, "_switch_branch_at_commit_point", torn_switch)
+    with pytest.raises(SystemExit):
+        prepare(root)
+
+    out = capsys.readouterr().out
+    assert restored == [], "the autostash was re-applied onto a torn tree"
+    assert "Local changes preserved in stash" in out and "does not exist" not in out

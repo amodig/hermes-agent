@@ -26,10 +26,36 @@ from pathlib import Path
 
 import pytest
 
+from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch  # noqa: F401
+
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_graph import decompose_triage_task
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_workspace as kbw
+
+@pytest.fixture
+def board_handoff(monkeypatch):
+    """Exercise the real claim/rollback transaction; never flush a submitter to an executor."""
+    from types import SimpleNamespace
+    from gateway import session_kanban_dispatch as handoffs
+    from hermes_cli.kanban_worker_runtime import _worker_processes
+    from hermes_cli.worker_execution_policy import _review_context
+
+    owner = object()
+    handoff = handoffs.EmbeddedHandoff(None, None)
+    monkeypatch.setattr(handoff, "require_owner", lambda _: owner)
+
+    def policy(_runner, conn, *, board, claimed):
+        role, pair = _review_context(conn, claimed.id)
+        return SimpleNamespace(authority=owner, execution_intent=SimpleNamespace(role=role, review=pair))
+
+    monkeypatch.setattr(handoffs, "prepare_dispatch_attempt", policy)
+    yield handoff
+    for _, child in handoff.pending:
+        child.stdin.close()
+        child.wait(timeout=5)
+        _worker_processes.pop(child.pid, None)
+
 
 
 @pytest.fixture
@@ -241,23 +267,18 @@ def test_role_cards_get_their_own_worktree_at_the_candidate(kanban_home, tmp_pat
 
 @pytest.mark.parametrize("registration", ["valid", "copied-pointer", "unlisted"])
 def test_role_dispatch_with_git_without_nul_worktree_listing(
+    board_handoff,
     kanban_home, tmp_path, monkeypatch, registration,
 ):
     from hermes_cli import kanban_db_dispatch as kbd
-    from hermes_cli.kanban_runtime import runtime_identity
 
     parent = tmp_path / 'quoted "café"\tpath'
     parent.mkdir()
     repo = _make_repo(parent)
     base = _head(repo)
     candidate = _commit(repo, "candidate.txt", "candidate\n")
-    identity = runtime_identity(Path(__file__).resolve().parents[2])
-    granted = []
     monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: None)
     monkeypatch.setattr(kbd, "_require_autonomous_worker_capacity", lambda: None)
-    monkeypatch.setattr(kbd, "_default_spawn", lambda *args, **kwargs: kbd.WorkerLaunch(
-        identity.pid, identity.as_dict(), "old-git",
-        grant=lambda *args: granted.append(args)))
     with kbc.connect_closing() as conn:
         review = _ready_review_card(conn, repo, base, candidate)
         target = repo / ".worktrees" / review
@@ -288,15 +309,15 @@ def test_role_dispatch_with_git_without_nul_worktree_listing(
         accepted = kbd._dispatch_lane_task(
             conn, {"id": review}, "reviewer", result, lane="ready", dry_run=False,
             ttl_seconds=None, board=None, failure_limit=3, spawn_fn=None,
-            per_profile_cap=None, per_profile_running={})
+            _embedded=board_handoff, per_profile_cap=None, per_profile_running={})
         assert accepted is (registration == "valid")
         current = kb.get_task(conn, review)
         if accepted:
             assert result.spawned == [(review, "reviewer", str(target))]
             assert current.status == "running" and current.current_run_id
-            assert granted and _head(target) == candidate
+            assert board_handoff.pending and _head(target) == candidate
         else:
-            assert not result.spawned and not granted
+            assert not result.spawned and not board_handoff.pending
             assert current.current_run_id is None and current.claim_lock is None
             assert "unregistered checkout" in current.last_failure_error
             assert _head(target) == candidate
@@ -2399,25 +2420,17 @@ def test_cli_persistence_fences_reclaim_and_scratch_to_role_successor(
 
 @pytest.mark.parametrize("managed", [True, False])
 def test_retained_scratch_role_dispatch_uses_only_managed_path_as_no_anchor(
+    board_handoff,
     kanban_home, tmp_path, monkeypatch, managed,
 ):
     from hermes_cli import kanban_db_dispatch as kbd
-    from hermes_cli.kanban_runtime import runtime_identity
 
     repo = _make_repo(tmp_path)
     base = _head(repo)
     candidate = _commit(repo, "candidate.txt", "candidate\n")
     kb.write_board_metadata(None, default_workdir=str(repo))
-    identity = runtime_identity(Path(__file__).resolve().parents[2])
-    granted = []
     monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: None)
     monkeypatch.setattr(kbd, "_require_autonomous_worker_capacity", lambda: None)
-    monkeypatch.setattr(
-        kbd, "_default_spawn",
-        lambda *args, **kwargs: kbd.WorkerLaunch(
-            identity.pid, identity.as_dict(), "retained-scratch",
-            grant=lambda *args: granted.append(args)),
-    )
     with kbc.connect() as conn:
         review = _ready_review_card(conn, repo, base, candidate)
         retained = (kb.workspaces_root() if managed else tmp_path / "explicit") / review
@@ -2440,11 +2453,11 @@ def test_retained_scratch_role_dispatch_uses_only_managed_path_as_no_anchor(
         accepted = kbd._dispatch_lane_task(
             conn, {"id": review}, "reviewer", result, lane="ready", dry_run=False,
             ttl_seconds=None, board=None, failure_limit=3, spawn_fn=None,
-            per_profile_cap=None, per_profile_running={},
+            _embedded=board_handoff, per_profile_cap=None, per_profile_running={},
         )
         current = kb.get_task(conn, review)
         assert accepted is managed
-        assert bool(granted) is managed
+        assert bool(board_handoff.pending) is managed
         if managed:
             assert result.spawned == [(review, "reviewer", str(target))]
             assert current.workspace_kind == "worktree"
@@ -2627,16 +2640,14 @@ def test_cli_candidate_rollback_preserves_a_successor_claim(
 @pytest.mark.parametrize("refusal", ["claim", "candidate", "error", "interrupted"])
 @pytest.mark.parametrize("reused", [False, True])
 def test_deferred_dispatch_discards_only_new_worktrees(
+    board_handoff,
     kanban_home, tmp_path, monkeypatch, refusal, reused,
 ):
     from hermes_cli import kanban_db_dispatch as kbd
-    from hermes_cli.kanban_runtime import runtime_identity
 
     repo = _make_repo(tmp_path)
     base = _head(repo)
     candidate = _commit(repo, "app.py", "candidate\n")
-    identity = runtime_identity(Path(__file__).resolve().parents[2])
-    cancelled = []
     monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: None)
     monkeypatch.setattr(kbd, "_require_autonomous_worker_capacity", lambda: None)
     with kbc.connect() as conn:
@@ -2645,8 +2656,9 @@ def test_deferred_dispatch_discards_only_new_worktrees(
             kbw.resolve_workspace(kb.get_task(conn, review), candidate_head=candidate)
         path = repo / ".worktrees" / review
 
-        def prepare(task, workspace, **kwargs):
-            assert kwargs["defer_grant"]
+        original = board_handoff.prepare
+
+        def prepare(conn, board, claim, task, workspace, branch, ttl, candidate_id, pair):
             assert Path(workspace) == path
             assert _head(path) == candidate
             if refusal == "error":
@@ -2658,30 +2670,25 @@ def test_deferred_dispatch_discards_only_new_worktrees(
                     conn, review, author="worker",
                     body="Published https://github.com/example/repo/pull/7",
                 )
-            return kbd.WorkerLaunch(
-                identity.pid, identity.as_dict(), "worktree-refusal",
-                cancel=lambda: cancelled.append(True),
-            )
+            if refusal == "candidate":
+                pair = (base, base)
+            return original(conn, board, claim, task, workspace, branch, ttl, candidate_id, pair)
 
-        monkeypatch.setattr(kbd, "_default_spawn", prepare)
-        if refusal == "candidate":
-            heads = iter((candidate, candidate, base))
-            monkeypatch.setattr(kbw, "candidate_head_for_task", lambda *a: next(heads))
+        monkeypatch.setattr(board_handoff, "prepare", prepare)
         result = kbd.DispatchResult()
         assert not kbd._dispatch_lane_task(
             conn, {"id": review}, "reviewer", result, lane="ready", dry_run=False,
             ttl_seconds=None, board=None, failure_limit=3, spawn_fn=None,
-            per_profile_cap=None, per_profile_running={},
+            _embedded=board_handoff, per_profile_cap=None, per_profile_running={},
         )
         assert path.exists() is reused
         assert not result.spawned
         assert kb.get_task(conn, review).current_run_id is None
-        if refusal in {"claim", "candidate"}:
-            assert cancelled == [True]
+        assert not board_handoff.pending
         if refusal == "claim":
             assert result.respawn_guarded == [(review, "active_pr")]
         elif refusal == "candidate":
-            assert kb.get_task(conn, review).last_failure_error.startswith("candidate moved")
+            assert result.respawn_guarded == [(review, "stale_kanban_claim")]
         elif refusal == "interrupted":
             assert result.cancelled == [review]
         else:
@@ -2689,10 +2696,10 @@ def test_deferred_dispatch_discards_only_new_worktrees(
 
 @pytest.mark.parametrize("reused", [False, True])
 def test_retention_failure_recovers_only_its_new_default_checkout(
+    board_handoff,
     kanban_home, tmp_path, monkeypatch, reused,
 ):
     from hermes_cli import kanban_db_dispatch as kbd
-    from hermes_cli import kanban_db_lifecycle_evidence as evidence
     from hermes_cli.kanban_db_receipts import rebind_candidate
     from hermes_cli.kanban_runtime import runtime_identity
 
@@ -2703,7 +2710,6 @@ def test_retention_failure_recovers_only_its_new_default_checkout(
     identity = runtime_identity(Path(__file__).resolve().parents[2])
     monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: None)
     monkeypatch.setattr(kbd, "_require_autonomous_worker_capacity", lambda: None)
-    cancelled, granted = [], []
     with kbc.connect_closing() as conn:
         review = _ready_review_card(conn, repo, base, first)
         task = kb.get_task(conn, review)
@@ -2730,9 +2736,9 @@ def test_retention_failure_recovers_only_its_new_default_checkout(
         if reused:
             kbw.resolve_workspace(task, candidate_head=first)
         path = repo / ".worktrees" / review
-        retain = evidence._retain_review_candidate
+        original = board_handoff.prepare
 
-        def rebind_before_retention(connection, claimed, candidate_id, pair):
+        def rebind_before_claim(connection, *args):
             assert _head(path) == first
             _git(repo, "checkout", "main")
             rebind_candidate(
@@ -2740,22 +2746,19 @@ def test_retention_failure_recovers_only_its_new_default_checkout(
                 reason="use replacement", replace=True, replaced_run=first_run)
             assert not kbw._commit_referenced(repo, first)
             assert not kbw._is_ancestor(repo, first, second)
-            retain(connection, claimed, candidate_id, pair)
+            return original(connection, *args)
 
-        monkeypatch.setattr(evidence, "_retain_review_candidate", rebind_before_retention)
-        monkeypatch.setattr(kbd, "_default_spawn", lambda *args, **kwargs: kbd.WorkerLaunch(
-            identity.pid, identity.as_dict(), "retention-rebind",
-            cancel=lambda: cancelled.append(True), grant=lambda *args: granted.append(args)))
+        monkeypatch.setattr(board_handoff, "prepare", rebind_before_claim)
         result = kbd.DispatchResult()
         assert not kbd._dispatch_lane_task(
             conn, {"id": review}, "reviewer", result, lane="ready", dry_run=False,
             ttl_seconds=None, board=None, failure_limit=3, spawn_fn=None,
-            per_profile_cap=None, per_profile_running={})
+            _embedded=board_handoff, per_profile_cap=None, per_profile_running={})
         current = kb.get_task(conn, review)
         assert current.status == "ready" and current.current_run_id is None
-        assert current.consecutive_failures == 1
-        assert "differs from accepted candidate" in current.last_failure_error
-        assert cancelled == [True] and not granted and not result.spawned
+        assert not current.consecutive_failures
+        assert result.respawn_guarded == [(review, "stale_kanban_claim")]
+        assert not board_handoff.pending and not result.spawned
         assert path.exists() is reused, "failed retention must free only its own canonical checkout"
         if reused:
             assert _head(path) == first
@@ -2772,37 +2775,36 @@ def test_retention_failure_recovers_only_its_new_default_checkout(
 @pytest.mark.parametrize("lane", ["ready", "review"])
 @pytest.mark.parametrize("reclaimed", [False, True])
 def test_retention_failure_is_fenced_to_the_claimed_run(
+    board_handoff,
     kanban_home, tmp_path, monkeypatch, lane, reclaimed,
 ):
     from hermes_cli import kanban_db_dispatch as kbd
     from hermes_cli import kanban_db_lifecycle_evidence as evidence
-    from hermes_cli.kanban_runtime import runtime_identity
 
     repo = _make_repo(tmp_path)
     base = _head(repo)
     candidate = _commit(repo, "app.py", "candidate\n")
-    identity = runtime_identity(Path(__file__).resolve().parents[2])
     monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: None)
     monkeypatch.setattr(kbd, "_require_autonomous_worker_capacity", lambda: None)
-    cancelled, granted, snapshot = [], [], {}
-    retain = evidence._retain_review_candidate
+    snapshot = {}
+    discard = kbw.discard_prepared_worktree
 
-    def reclaim_before_retention(connection, claimed, candidate_id, pair):
+    def fail_retention(*args):
+        raise evidence.LifecycleEvidenceError("genuine retention failure")
+
+    def discard_then_claim(task, *args, **kwargs):
+        discard(task, *args, **kwargs)
         if reclaimed:
+            # The original claim rolled back. Only now can a competing claim commit.
             with kbc.connect_closing() as other:
-                assert kb.reclaim_task(other, claimed.id, reason="operator recovery",
-                                       signal_fn=lambda *args: None)
-                snapshot["task"] = kb.get_task(other, claimed.id)
-                snapshot["runs"] = kb.list_runs(other, claimed.id)
-                snapshot["events"] = kb.list_events(other, claimed.id)
-            retain(connection, claimed, candidate_id, pair)
-        else:
-            raise evidence.LifecycleEvidenceError("genuine retention failure")
+                claim = kb.claim_review_task if lane == "review" else kb.claim_task
+                assert claim(other, task.id, claimer="operator:replacement")
+                snapshot["task"] = kb.get_task(other, task.id)
+                snapshot["runs"] = kb.list_runs(other, task.id)
+                snapshot["events"] = kb.list_events(other, task.id)
 
-    monkeypatch.setattr(evidence, "_retain_review_candidate", reclaim_before_retention)
-    monkeypatch.setattr(kbd, "_default_spawn", lambda *args, **kwargs: kbd.WorkerLaunch(
-        identity.pid, identity.as_dict(), "retention-reclaim",
-        cancel=lambda: cancelled.append(True), grant=lambda *args: granted.append(args)))
+    monkeypatch.setattr(evidence, "_retain_review_candidate", fail_retention)
+    monkeypatch.setattr(kbw, "discard_prepared_worktree", discard_then_claim)
     with kbc.connect_closing() as conn:
         review = _ready_review_card(conn, repo, base, candidate)
         with kb.write_txn(conn):
@@ -2811,13 +2813,13 @@ def test_retention_failure_is_fenced_to_the_claimed_run(
         assert not kbd._dispatch_lane_task(
             conn, {"id": review}, "reviewer", result, lane=lane, dry_run=False,
             ttl_seconds=None, board=None, failure_limit=1, spawn_fn=None,
-            per_profile_cap=None, per_profile_running={})
+            _embedded=board_handoff, per_profile_cap=None, per_profile_running={})
         current = kb.get_task(conn, review)
-        assert cancelled == [True] and not granted and not result.spawned
+        assert not board_handoff.pending and not result.spawned
         if reclaimed:
-            assert current.status == lane, "retention rollback must not block a reclaimed card"
+            assert current.status == "running" and current.claim_lock == "operator:replacement"
             assert current == snapshot["task"]
-            assert current.current_run_id is None and current.consecutive_failures == 0
+            assert current.current_run_id and current.consecutive_failures == 0
             assert kb.list_runs(conn, review) == snapshot["runs"]
             assert kb.list_events(conn, review) == snapshot["events"]
             assert not result.auto_blocked
@@ -2825,7 +2827,7 @@ def test_retention_failure_is_fenced_to_the_claimed_run(
         else:
             assert current.status == "blocked" and current.consecutive_failures == 1
             assert current.last_failure_error == "genuine retention failure"
-            assert kb.latest_run(conn, review).outcome == "gave_up"
+            assert not kb.list_runs(conn, review), "retention failure rolled back the claim"
             assert result.auto_blocked == [review]
             assert any(event.kind == "gave_up" for event in kb.list_events(conn, review))
 
@@ -2835,6 +2837,7 @@ def test_retention_failure_is_fenced_to_the_claimed_run(
 @pytest.mark.parametrize("entered", [False, True])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_custom_spawn_discard_stops_at_callback_entry(
+    fake_executor_dispatch,
     kanban_home, tmp_path, monkeypatch, reused, entered, interrupted,
 ):
     from hermes_cli import kanban_db_dispatch as kbd
@@ -2894,15 +2897,14 @@ def test_custom_spawn_discard_stops_at_callback_entry(
 
 @pytest.mark.parametrize("lane", ["ready", "review"])
 def test_deferred_candidate_rollback_preserves_operator_reclaim(
+    board_handoff,
     kanban_home, tmp_path, monkeypatch, lane,
 ):
     from hermes_cli import kanban_db_dispatch as kbd
-    from hermes_cli.kanban_runtime import runtime_identity
 
     repo = _make_repo(tmp_path)
     base = _head(repo)
     candidate = _commit(repo, "app.py", "candidate\n")
-    identity = runtime_identity(Path(__file__).resolve().parents[2])
     monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: None)
     monkeypatch.setattr(kbd, "_require_autonomous_worker_capacity", lambda: None)
     with kbc.connect() as conn:
@@ -2912,29 +2914,30 @@ def test_deferred_candidate_rollback_preserves_operator_reclaim(
         path = repo / ".worktrees" / review
         reclaimed = {}
 
-        def cancel_and_reclaim():
-            # Reclaim does not need dispatch admission, and closes exactly this run.
+        discard = kbw.discard_prepared_worktree
+
+        def reclaim_at_rollback(task, *args, **kwargs):
+            assert path.is_dir()
+            discard(task, *args, **kwargs)
             with kbc.connect_closing() as other:
+                claim = kb.claim_review_task if lane == "review" else kb.claim_task
+                assert claim(other, review, claimer="operator:new")
                 assert kb.reclaim_task(other, review, reason="operator recovery", signal_fn=lambda *a: None)
                 reclaimed["task"] = kb.get_task(other, review)
                 reclaimed["runs"] = kb.list_runs(other, review)
                 reclaimed["events"] = kb.list_events(other, review)
 
-        def prepare(task, workspace, **kwargs):
-            assert Path(workspace) == path and path.is_dir()
-            return kbd.WorkerLaunch(
-                identity.pid, identity.as_dict(), "reclaimed-candidate",
-                cancel=cancel_and_reclaim,
-            )
+        from persistence.core.errors import AuthorityRefusal
+        def stale(*args):
+            raise AuthorityRefusal("stale_kanban_claim")
 
-        monkeypatch.setattr(kbd, "_default_spawn", prepare)
-        heads = iter((candidate, candidate, base))
-        monkeypatch.setattr(kbw, "candidate_head_for_task", lambda *a: next(heads))
+        monkeypatch.setattr(board_handoff, "prepare", stale)
+        monkeypatch.setattr(kbw, "discard_prepared_worktree", reclaim_at_rollback)
         result = kbd.DispatchResult()
         assert not kbd._dispatch_lane_task(
             conn, {"id": review}, "reviewer", result, lane=lane, dry_run=False,
             ttl_seconds=None, board=None, failure_limit=1, spawn_fn=None,
-            per_profile_cap=None, per_profile_running={},
+            _embedded=board_handoff, per_profile_cap=None, per_profile_running={},
         )
         assert not path.exists()
         assert not result.spawned and not result.auto_blocked
@@ -2952,19 +2955,18 @@ def test_deferred_candidate_rollback_preserves_operator_reclaim(
                      "grant-match", "no-grant"],
 )
 def test_deferred_dispatch_fences_a_rebound_base_with_the_same_head(
+    board_handoff,
     kanban_home, tmp_path, monkeypatch, interleaving,
 ):
+    from contextlib import closing
+    import sqlite3
     from types import SimpleNamespace
     from hermes_cli import kanban_db_dispatch as kbd
-    from hermes_cli.kanban_runtime import runtime_identity
-    from hermes_cli.worker_execution_policy import resolve_review_context
 
     repo = _make_repo(tmp_path)
     base = _head(repo)
     other_base = _commit(repo, "middle.txt", "middle\n")
     candidate = _commit(repo, "candidate.txt", "candidate\n")
-    identity = runtime_identity(Path(__file__).resolve().parents[2])
-    cancelled, granted = [], []
     monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: None)
     monkeypatch.setattr(kbd, "_require_autonomous_worker_capacity", lambda: None)
     with kbc.connect() as conn:
@@ -2983,33 +2985,22 @@ def test_deferred_dispatch_fences_a_rebound_base_with_the_same_head(
             conn.execute(
                 "UPDATE tasks SET candidate_run_id = ? WHERE id = ?", (first_run, implementation))
 
-        def prepare(task, workspace, **kwargs):
-            assert kwargs["defer_grant"]
+        from gateway import session_kanban_dispatch as handoffs
+        from hermes_cli.worker_execution_policy import _review_context
+        def policy(_runner, connection, *, board, claimed):
+            assert claimed.current_run_id and claimed.claim_lock
             if interleaving == "grant-mismatch":
-                with kb.write_txn(conn):
-                    conn.execute(
-                        "UPDATE tasks SET candidate_run_id = ? WHERE id = ?",
-                        (second_run.current_run_id, implementation))
-            role, pair = resolve_review_context(str(kb.kanban_db_path()), review)
-            captured_base = other_base if interleaving == "grant-mismatch" else base
-            assert role == "review" and pair == {"base": captured_base, "head": candidate}
-            # Restore A before the claim: both board reads see A, but the grant
-            # retained B. Only the grant comparison can detect this interleaving.
-            with kb.write_txn(conn):
-                conn.execute(
-                    "UPDATE tasks SET candidate_run_id = ? WHERE id = ?", (first_run, implementation))
-            execution = None
-            if interleaving not in {"no-grant", "after-claim"}:
-                execution = SimpleNamespace(
-                    role="implementation" if interleaving == "implementation-grant" else role,
-                    review=None if interleaving in {"grant-missing", "implementation-grant"} else pair,
-                )
-            return kbd.WorkerLaunch(
-                identity.pid, identity.as_dict(), "base-rebind",
-                cancel=lambda: cancelled.append(True),
-                grant=lambda *args: granted.append(args),
-                execution_grant=execution,
+                connection.execute("UPDATE tasks SET candidate_run_id=? WHERE id=?", (second_run.current_run_id, implementation))
+            role, pair = _review_context(connection, review)
+            assert role == "review" and pair["head"] == candidate
+            assert pair["base"] == (other_base if interleaving in {"grant-mismatch", "after-claim"} else base)
+            if interleaving == "grant-mismatch":
+                connection.execute("UPDATE tasks SET candidate_run_id=? WHERE id=?", (first_run, implementation))
+            execution = None if interleaving == "no-grant" else SimpleNamespace(
+                role="implementation" if interleaving == "implementation-grant" else role,
+                review=None if interleaving in {"grant-missing", "implementation-grant"} else pair,
             )
+            return SimpleNamespace(authority=board_handoff.require_owner(claimed.assignee), execution_intent=execution)
 
         claim = kb.claim_task
 
@@ -3022,43 +3013,49 @@ def test_deferred_dispatch_fences_a_rebound_base_with_the_same_head(
                     (second_run.current_run_id, implementation))
             return claimed
 
-        monkeypatch.setattr(kbd, "_default_spawn", prepare)
+        monkeypatch.setattr(handoffs, "prepare_dispatch_attempt", policy)
         if interleaving == "after-claim":
             monkeypatch.setattr(kb, "claim_task", rebind_after_claim)
+        hook_calls = []
+        db = Path(conn.execute("PRAGMA database_list").fetchone()[2]).as_uri()
+
+        def record_hook(event, task, task_id, run_id, **fields):
+            if event == "kanban_task_claimed" and task_id == review:
+                with closing(sqlite3.connect(db + "?mode=ro", uri=True)) as reader:
+                    visible = reader.execute(
+                        "SELECT current_run_id, claim_lock FROM tasks WHERE id = ?", (task_id,),
+                    ).fetchone()
+                hook_calls.append((run_id, visible, len(board_handoff.pending)))
+
+        monkeypatch.setattr(kb, "_fire_task_hook", record_hook)
         result = kbd.DispatchResult()
         accepted = kbd._dispatch_lane_task(
             conn, {"id": review}, "reviewer", result, lane="ready", dry_run=False,
             ttl_seconds=None, board=None, failure_limit=3, spawn_fn=None,
-            per_profile_cap=None, per_profile_running={},
+            _embedded=board_handoff, per_profile_cap=None, per_profile_running={},
         )
         current = kb.get_task(conn, review)
-        if interleaving in {"grant-match", "no-grant"}:
-            assert accepted and result.spawned and granted and not cancelled
-            assert current.current_run_id == granted[0][0] and current.claim_lock
+        if interleaving == "grant-match":
+            assert accepted and result.spawned and len(board_handoff.pending) == 1
+            assert current.current_run_id and current.claim_lock
+            assert hook_calls == [(current.current_run_id, (current.current_run_id, current.claim_lock), 0)]
             return
         assert not accepted
+        assert not hook_calls
         assert current.current_run_id is None and current.claim_lock is None
-        if interleaving == "after-claim":
-            assert current.last_failure_error.startswith("candidate moved")
-            assert base in current.last_failure_error and other_base in current.last_failure_error
-        else:
-            run = conn.execute(
-                "SELECT id FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (review,),
-            ).fetchone()[0]
-            captured = f"{other_base}..{candidate}" if interleaving == "grant-mismatch" else "<missing>..<missing>"
-            assert current.last_failure_error == (
-                f"run {run} execution grant range {captured} "
-                f"differs from accepted candidate {base}..{candidate}")
-            assert kb.get_task(conn, implementation).candidate_run_id == first_run
-        assert cancelled == [True] and granted == [] and not result.spawned
+        reason = "kanban_executor_grant_unavailable" if interleaving == "no-grant" else "stale_kanban_claim"
+        assert result.respawn_guarded == [(review, reason)]
+        assert not kb.list_runs(conn, review) and not current.consecutive_failures
+        assert kb.get_task(conn, implementation).candidate_run_id == first_run
+        assert not board_handoff.pending and not result.spawned
         assert not (repo / ".worktrees" / review).exists()
 
 
 @pytest.mark.parametrize("rebind_at", ["after-grant", "during-completion", "same-pair", "unchanged"])
 def test_review_completion_is_fenced_to_granted_candidate(
+    board_handoff,
     kanban_home, tmp_path, monkeypatch, rebind_at,
 ):
-    from types import SimpleNamespace
     from hermes_cli import kanban_db_dispatch as kbd
     from hermes_cli import kanban_pr_acceptance_store
     from hermes_cli.kanban_db_receipts import rebind_candidate
@@ -3071,7 +3068,6 @@ def test_review_completion_is_fenced_to_granted_candidate(
     head = _commit(repo, "candidate.txt", "candidate\n")
     other_base = base if rebind_at == "same-pair" else middle
     identity = runtime_identity(Path(__file__).resolve().parents[2])
-    granted = []
     monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: None)
     monkeypatch.setattr(kbd, "_require_autonomous_worker_capacity", lambda: None)
     with kbc.connect() as conn:
@@ -3099,17 +3095,12 @@ def test_review_completion_is_fenced_to_granted_candidate(
             conn, implementation, run_id=first_run, head_sha=head, reason="review A",
             replace=True, replaced_run=second.current_run_id)
 
-        monkeypatch.setattr(kbd, "_default_spawn", lambda *args, **kwargs: kbd.WorkerLaunch(
-            identity.pid, identity.as_dict(), "completion-pair",
-            grant=lambda *args: granted.append(args),
-            execution_grant=SimpleNamespace(role="review", review={"base": base, "head": head}),
-        ))
         result = kbd.DispatchResult()
         assert kbd._dispatch_lane_task(
             conn, {"id": review}, "reviewer", result, lane="ready", dry_run=False,
             ttl_seconds=None, board=None, failure_limit=3, spawn_fn=None,
-            per_profile_cap=None, per_profile_running={})
-        review_run = granted[0][0]
+            _embedded=board_handoff, per_profile_cap=None, per_profile_running={})
+        review_run = kb.get_task(conn, review).current_run_id
         retained = json.loads(conn.execute(
             "SELECT metadata FROM task_runs WHERE id = ?", (review_run,),
         ).fetchone()[0])["review_candidate"]
@@ -3158,11 +3149,11 @@ def test_review_completion_is_fenced_to_granted_candidate(
 @pytest.mark.parametrize("target_kind", ["custom", "inherited"])
 @pytest.mark.parametrize("reused", [False, True])
 def test_ordinary_claim_tracks_creation_at_the_resolved_target(
+    board_handoff,
     kanban_home, tmp_path, monkeypatch, capsys, surface, target_kind, reused,
 ):
     from hermes_cli import kanban as kc
     from hermes_cli import kanban_db_dispatch as kbd
-    from hermes_cli.kanban_runtime import runtime_identity
 
     repo = _make_repo(tmp_path)
     requested = repo / "custom-checkout"
@@ -3190,19 +3181,14 @@ def test_ordinary_claim_tracks_creation_at_the_resolved_target(
     if surface == "cli":
         assert kc._cmd_claim(_claim_args(task_id)) == 0, capsys.readouterr().err
     else:
-        identity = runtime_identity(Path(__file__).resolve().parents[2])
         monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: None)
         monkeypatch.setattr(kbd, "_require_autonomous_worker_capacity", lambda: None)
-        monkeypatch.setattr(
-            kbd, "_default_spawn",
-            lambda *args, **kwargs: kbd.WorkerLaunch(
-                identity.pid, identity.as_dict(), "ordinary-target"))
         with kbc.connect() as conn:
             result = kbd.DispatchResult()
             assert kbd._dispatch_lane_task(
                 conn, {"id": task_id}, "worker", result, lane="ready", dry_run=False,
                 ttl_seconds=None, board=None, failure_limit=3, spawn_fn=None,
-                per_profile_cap=None, per_profile_running={},
+                _embedded=board_handoff, per_profile_cap=None, per_profile_running={},
             )
             assert result.spawned == [(task_id, "worker", str(target))]
     assert resolved == [(target, f"wt/{task_id}", not reused)]

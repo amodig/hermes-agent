@@ -89,3 +89,49 @@ def test_provider_lookups_reuse_the_home_plugin_stamp_within_its_ttl(tmp_path, m
     assert providers.get_provider_profile("known") is profile
 
     assert stamp_calls == 1
+
+
+def test_worker_stamps_and_imports_its_captured_provider_tree(tmp_path, monkeypatch):
+    import json
+    import os
+
+    home, generation = tmp_path / "home", tmp_path / "generation"
+    live = home / "plugins"
+    captured = generation / "captured"
+    (live / "model-providers").mkdir(parents=True)
+    package = captured / "model-providers" / "sealed"
+    package.mkdir(parents=True)
+    (generation / "generation.json").write_text(json.dumps({"paths": {str(live): "captured"}}), encoding="utf-8")
+    (package / "__init__.py").write_text(
+        "from pathlib import Path\nfrom providers import ProviderProfile, register_provider\n"
+        "class Sealed(ProviderProfile):\n"
+        "    def location(self):\n        from .location import directory\n        return directory\n"
+        "register_provider(Sealed(name='sealed'))\n")
+    (package / "location.py").write_text("from pathlib import Path\ndirectory = Path(__file__).parent\n", encoding="utf-8")
+    os.utime(live, (100, 100))
+    os.utime(captured, (200, 200))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_RUNTIME_GENERATION", str(generation))
+    _reset_registry()
+
+    stamps = providers._plugin_dir_stamps(home)
+    assert stamps == (captured.stat().st_mtime_ns, package.parent.stat().st_mtime_ns)
+    assert providers.get_provider_profile("sealed").location() == package
+
+
+def test_api_key_profiles_declare_their_registry_key_env():
+    """Every api_key profile backed by an api_key ``PROVIDER_REGISTRY`` row declares that row's key
+    variable first in ``env_vars``. Surfaces that read the profile (the provider-catalog e2e
+    matrix, doctor, setup prompts) otherwise see a keyless provider. Runs on the default lane so
+    the gap is caught even when the change classifier skips the e2e lane (#134320 -> #134385)."""
+    from hermes_cli.auth import PROVIDER_REGISTRY
+
+    missing = []
+    for profile in providers.list_providers():
+        row = PROVIDER_REGISTRY.get(profile.name)
+        if profile.auth_type != "api_key" or row is None or row.auth_type != "api_key" or not row.api_key_env_vars:
+            continue
+        keys = [v for v in profile.env_vars if not v.endswith(("_BASE_URL", "_URL"))]
+        if not keys or keys[0] not in row.api_key_env_vars:
+            missing.append((profile.name, tuple(profile.env_vars), tuple(row.api_key_env_vars)))
+    assert not missing, f"profiles whose env_vars miss their registry key: {missing}"

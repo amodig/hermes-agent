@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch  # noqa: F401
+
 from hermes_cli import kanban as kanban_cli
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
@@ -206,6 +208,7 @@ def test_dependency_block_with_terminal_parents_parks_then_escalates(
 
 
 def test_dependency_block_with_open_parent_stays_parked_across_dispatch_tick(
+    fake_executor_dispatch,
     kanban_home: Path, all_assignees_spawnable,
 ) -> None:
     """Control: a genuine wait on an incomplete parent parks in ``todo``
@@ -232,7 +235,7 @@ def test_dependency_block_with_open_parent_stays_parked_across_dispatch_tick(
             with kb.write_txn(conn):
                 conn.execute("UPDATE tasks SET status='running' WHERE id=?", (child,))
         assert kb.block_task(conn, child, reason="wait", kind="dependency")
-        res = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
+        kbd.dispatch_once(conn, spawn_fn=fake_spawn)
         assert kb.get_task(conn, child).status == "todo"
         assert child not in spawns
         with kb.write_txn(conn):
@@ -559,6 +562,7 @@ def test_cli_fenced_unblock_requires_a_single_task(
 
 @pytest.mark.parametrize("reused", [False, True])
 def test_failed_launch_preparation_discards_its_prepared_worktree(
+    fake_executor_dispatch,
     kanban_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reused: bool,
 ) -> None:
     """No worker ran, so the checkout it prepared must not poison later retries.

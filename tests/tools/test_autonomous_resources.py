@@ -424,6 +424,10 @@ def test_worker_verification_requires_its_own_scope_immediately_inside(host):
     report = host.verify_worker(6400)
     assert report["worker_cgroup"] == scope
     assert report["worker_pid"] == 6400
+    # A scoped submitter proves nothing about a separate executor forked by the gateway.
+    executor = host.add_process(6401, GATEWAY_GROUP)
+    with pytest.raises(ar.AutonomousResourceUnavailable, match="not in a hermes-worker"):
+        host.verify_worker(executor)
 
 
 @pytest.mark.parametrize(("group", "match"), [

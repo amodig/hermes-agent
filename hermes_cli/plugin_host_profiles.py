@@ -21,26 +21,35 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable
 
 from hermes_cli.plugin_host_wire import PluginHostUnavailable, decode, signature_from
+from hermes_cli._startup_fast import project_root_str
 
 logger = logging.getLogger(__name__)
 
 _EXTRACT_TIMEOUT_SECS = 60.0
-_CACHE_VERSION = 3  # re-extract profiles cached before ordinary dictionary tags were escaped
-_EXTRACTION_LOCKS: Dict[Path, Any] = {}
+_CACHE_VERSION = 4  # entries now carry per-profile host refusal reasons
+_EXTRACTION_LOCKS: dict[Path, Any] = {}
 _EXTRACTION_LOCKS_GUARD = threading.Lock()
 
 
-def load_hosted_profiles(plugin_dir: Path, module_name: str) -> List[Any]:
-    """ProviderProfile proxies for a model-provider plugin whose code runs in the plugin host."""
+def load_hosted_profiles(plugin_dir: Path, module_name: str) -> tuple[list[Any], dict[str, str]]:
+    """Return host proxies and the reasons other profiles were refused under host isolation."""
     from providers.base import ProviderProfile
     fingerprint, payload = _cached_extraction(Path(plugin_dir), module_name)
     if payload.get("error"):
         raise PluginHostUnavailable(str(payload["error"]))
-    return [_profile_proxy(ProviderProfile, str(plugin_dir), module_name, entry, fingerprint)
-            for entry in payload.get("profiles") or []]
+    entries = payload.get("profiles") or []
+    in_process = {str(e["name"]): str(e["in_process"]) for e in entries if e.get("in_process")}
+    hosted = [_profile_proxy(ProviderProfile, str(plugin_dir), module_name, e, fingerprint)
+              for e in entries if not e.get("in_process")]
+    return hosted, in_process
+
+
+def is_hosted_profile(profile: Any) -> bool:
+    """True for a profile proxy whose code runs in the plugin host."""
+    return type(profile).__module__ == __name__
 
 
 def _fingerprint(plugin_dir: Path) -> str:
@@ -60,9 +69,9 @@ def _fingerprint(plugin_dir: Path) -> str:
     return digest.hexdigest()
 
 
-def _cached_extraction(plugin_dir: Path, module_name: str) -> tuple[str, Dict[str, Any]]:
+def _cached_extraction(plugin_dir: Path, module_name: str) -> tuple[str, dict[str, Any]]:
     """The plugin's source fingerprint and its extraction payload, cached under that fingerprint."""
-    from hermes_constants import get_hermes_home
+    from hermes_constants import get_hermes_home, mkdir_under_hermes_home
     # Keyed by the full path too: a user and a project plugin may share a directory name.
     path_key = hashlib.sha256(str(plugin_dir.resolve()).encode("utf-8")).hexdigest()[:12]
     cache = get_hermes_home() / "cache" / "plugin_host" / "model-providers" / f"{plugin_dir.name}-{path_key}.json"
@@ -81,7 +90,10 @@ def _cached_extraction(plugin_dir: Path, module_name: str) -> tuple[str, Dict[st
             pass
         payload = _extract(plugin_dir, module_name)
         if not payload.get("error"):
-            cache.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                mkdir_under_hermes_home(cache.parent)
+            except FileNotFoundError:  # never resurrect a deleted or renamed profile
+                return fingerprint, payload
             tmp = cache.with_suffix(f".{os.getpid()}.tmp")
             tmp.write_text(json.dumps({"fingerprint": fingerprint, "module_name": module_name,
                                        "payload": payload}), encoding="utf-8")
@@ -89,21 +101,25 @@ def _cached_extraction(plugin_dir: Path, module_name: str) -> tuple[str, Dict[st
         return fingerprint, payload
 
 
-def _extract(plugin_dir: Path, module_name: str) -> Dict[str, Any]:
+def _extract(plugin_dir: Path, module_name: str) -> dict[str, Any]:
     """Import the plugin in a throwaway host process with no credentials and read its profiles."""
     from hermes_cli.plugin_isolation import HOST_PROCESS_ENV, host_launcher
     from hermes_constants import get_hermes_home
-    repo_root = str(Path(__file__).resolve().parents[1])
+    repo_root = project_root_str()
+    # Absolute: the child starts in the home, so a relative HERMES_HOME or plugin dir would resolve twice.
+    home = str(get_hermes_home().resolve())
     env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "TZ", "SYSTEMROOT") if key in os.environ}
     # Windows resolves Path.home() from USERPROFILE, never HOME: without it the child cannot start.
-    env.update(HOME=str(Path.home()), USERPROFILE=str(Path.home()), HERMES_HOME=str(get_hermes_home()),
+    env.update(HOME=str(Path.home()), USERPROFILE=str(Path.home()), HERMES_HOME=home,
                PYTHONPATH=repo_root,
                **{HOST_PROCESS_ENV: "1"})
-    argv = [*host_launcher(), sys.executable, "-m", "hermes_cli.plugin_host_child", "--extract-profiles",
-            str(plugin_dir), module_name]
+    # -P and a trusted cwd: ``-m`` otherwise puts the launch directory ahead of PYTHONPATH, so a
+    # ``hermes_cli/`` package in the directory Hermes was started from would run instead of ours.
+    argv = [*host_launcher(), sys.executable, "-P", "-m", "hermes_cli.plugin_host_child", "--extract-profiles",
+            str(plugin_dir.resolve()), module_name]
     try:
         done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, env=env,
-                              timeout=_EXTRACT_TIMEOUT_SECS, check=False)
+                              cwd=home, timeout=_EXTRACT_TIMEOUT_SECS, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"error": f"profile extraction failed: {exc}"}
     try:
@@ -114,9 +130,12 @@ def _extract(plugin_dir: Path, module_name: str) -> Dict[str, Any]:
 
 
 def _host_call(plugin_dir: str, module_name: str, profile: str, attr: str,
-               fingerprint: str) -> Callable[..., Any]:
+               fingerprint: str, home_key: str) -> Callable[..., Any]:
     def call(*args: Any, **kwargs: Any) -> Any:
         from hermes_cli.plugin_isolation import user_plugin_host
+        from hermes_constants import hermes_home_key
+        if hermes_home_key() != home_key:
+            raise PluginHostUnavailable("hosted provider profile belongs to a different profile home")
         host = user_plugin_host()
         if host is None:
             raise PluginHostUnavailable("plugins.isolation is no longer 'host'; restart Hermes")
@@ -124,14 +143,16 @@ def _host_call(plugin_dir: str, module_name: str, profile: str, attr: str,
     return call
 
 
-def _profile_proxy(base: type, plugin_dir: str, module_name: str, entry: Dict[str, Any],
+def _profile_proxy(base: type, plugin_dir: str, module_name: str, entry: dict[str, Any],
                    fingerprint: str) -> Any:
+    from hermes_constants import hermes_home_key
+    home_key = hermes_home_key()
     name = str(entry["name"])
-    namespace: Dict[str, Any] = {"__module__": __name__,
+    namespace: dict[str, Any] = {"__module__": __name__,
                                  "__repr__": lambda self_: f"<plugin-host profile {name!r}>"}
     fields = {key: decode(value) for key, value in (entry.get("fields") or {}).items()}
     for attr, meta in (entry.get("calls") or {}).items():
-        call = _host_call(plugin_dir, module_name, name, attr, fingerprint)
+        call = _host_call(plugin_dir, module_name, name, attr, fingerprint, home_key)
         if meta.get("async"):
             sync_call = call
 

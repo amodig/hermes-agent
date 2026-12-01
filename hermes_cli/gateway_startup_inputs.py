@@ -11,6 +11,7 @@ import stat
 import psutil
 
 from hermes_cli.managed_scope import get_managed_dir
+from hermes_cli.profiles_run_elsewhere import home_runs_elsewhere
 from hermes_constants import PROFILE_ID_RE, get_hermes_home, get_process_hermes_home, named_profile_is_live
 from utils import atomic_json_write
 
@@ -26,6 +27,9 @@ def startup_input_paths(home: Path, project_env: Path, secondary_homes=(), *, ma
     """The single inventory shared by the startup writer and installed verifier."""
     paths = {project_env: "dotenv"}
     for profile in (home, *secondary_homes):
+        # A verifier will reconstruct every requested profile after this check; never silently omit one.
+        if home_runs_elsewhere(profile):
+            raise ValueError(f"{profile}: cannot attest a profile that runs elsewhere")
         paths[profile / ".env"] = "dotenv"
         paths[profile / ".op.env"] = "dotenv"
         paths[profile / "config.yaml"] = "configuration"
@@ -62,7 +66,16 @@ def _file_metadata(path: Path) -> dict | None:
     }
 
 
+def _require_local_input(path: Path) -> None:
+    # A profile may have been marked since capture, or a host input may link into its home.
+    if home_runs_elsewhere(path.parent) or (
+        path.is_symlink() and home_runs_elsewhere(Path(os.path.realpath(path)).parent)
+    ):
+        raise ValueError(f"{path}: startup input belongs to a profile that runs elsewhere")
+
+
 def _capture_input(path: Path, kind: str) -> dict:
+    _require_local_input(path)
     if kind == "dotenv" and path.is_file():
         from hermes_cli.env_loader import _sanitize_env_file_if_needed
 
@@ -91,6 +104,7 @@ def capture_startup_inputs(home: Path, project_env: Path, secondary_homes=(), *,
 
 
 def _require_matching_file(path: Path, kind: str, recorded: dict | None) -> None:
+    _require_local_input(path)
     if _file_metadata(path) != recorded:
         raise ValueError(
             f"loaded {kind} state cannot be established: {path}: "
@@ -101,11 +115,13 @@ def write_startup_inputs(home: Path, snapshot: dict) -> None:
     """Publish once at startup, after ownership is claimed; never called by status ticks."""
     for name, entry in snapshot["inputs"].items():
         _require_matching_file(Path(name), entry["kind"], entry["state"])
+    _require_local_input(home / _SNAPSHOT_NAME)
     atomic_json_write(home / _SNAPSHOT_NAME, snapshot, mode=0o600)
 
 
 def require_unchanged_startup_inputs(home: Path, project_env: Path, secondary_homes=(), *,
                                      pid: int, start_time: float, check_authority: bool = True) -> dict:
+    _require_local_input(home / _SNAPSHOT_NAME)
     snapshot = json.loads((home / _SNAPSHOT_NAME).read_text(encoding="utf-8-sig"))
     if (not isinstance(snapshot, dict) or snapshot.get("pid") != pid
             or snapshot.get("start_time") != start_time or not isinstance(snapshot.get("inputs"), dict)):
@@ -132,10 +148,12 @@ def begin_gateway_startup_inputs(home: Path, project_env: Path) -> None:
         return
     _started = True
     try:
+        _require_local_input(home / _SNAPSHOT_NAME)
         profiles = home / "profiles"
         secondary = tuple(
             path for path in sorted(profiles.iterdir())
-            if path.name != "default" and PROFILE_ID_RE.match(path.name) and named_profile_is_live(path)
+            if path.name != "default" and PROFILE_ID_RE.match(path.name)
+            and not home_runs_elsewhere(path) and named_profile_is_live(path)
         ) if profiles.is_dir() else ()
         _context = (home, project_env, secondary)
         _pending = capture_startup_inputs(*_context)

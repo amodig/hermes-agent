@@ -24,6 +24,30 @@ def _write(path, content):
     path.write_text(content, encoding="utf-8")
 
 
+def _stamp(root, version, **fields):
+    _write(root / "install-stamp.json", json.dumps({
+        "commit": "a" * 40, "baseVersion": version, "source": "ci",
+        "updateMechanism": "external", **fields,
+    }))
+
+
+def _install_profile_readers(source):
+    for name in ("__init__.py", "base.py"):
+        destination = source / "providers" / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPOSITORY / "providers" / name, destination)
+    for relative in ("agent/safe_worker_policy.py", "providers/plugin_reload.py",
+                     "hermes_cli/home_data_layout.py", "pm/filesystem.py"):
+        destination = source / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPOSITORY / relative, destination)
+    # The synthetic provider is enabled and not recalled; discovery and snapshot loading stay real.
+    _write(source / "hermes_cli" / "plugins.py", "def _get_disabled_plugins(): return set()\n")
+    _write(source / "hermes_cli" / "plugins_cmd_catalog.py",
+           "def installed_plugin_removal(name, plugin_dir): return None\n")
+    shutil.copy2(REPOSITORY / "hermes_constants.py", source / "hermes_constants.py")
+
+
 def _install_memory_loaders(source):
     """Real discovery/bootstrap modules in the small, offline runtime fixture."""
     for relative in (
@@ -31,12 +55,17 @@ def _install_memory_loaders(source):
         "plugins/memory/__init__.py", "plugins/memory/config_schema.py",
         "agent/memory_provider.py", "agent/secret_scope.py",
         "hermes_cli/env_loader.py", "hermes_cli/_early_recovery.py",
+        "hermes_cli/left_core_migration.py", "hermes_cli/memory_provider_migration.py",
+        "hermes_cli/_startup_fast.py", "hermes_cli/platforms.py",
         "hermes_cli/managed_scope.py", "hermes_cli/stale_modules.py",
-        "hermes_constants.py", "utils.py", "hermes_yaml.py",
+        "pm/plugins_state.py", "pm/plugin_declarations.py",
+        "hermes_constants.py", "hermes_yaml.py",
     ):
         destination = source / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPOSITORY / relative, destination)
+    shutil.copytree(REPOSITORY / "utils", source / "utils",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     _write(source / "agent" / "__init__.py", "")
     # Only profile config I/O is synthetic; plugin discovery, imports, schemas,
     # resources and dotenv all execute their production implementations.
@@ -108,16 +137,12 @@ def installation(tmp_path, monkeypatch, runtime_storage):
     external = tmp_path / "external"
     native_probe = tmp_path / "native_probe.py"
     for name in ("kanban_runtime.py", "kanban_runtime_generation.py",
-                 "plugin_isolation.py", "worker_startup.py"):
+                 "plugin_isolation.py", "worker_startup.py", "_startup_fast.py"):
         destination = source / "hermes_cli" / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPOSITORY / "hermes_cli" / name, destination)
-    for name in ("__init__.py", "base.py"):
-        destination = source / "providers" / name
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(REPOSITORY / "providers" / name, destination)
+    _install_profile_readers(source)
     _write(source / "hermes_cli" / "__init__.py", '__version__ = "fixture"\n')
-    shutil.copy2(REPOSITORY / "hermes_constants.py", source / "hermes_constants.py")
     _write(source / "hermes_cli" / "config.py", """
 import json
 from hermes_constants import get_hermes_home
@@ -266,6 +291,84 @@ def test_runtime_walk_materializes_aliases_but_rejects_ancestor_cycles(tmp_path,
         list(generation._members(source))
 
 
+def test_runtime_version_uses_only_the_requested_worktrees_provenance(tmp_path, monkeypatch):
+    repo = tmp_path / "home" / "hermes-agent"
+    linked = tmp_path / "linked"
+    init = Path("hermes_cli/__init__.py")
+    (repo / init.parent).mkdir(parents=True)
+    shutil.copyfile(REPOSITORY / init, repo / init)
+    _write(repo / "pyproject.toml", '[project]\nname = "hermes-agent"\nversion = "0.19.1"\n')
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+            cwd=repo, env=env, capture_output=True, check=True, text=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    git("add", init.as_posix(), "pyproject.toml")
+    git("commit", "-qm", "tagless")
+    git("worktree", "add", "--detach", str(linked), "HEAD")
+    git("commit", "--allow-empty", "-qm", "release")
+    git("tag", "v2.3.4")
+    git("commit", "--allow-empty", "-qm", "past the release")
+    monkeypatch.setenv("HERMES_HOME", str(repo.parent))
+    monkeypatch.setenv("HERMES_INSTALL_ROOT", str(repo))
+    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+    assert runtime._version(repo) == "2.3.4"  # Base, not distance, SHA or lazy 0.0.0.
+    _stamp(repo, "3.4.5", commit=git("rev-parse", "HEAD"), displayVersion="3.4.5+7")
+    assert runtime._version(repo) == "3.4.5"
+    assert runtime._version(linked) == "unknown"
+    git("tag", "v2026.1.1", "HEAD~2")
+    assert runtime._version(linked) == "0.19.1"
+    git("tag", "v0.0.0", "HEAD~2")
+    assert runtime._version(linked) == "0.0.0"  # Proven release, not the package placeholder.
+    git("tag", "v1.2.3", "HEAD~2")
+    assert runtime._version(linked) == "1.2.3"
+    _stamp(linked, "3.4.5", source="git", commit=git("rev-parse", "HEAD"))
+    assert runtime._version(linked) == "1.2.3"  # Stale stamp on disk.
+
+    nested = repo / "unpacked"
+    (nested / init.parent).mkdir(parents=True)
+    shutil.copyfile(repo / init, nested / init)
+    assert runtime._version(nested) == runtime._git_sha(nested) == "unknown"
+    shutil.copyfile(linked / ".git", nested / ".git")
+    assert runtime._version(nested) == "unknown"  # Borrowed gitfile with a foreign backlink.
+
+
+@pytest.mark.parametrize(("base", "fields"), [
+    ("0.0.0", {}), ("unknown", {"displayVersion": "git.aaaaaaa"}), ("a" * 40, {}),
+    ("1.2.3", {"commit": "0" * 40}), ("1.2.3", {"updateMechanism": None}),
+    ("1.2.3", {"payload": "light"}),
+])
+def test_runtime_version_without_release_evidence_stays_unknown(tmp_path, base, fields):
+    _write(tmp_path / "hermes_cli/__init__.py",
+           '# __version__ = "9.9.9"\n__version__: str = "0.0.0"\nraise AssertionError("imported")\n')
+    _write(tmp_path / "pyproject.toml", '[project]\nname = "hermes-agent"\nversion = "0.0.0"\n')
+    _stamp(tmp_path, base, **fields)
+    assert runtime._version(tmp_path) == "unknown"
+
+
+def test_referenced_package_stamp_requires_a_manifest_bound_to_its_code(tmp_path, monkeypatch):
+    code = tmp_path / "site-packages"
+    _write(code / "hermes_cli/__init__.py", "__version__: str\n")
+    out = tmp_path / "out"
+    wrapper_root = out / "share/hermes-agent"
+    _stamp(wrapper_root, "4.3.2", distribution="nix", source="nix", displayVersion="4.3.2+1")
+    monkeypatch.setattr("pm.paths.repo_root", lambda: code)
+    monkeypatch.setenv("HERMES_INSTALL_ROOT", str(wrapper_root))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("packaged read spawned a process"))
+    assert runtime._version(code) == "unknown"
+    manifest = {"repo": "share/hermes-agent", "runtime": {"repoDir": str(tmp_path / "other")}}
+    _write(out / "manifest.json", json.dumps(manifest))
+    assert runtime._version(code) == "unknown"
+    manifest["runtime"]["repoDir"] = str(code)
+    _write(out / "manifest.json", json.dumps(manifest))
+    assert runtime._version(code) == "4.3.2"
+
+
 def test_deployment_identity_ignores_install_artifacts_but_detects_runtime_changes(
     tmp_path, monkeypatch, runtime_storage,
 ):
@@ -412,6 +515,7 @@ def test_deployment_identity_ignores_install_artifacts_but_detects_runtime_chang
         packaged_resources[variable] = relocated
 
     expected = runtime.runtime_identity(source)
+    assert expected.version == "fixture"
     for variable, relocated in packaged_resources.items():
         monkeypatch.setenv(variable, str(relocated))
     for root in (worktree, installed):
@@ -440,13 +544,15 @@ def test_deployment_identity_tracks_loader_fallback_for_bundled_locales(
 ):
     root = tmp_path / "installation"
     _write(root / "hermes_cli" / "__init__.py", '__version__ = "fixture"\n')
-    _write(root / "agent" / "i18n.py", "")
+    startup = root / "hermes_cli" / "_startup_fast.py"
+    shutil.copy2(REPOSITORY / "hermes_cli" / startup.name, startup)
     locale = root / "locales" / "en.yaml"
     _write(locale, "ready: Ready\n")
 
     from agent import i18n
+    from hermes_cli import _startup_fast
 
-    monkeypatch.setattr(i18n, "__file__", str(root / "agent" / "i18n.py"))
+    monkeypatch.setattr(_startup_fast, "__file__", str(startup))
     monkeypatch.delenv("HERMES_BUNDLED_LOCALES", raising=False)
     if override_kind == "empty":
         monkeypatch.setenv("HERMES_BUNDLED_LOCALES", "")
@@ -474,10 +580,12 @@ def test_deployment_identity_tracks_loader_fallback_for_bundled_locales(
 
 def test_cold_generation_preserves_dynamic_imports_plugins_and_native_runtime(installation):
     source, dependencies, plugins, external, native_probe, prepare = installation
+    _stamp(source, "1.2.3")
     prepared = prepare()
     child = _launch(prepared)
     try:
         assert json.loads(child.stdout.readline()) == {"source": "old", "dependency": "old"}
+        _stamp(source, "1.2.4")
         # In-place writes, not rename-only installers: shared source inodes would leak.
         for path in (source / "early.py", source / "late.py", dependencies / "startup_sdk.py", dependencies / "unseeded_sdk" / "selected.py", native_probe, external / "implementation.py"):
             path.write_text("VALUE = 'new'\n", encoding="utf-8")
@@ -495,6 +603,7 @@ def test_cold_generation_preserves_dynamic_imports_plugins_and_native_runtime(in
     assert Path(old["prefix"]).is_relative_to(prepared.root / "python")
     assert Path(old["stdlib"]).is_relative_to(prepared.root / "python")
     assert runtime.same_code_identity(prepared.identity, old["identity"])
+    assert old["identity"]["version"] == "1.2.3"
     following = prepare()
     newer = _launch(following)
     try:
@@ -506,6 +615,7 @@ def test_cold_generation_preserves_dynamic_imports_plugins_and_native_runtime(in
             newer.wait()
     assert {key: fresh[key] for key in ("dynamic", "late", "external", "editable", "provider", "native")} == dict.fromkeys(("dynamic", "late", "external", "editable", "provider", "native"), "new")
     assert fresh["resource"] == b"new\x00bytes".hex()
+    assert fresh["identity"]["version"] == "1.2.4"
     assert prepared.identity.dependency_fingerprint != following.identity.dependency_fingerprint
 
 

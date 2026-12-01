@@ -73,7 +73,7 @@ class _LaunchRecorder:
 
 
 @pytest.fixture
-def conn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def conn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_executor_dispatch):
     home = tmp_path / ".hermes"
     (home / "profiles" / "w").mkdir(parents=True)
     (home / "profiles" / "w" / "config.yaml").write_text("{}\n", encoding="utf-8")
@@ -97,10 +97,8 @@ def switch() -> _StopSwitch:
 
 
 @pytest.fixture
-def recorder(switch: _StopSwitch, monkeypatch: pytest.MonkeyPatch) -> _LaunchRecorder:
-    stub = _LaunchRecorder(switch)
-    monkeypatch.setattr(kbd, "_default_spawn", stub)
-    return stub
+def recorder(switch: _StopSwitch) -> _LaunchRecorder:
+    return _LaunchRecorder(switch)
 
 
 def _row(conn, tid: str):
@@ -126,30 +124,34 @@ def _spawn_refused_phase(conn, tid: str) -> str | None:
 def test_no_barrier_grants_work_once_a_stop_is_observed(
     conn, switch, monkeypatch, barrier,
 ):
-    """before preparation / after preparation / before the grant are all barriers."""
-    stub = _LaunchRecorder(switch)
-    monkeypatch.setattr(kbd, "_default_spawn", stub)
-    if barrier == "before_preparation":
-        # The lane gate consumes the first poll; the launch's own barrier is next.
-        switch.arm(1)
-    elif barrier == "after_preparation":
-        stub.arm_on_spawn = 0  # stop observed as the spawn returns, pre-claim
-    else:
-        stub.arm_on_spawn = 1  # stop observed at the pre-grant barrier
-    tid = kb.create_task(conn, title=f"barrier {barrier}", assignee="w")
+    from types import SimpleNamespace
+    from hermes_cli import kanban_db_workspace as ws
 
-    result = kbd.dispatch_once(conn, failure_limit=3, should_stop=switch)
+    stub = _LaunchRecorder(switch)
+    if barrier == "before_grant":
+        stub.arm_on_spawn = 0
+        options = {"spawn_fn": stub}
+    else:
+        options = {"_embedded": SimpleNamespace(require_owner=lambda _: None)}
+        if barrier == "before_preparation":
+            switch.arm(1)
+        else:
+            resolve = ws.resolve_workspace_created
+            def prepare(*args, **kwargs):
+                result = resolve(*args, **kwargs)
+                switch.arm()
+                return result
+            monkeypatch.setattr(ws, "resolve_workspace_created", prepare)
+        monkeypatch.setattr(kbd, "refuse_unresolved_model", lambda *args: None)
+    tid = kb.create_task(conn, title=f"barrier {barrier}", assignee="w")
+    result = kbd.dispatch_once(conn, failure_limit=3, should_stop=switch, **options)
 
     assert stub.grants == [], "a stopping gateway must never grant"
     assert result.spawned == []
     row = _row(conn, tid)
     assert row["consecutive_failures"] == 0, "shutdown must not consume a retry"
     assert _spawn_refused_phase(conn, tid) is None
-    if barrier == "before_preparation":
-        assert stub.spawn_calls == 0, "preparation must not start after a drain"
-    else:
-        assert stub.spawn_calls == 1
-        assert stub.cancels == 1, "the prepared worker must be cancelled"
+    assert stub.spawn_calls == stub.cancels == int(barrier == "before_grant")
     if barrier == "before_grant":
         # The card WAS claimed, so its run is closed and it needs an operator unblock.
         assert result.interrupted == [tid]
@@ -174,7 +176,7 @@ def test_a_granted_worker_is_never_cancelled_or_requeued(conn, switch, recorder,
     """Past the grant the worker owns the card, whatever happens next."""
     tid = kb.create_task(conn, title="grant then drain", assignee="w")
 
-    result = kbd.dispatch_once(conn, failure_limit=3, should_stop=switch)
+    result = kbd.dispatch_once(conn, failure_limit=3, should_stop=switch, spawn_fn=recorder)
     assert [entry[0] for entry in result.spawned] == [tid]
     assert len(recorder.grants) == 1 and recorder.cancels == 0
 
@@ -194,7 +196,7 @@ def test_a_granted_worker_is_never_cancelled_or_requeued(conn, switch, recorder,
         raise RuntimeError("disk I/O error")
 
     monkeypatch.setattr(kbd, "_set_worker_pid", _fail)
-    result = kbd.dispatch_once(conn, failure_limit=3, should_stop=switch)
+    result = kbd.dispatch_once(conn, failure_limit=3, should_stop=switch, spawn_fn=recorder)
     assert [entry[0] for entry in result.spawned] == [other]
     assert len(recorder.grants) == 2 and recorder.cancels == 0
     assert result.interrupted == []
@@ -204,7 +206,10 @@ def test_a_granted_worker_is_never_cancelled_or_requeued(conn, switch, recorder,
 
 
 def test_only_proven_shutdown_excuses_a_launch_failure(conn, switch, monkeypatch):
-    """Everything else fails closed and keeps its real phase."""
+    """Only an explicit preclaim interruption avoids ordinary failure accounting."""
+    from types import SimpleNamespace
+    from hermes_cli import kanban_db_workspace as ws
+    handoff = SimpleNamespace(require_owner=lambda _: None)
     cases: list[tuple[str, BaseException, bool, str | None, int]] = [
         # name, raised, user manager stopping, expected phase, expected failures
         ("ordinary failure", RuntimeError("systemd-run exploded"), False, "launch", 1),
@@ -215,13 +220,13 @@ def test_only_proven_shutdown_excuses_a_launch_failure(conn, switch, monkeypatch
     for name, raised, stopping, phase, failures in cases:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(kbd, "_user_manager_stopping", lambda stopping=stopping: stopping)
-            stub = _LaunchRecorder(switch)
-            stub.raise_on_spawn = raised
-            patch.setattr(kbd, "_default_spawn", stub)
+            def fail(*args, **kwargs):
+                raise raised
+            patch.setattr(ws, "resolve_workspace_created", fail)
             tid = kb.create_task(conn, title=name, assignee="w")
             switch.arm(10**6)
 
-            result = kbd.dispatch_once(conn, failure_limit=3, should_stop=switch)
+            result = kbd.dispatch_once(conn, failure_limit=3, should_stop=switch, _embedded=handoff)
 
             assert result.interrupted == [], f"{name}: must not be excused"
             assert _spawn_refused_phase(conn, tid) == phase, name
@@ -231,14 +236,12 @@ def test_only_proven_shutdown_excuses_a_launch_failure(conn, switch, monkeypatch
     # The same evidence, sampled at the native launch failure site, converts only
     # the failure it was sampled beside.
     with pytest.MonkeyPatch.context() as patch:
-        stub = _LaunchRecorder(switch)
-        stub.raise_on_spawn = kbd.WorkerLaunchInterrupted(
-            "launch interrupted: the user manager is stopping",
-        )
-        patch.setattr(kbd, "_default_spawn", stub)
+        def interrupted(*args, **kwargs):
+            raise kbd.WorkerLaunchInterrupted("launch interrupted: the user manager is stopping")
+        patch.setattr(ws, "resolve_workspace_created", interrupted)
         tid = kb.create_task(conn, title="native shutdown evidence", assignee="w")
 
-        result = kbd.dispatch_once(conn, failure_limit=3, should_stop=switch)
+        result = kbd.dispatch_once(conn, failure_limit=3, should_stop=switch, _embedded=handoff)
 
         # Earlier cards in this test are ``ready`` again, so the stub raised for
         # them too; every assertion below is scoped to this card. Nothing was
@@ -441,9 +444,8 @@ def test_partial_native_grant_failure_cancels_only_the_ungranted_worker(
     def spawn(*args, **kwargs):
         return replace(recorder(*args, **kwargs), grant=blocked_grant)
 
-    monkeypatch.setattr(kbd, "_default_spawn", spawn)
     tid = kb.create_task(conn, title="grant pipe full", assignee="w")
-    result = kbd.dispatch_once(conn, failure_limit=3, should_stop=switch)
+    result = kbd.dispatch_once(conn, failure_limit=3, should_stop=switch, spawn_fn=spawn)
     assert result.spawned == [] and recorder.cancels == 1
     row = _row(conn, tid)
     assert (row["status"], row["consecutive_failures"]) == ("ready", 1)

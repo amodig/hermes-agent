@@ -1609,45 +1609,17 @@ class KanbanLifecycleConformance(MODULE.KanbanConformanceFixture):
         self.assertIn(f"{first} -> {second}", message)
         self.assertEqual(tuple(self.conn.iterdump()), before)
 
-    def test_default_dispatch_grants_worker_before_claimed_hook(self) -> None:
-        task_id = kb.create_task(
-            self.conn,
-            title="grant before claimed hook",
-            assignee="implementer",
-            initial_status="blocked",
-        )
-        self.assertTrue(kb.unblock_task(self.conn, task_id))
-        identity = runtime_identity(MODULE.RUNTIME_ROOT)
-        order: list[str] = []
-
-        def fake_default_spawn(task, workspace, *, board=None, defer_grant=False, should_stop=None):
-            self.assertTrue(defer_grant)
-
-            def grant(_run_id, _claim_lock):
-                order.append("grant")
-
-            return kbd.WorkerLaunch(
-                identity.pid,
-                identity.as_dict(),
-                "claimed-hook-order",
-                grant=grant,
-            )
-
-        def fire_task_hook(event, _task, _task_id, _run_id, **_fields):
-            if event == "kanban_task_claimed":
-                order.append("claimed")
-
+    def test_standalone_refuses_before_workspace_claim_or_launch(self) -> None:
+        task_id = kb.create_task(self.conn, title="standalone hold", assignee="implementer")
         with patch.object(kbd, "_profile_exists_fn", return_value=None), patch.object(
-            kbd, "_default_spawn", side_effect=fake_default_spawn,
-        ), patch.object(kb, "_fire_task_hook", side_effect=fire_task_hook):
-            result = kbd.dispatch_once(
-                self.conn,
-                max_spawn=1,
-                reconcile_orphans=False,
-            )
-
-        self.assertEqual([entry[0] for entry in result.spawned], [task_id])
-        self.assertEqual(order, ["grant", "claimed"])
+            kbd, "_require_autonomous_worker_capacity", side_effect=AssertionError("prepared a worker"),
+        ):
+            for launcher in (None, self.fail):
+                result = kbd.dispatch_once(self.conn, spawn_fn=launcher, reconcile_orphans=False)
+                self.assertEqual(result.respawn_guarded, [(task_id, "kanban_executor_grant_unavailable")])
+                self.assertFalse(result.spawned)
+        self.assertIsNone(self._task(task_id).claim_lock)
+        self.assertEqual(kb.list_runs(self.conn, task_id), [])
 
     def test_force_promotion_overrides_unfinished_parent(self) -> None:
         parent = kb.create_task(
@@ -2534,10 +2506,11 @@ class KanbanLifecycleConformance(MODULE.KanbanConformanceFixture):
                 shutil.copy2(MODULE.RUNTIME_ROOT / "hermes_cli" / name, source / "hermes_cli" / name)
             for name in ("hermes_bootstrap.py", "hermes_constants.py", "hermes_constants_scratch.py"):
                 shutil.copy2(MODULE.RUNTIME_ROOT / name, source / name)
-            shutil.copytree(
-                MODULE.RUNTIME_ROOT / "pm", source / "pm",
-                ignore=shutil.ignore_patterns("__pycache__"),
-            )
+            for package in ("hermes_agent", "pm"):
+                shutil.copytree(
+                    MODULE.RUNTIME_ROOT / package, source / package,
+                    ignore=shutil.ignore_patterns("__pycache__"),
+                )
             recovery_marker = Path(raw) / "recovery-mutated-install"
             # Keep the real interrupted-pull guard; record any dependency
             # recovery invocation without allowing an installer to run.
@@ -2914,50 +2887,9 @@ assert recovery.recover_if_needed(project_root=root, argv=[]) is (sys.argv[3] ==
         self.assertNotEqual(stale_message, "ℹ️ Lifecycle validation result: PASS")
         self.assertIsNone(stale_wake)
         self.assertIsNone(stale_detail)
-    def test_default_dispatch_fences_child_before_claim(self) -> None:
-        task_id = kb.create_task(
-            self.conn, title="default spawn identity proof",
-            assignee="implementer", initial_status="blocked",
-        )
-        self.assertTrue(kb.unblock_task(self.conn, task_id))
-        with tempfile.TemporaryDirectory(prefix="kanban-worker-proof-") as raw:
-            source = Path(raw) / "install"
-            MODULE._make_runtime_fixture(source)
-            receipt = Path(raw) / "grant.json"
-            with patch.object(kbd, "_profile_exists_fn", return_value=None), patch.object(
-                kbd, "_restart_safe_worker_argv",
-                side_effect=lambda task, command, preparation_id=None: command,
-            ), patch.object(
-                generations, "prepare_runtime_generation",
-                side_effect=lambda expected, workspace=None, profile_home=None, project_plugins_enabled=None: MODULE._prepare_fixture_generation(
-                    source, workspace=workspace, profile_home=profile_home,
-                    project_plugins_enabled=project_plugins_enabled,
-                ),
-            ), patch.dict(os.environ, {
-                "HERMES_TEST_RUNTIME_RECEIPT": str(receipt), "HERMES_BIN": "",
-            }):
-                result = kbd.dispatch_once(self.conn, max_spawn=1, reconcile_orphans=False)
-            self.assertEqual([entry[0] for entry in result.spawned], [task_id])
-            claimed = self._task(task_id)
-            process = kbd._worker_processes[claimed.worker_pid]
-            try:
-                granted = MODULE._wait_for_receipt(receipt)
-                self.assertEqual(granted["run"], str(claimed.current_run_id))
-                self.assertEqual(granted["claim"], claimed.claim_lock)
-                self.assertEqual(granted["granted"], "1")
-                metadata = json.loads(self.conn.execute(
-                    "SELECT metadata FROM task_runs WHERE id = ?", (claimed.current_run_id,),
-                ).fetchone()["metadata"])
-                self.assertEqual(metadata["runtime_identity"], granted["identity"])
-                process.wait(timeout=10)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=10)
-                kbd._record_worker_exit(process.pid, process.returncode << 8)
 
 
-    def test_default_dispatch_rejects_changed_execution_snapshot(self) -> None:
+    def test_prepared_claim_rejects_changed_execution_snapshot(self) -> None:
         task_id = kb.create_task(
             self.conn,
             title="reject changed worker configuration",
@@ -2965,46 +2897,21 @@ assert recovery.recover_if_needed(project_root=root, argv=[]) is (sys.argv[3] ==
             initial_status="blocked",
         )
         self.assertTrue(kb.unblock_task(self.conn, task_id))
-        identity = runtime_identity(MODULE.RUNTIME_ROOT)
-        cancelled: list[bool] = []
-
-        def fake_default_spawn(task, workspace, *, board=None, defer_grant=False, should_stop=None):
-            self.assertTrue(defer_grant)
-            self.assertTrue(kb.assign_task(self.conn, task.id, "replacement"))
-            return kbd.WorkerLaunch(
-                identity.pid,
-                identity.as_dict(),
-                "race-preparation",
-                cancel=lambda: cancelled.append(True),
-            )
-
-        with patch.object(kbd, "_profile_exists_fn", return_value=None), patch.object(
-            kbd, "_default_spawn", side_effect=fake_default_spawn,
-        ):
-            result = kbd.dispatch_once(
-                self.conn,
-                max_spawn=1,
-                reconcile_orphans=False,
-            )
-
+        prepared = self._task(task_id)
+        self.assertTrue(kb.assign_task(self.conn, task_id, "replacement"))
+        self.assertIsNone(kb.claim_task(self.conn, task_id, expected_task=prepared))
         current = self._task(task_id)
-        self.assertEqual(result.spawned, [])
         self.assertEqual(current.status, "ready")
         self.assertEqual(current.assignee, "replacement")
         self.assertIsNone(current.current_run_id)
-        self.assertEqual(cancelled, [True])
+        self.assertEqual(kb.list_runs(self.conn, task_id), [])
         rejected = [
             event for event in kb.list_events(self.conn, task_id)
             if event.kind == "claim_rejected"
         ]
         self.assertEqual(rejected[-1].payload["reason"], "dispatch_snapshot_changed")
 
-    # #39: an authorized existing-PR continuation dispatches the SAME
-    # coordinator — one claimed run, a real post-grant child, no duplicate
-    # worker, and no loss of graph/upstream evidence. (No docstring: unittest's
-    # verbose runner interleaves it with the "... ok" trailer, which the
-    # lifecycle verification receipt parses by line.)
-    def test_existing_pr_continuation_starts_worker(self) -> None:
+    def test_existing_pr_continuation_preserves_claim_and_graph(self) -> None:
         upstream = kb.create_task(
             self.conn, title="upstream review", assignee="reviewer",
             initial_status="blocked",
@@ -3054,70 +2961,16 @@ assert recovery.recover_if_needed(project_root=root, argv=[]) is (sys.argv[3] ==
         )
         upstream_result_before = self._task(upstream).result
 
-        with tempfile.TemporaryDirectory(prefix="kanban-pr-continuation-") as raw:
-            source = Path(raw) / "install"
-            MODULE._make_runtime_fixture(source)
-            receipt = Path(raw) / "grant.json"
-            release = Path(raw) / "release"
-            with patch.object(kbd, "_profile_exists_fn", return_value=None), patch.object(
-                kbd, "_restart_safe_worker_argv",
-                side_effect=lambda task, command, preparation_id=None: command,
-            ), patch.object(
-                generations, "prepare_runtime_generation",
-                side_effect=lambda expected, workspace=None, profile_home=None, project_plugins_enabled=None: MODULE._prepare_fixture_generation(
-                    source, workspace=workspace, profile_home=profile_home,
-                    project_plugins_enabled=project_plugins_enabled,
-                ),
-            ), patch.dict(os.environ, {
-                "HERMES_TEST_RUNTIME_RECEIPT": str(receipt),
-                "HERMES_TEST_RUNTIME_RELEASE": str(release),
-                "HERMES_BIN": "",
-            }):
-                result = kbd.dispatch_once(self.conn, max_spawn=1, reconcile_orphans=False)
-                self.assertEqual([entry[0] for entry in result.spawned], [coordinator])
-                claimed = self._task(coordinator)
-                self.assertEqual(claimed.status, "running")
-                process = kbd._worker_processes[claimed.worker_pid]
-                try:
-                    # The live claim owns the card: a second tick must not
-                    # launch a duplicate worker for the same PR continuation.
-                    second = kbd.dispatch_once(
-                        self.conn, max_spawn=1, reconcile_orphans=False,
-                    )
-                    self.assertEqual(second.spawned, [])
-                    self.assertEqual(
-                        self._task(coordinator).current_run_id, claimed.current_run_id,
-                    )
-                    release.write_text("go\n", encoding="utf-8")
-                    granted = MODULE._wait_for_receipt(receipt)
-                    self.assertEqual(granted["granted"], "1")
-                    self.assertEqual(granted["task"], coordinator)
-                    self.assertEqual(granted["run"], str(claimed.current_run_id))
-                    self.assertEqual(granted["claim"], claimed.claim_lock)
-                    metadata = json.loads(self.conn.execute(
-                        "SELECT metadata FROM task_runs WHERE id = ?",
-                        (claimed.current_run_id,),
-                    ).fetchone()["metadata"])
-                    self.assertEqual(metadata["runtime_identity"], granted["identity"])
-                    self.assertEqual(metadata["pr_continuation"]["pr_urls"], [pr_url])
-                    self.assertEqual(
-                        metadata["pr_continuation"]["event_id"],
-                        authorization["event_id"],
-                    )
-                    claimed_event = [
-                        event for event in kb.list_events(self.conn, coordinator)
-                        if event.kind == "claimed"
-                    ][-1]
-                    self.assertEqual(
-                        claimed_event.payload["pr_continuation_event_id"],
-                        authorization["event_id"],
-                    )
-                    process.wait(timeout=10)
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-                        process.wait(timeout=10)
-                    kbd._record_worker_exit(process.pid, process.returncode << 8)
+        claimed = kb.claim_task(self.conn, coordinator, expected_task=self._task(coordinator))
+        self.assertIsNotNone(claimed)
+        self.assertIsNone(kb.claim_task(self.conn, coordinator))
+        metadata = json.loads(self.conn.execute(
+            "SELECT metadata FROM task_runs WHERE id = ?", (claimed.current_run_id,),
+        ).fetchone()[0])
+        self.assertEqual(metadata["pr_continuation"]["pr_urls"], [pr_url])
+        self.assertEqual(metadata["pr_continuation"]["event_id"], authorization["event_id"])
+        claimed_event, = [e for e in kb.list_events(self.conn, coordinator) if e.kind == "claimed"]
+        self.assertEqual(claimed_event.payload["pr_continuation_event_id"], authorization["event_id"])
 
         # Exactly one run/owner, and the original graph plus upstream immutable
         # evidence are untouched.
@@ -3130,9 +2983,7 @@ assert recovery.recover_if_needed(project_root=root, argv=[]) is (sys.argv[3] ==
         self.assertEqual(self._task(upstream).status, "done")
 
     def test_existing_pr_continuation_fences_a_new_unauthorized_url_at_claim(self) -> None:
-        # A PR URL that arrives while the deferred worker is being prepared
-        # cancels the launch: no grant, no run, and the hold is reported as
-        # ``active_pr`` rather than as a spawn failure.
+        # The claim transaction must re-check even after the scheduler saw an authorized PR.
         task_id = kb.create_task(
             self.conn, title="PR continuation race", assignee="implementer",
             initial_status="blocked",
@@ -3146,33 +2997,11 @@ assert recovery.recover_if_needed(project_root=root, argv=[]) is (sys.argv[3] ==
             transition="continue_existing_pr",
             authorized_pr_urls=[pr_url],
         ))
-        identity = runtime_identity(MODULE.RUNTIME_ROOT)
-        cancelled: list[bool] = []
-
-        def fake_default_spawn(task, workspace, *, board=None, defer_grant=False, should_stop=None):
-            self.assertTrue(defer_grant)
-            # A brand-new, unauthorized PR appears after the pre-claim guard
-            # passed and before the claim transaction opens.
-            kb.add_comment(
-                self.conn, task.id, author="worker",
-                body="Also opened https://github.com/example/repo/pull/8",
-            )
-            return kbd.WorkerLaunch(
-                identity.pid,
-                identity.as_dict(),
-                "pr-race-preparation",
-                cancel=lambda: cancelled.append(True),
-            )
-
-        with patch.object(kbd, "_profile_exists_fn", return_value=None), patch.object(
-            kbd, "_default_spawn", side_effect=fake_default_spawn,
-        ):
-            result = kbd.dispatch_once(self.conn, max_spawn=1, reconcile_orphans=False)
-
+        prepared = self._task(task_id)
+        self.assertIsNone(kbd.check_respawn_guard(self.conn, task_id))
+        kb.add_comment(self.conn, task_id, author="worker", body="Also opened https://github.com/example/repo/pull/8")
+        self.assertIsNone(kb.claim_task(self.conn, task_id, expected_task=prepared))
         current = self._task(task_id)
-        self.assertEqual(result.spawned, [])
-        self.assertEqual(result.respawn_guarded, [(task_id, "active_pr")])
-        self.assertEqual(cancelled, [True])
         self.assertEqual(current.status, "ready")
         self.assertIsNone(current.current_run_id)
         self.assertIsNone(current.worker_pid)
@@ -3200,45 +3029,14 @@ assert recovery.recover_if_needed(project_root=root, argv=[]) is (sys.argv[3] ==
         self.assertEqual([run.claim_lock for run in runs], [winner.claim_lock])
         self.assertEqual(self._task(task_id).current_run_id, winner.current_run_id)
 
-    def test_default_dispatch_rejects_child_identity_mismatch(self) -> None:
-        task_id = kb.create_task(
-            self.conn,
-            title="reject mixed runtime worker",
-            assignee="implementer",
-            initial_status="blocked",
-        )
-        self.assertTrue(kb.unblock_task(self.conn, task_id))
-        with tempfile.TemporaryDirectory(prefix="kanban-worker-mismatch-") as raw:
-            source = Path(raw) / "install"
-            MODULE._make_runtime_fixture(source)
-            (source / "hermes_cli" / "main.py").write_text(
-                "import os\n"
-                "os.environ['HERMES_KANBAN_EXPECTED_RUNTIME'] = '{}'\n"
-                "from hermes_cli.kanban_runtime import worker_bootstrap_from_env\n"
-                "worker_bootstrap_from_env()\n",
-                encoding="utf-8",
+    def test_bootstrap_rejects_mixed_worker_identity(self) -> None:
+        identity = runtime_identity(MODULE.RUNTIME_ROOT)
+        presented = {**identity.as_dict(), "fingerprint": "wrong"}
+        with self.assertRaisesRegex(RuntimeIdentityError, "runtime identity mismatch"):
+            runtime.verify_worker_ready(
+                {"ready": True, "preparation_id": "mismatch", "runtime_identity": presented},
+                identity, pid=identity.pid, preparation_id="mismatch",
             )
-            with patch.object(kbd, "_profile_exists_fn", return_value=None), patch.object(
-                kbd, "_restart_safe_worker_argv",
-                side_effect=lambda task, command, preparation_id=None: command,
-            ), patch.object(
-                generations, "prepare_runtime_generation",
-                side_effect=lambda expected, workspace=None, profile_home=None, project_plugins_enabled=None: MODULE._prepare_fixture_generation(
-                    source, workspace=workspace, profile_home=profile_home,
-                    project_plugins_enabled=project_plugins_enabled,
-                ),
-            ), patch.dict(os.environ, {"HERMES_BIN": ""}):
-                result = kbd.dispatch_once(self.conn, max_spawn=1, reconcile_orphans=False)
-        self.assertEqual(result.spawned, [])
-        rejected = self._task(task_id)
-        self.assertEqual(rejected.status, "ready")
-        self.assertIsNone(rejected.current_run_id)
-        self.assertIsNone(rejected.worker_pid)
-        event = self.conn.execute(
-            "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'spawn_refused'",
-            (task_id,),
-        ).fetchone()
-        self.assertIsNotNone(event)
 
     def test_default_dispatch_rejects_invalid_handoff_before_spawn(self) -> None:
         task_id = kb.create_task(
@@ -3260,7 +3058,7 @@ assert recovery.recover_if_needed(project_root=root, argv=[]) is (sys.argv[3] ==
             )
         with patch.object(kbd, "_profile_exists_fn", return_value=None), patch.object(
             kbd,
-            "_default_spawn",
+            "_require_autonomous_worker_capacity",
             side_effect=AssertionError("invalid handoff must be rejected before spawn"),
         ):
             result = kbd.dispatch_once(
@@ -3287,17 +3085,18 @@ assert recovery.recover_if_needed(project_root=root, argv=[]) is (sys.argv[3] ==
             initial_status="blocked",
         )
         self.assertTrue(kb.unblock_task(self.conn, task_id))
+        unavailable = SimpleNamespace(require_owner=lambda _: None)
         with patch.object(kbd, "_profile_exists_fn", return_value=None), patch.object(
-            kbd, "_default_spawn", side_effect=RuntimeError("bootstrap unavailable"),
+            kbd, "_require_autonomous_worker_capacity", side_effect=RuntimeError("preparation failed"),
         ):
             first = kbd.dispatch_once(
-                self.conn,
+                self.conn, _embedded=unavailable,
                 max_spawn=1,
                 failure_limit=2,
                 reconcile_orphans=False,
             )
             second = kbd.dispatch_once(
-                self.conn,
+                self.conn, _embedded=unavailable,
                 max_spawn=1,
                 failure_limit=2,
                 reconcile_orphans=False,
@@ -3324,12 +3123,13 @@ assert recovery.recover_if_needed(project_root=root, argv=[]) is (sys.argv[3] ==
         with patch.object(kbd, "_profile_exists_fn", return_value=None):
             result = kbd.dispatch_once(
                 self.conn,
-                spawn_fn=lambda task, workspace: 424242,
+                dry_run=True,
                 max_spawn=1,
                 reconcile_orphans=False,
             )
         self.assertEqual([entry[0] for entry in result.spawned], [task_id])
-        running = kb.get_task(self.conn, task_id)
+        running = kb.claim_task(self.conn, task_id)
+        self.assertIsNotNone(running)
         self.assertEqual(running.status, "running")
         self.assertEqual(kb._retry_status_for_run(self.conn, task_id), "ready")
         self.assertTrue(kb.reclaim_task(self.conn, task_id, reason="conformance cleanup"))

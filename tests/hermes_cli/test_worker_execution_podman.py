@@ -118,7 +118,7 @@ def _attest(tmp_path, spec, *, host_pid_inode: int = 1001, **overrides):
     )
     real_namespace_inode = podman._namespace_inode
     podman._namespace_inode = lambda pid, name: (
-        5000 if name == "pid" else real_namespace_inode(pid, name)
+        (5000 if pid == os.getpid() else host_pid_inode) if name == "pid" else real_namespace_inode(pid, name)
     )
     try:
         podman._attest(
@@ -241,7 +241,7 @@ def test_image_store_refuses_tampering(tmp_path):
         podman.ImageStore(authority).entry(IMAGE)
 
 
-def test_cleanup_journal_requires_unchanged_root_identity(tmp_path):
+def test_cleanup_journal_requires_unchanged_root_identity(tmp_path, monkeypatch):
     root = tmp_path / "run"
     root.mkdir()
     journal = tmp_path / "journal.json"
@@ -259,10 +259,87 @@ def test_cleanup_journal_requires_unchanged_root_identity(tmp_path):
     info = os.lstat(root)
     payload["run_root"] = {"path": str(root), "device": int(info.st_dev), "inode": int(info.st_ino)}
     journal.write_text(json.dumps(payload), encoding="utf-8")
-    # A real (empty) private engine store so the inventory is readable.
-    podman.Engine(root).prepare()
+
+    def empty_inventory(engine, args, **kwargs):
+        assert engine.run_root == root and args == ["ps", "-a", "--no-trunc", "--format", "{{.ID}}"]
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    monkeypatch.setattr(podman.Engine, "run", empty_inventory)
     ok, reason = podman.cleanup_journal(journal)
     assert ok is True and reason == "cleaned"
+    assert not root.exists() and not journal.exists()
+
+
+@pytest.mark.parametrize("in_worker", [False, True])
+def test_interrupted_store_removal_resumes_without_inventory(tmp_path, monkeypatch, in_worker):
+    preparation, invocation = "a" * 32, "b" * 32
+    store = tmp_path / "hermes-worker-execution"
+    parent = store / preparation
+    root = parent / invocation
+    journal_dir = tmp_path / "worker-executions" / preparation
+    journal_dir.mkdir(mode=0o700, parents=True)
+    for path in (store, parent, root):
+        path.mkdir(mode=0o700)
+    journal_path = journal_dir / f"{invocation}.json"
+    payload = {
+        "protocol": podman.JOURNAL_PROTOCOL, "phase": "released",
+        "host_epoch": podman._host_epoch(), "containers": [],
+        "invocation": invocation, "engine_root": str(root / "storage"),
+        "run_root": podman._run_root_record(root), "run_root_path": str(root),
+    }
+    podman._journal_write(journal_path, payload)
+
+    def inventory(_engine, args, **_kwargs):
+        assert args == ["ps", "-a", "--no-trunc", "--format", "{{.ID}}"]
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    def interrupted_remove(path):
+        assert path == root
+        assert podman._journal_read(journal_path)["phase"] == "store-removal"
+        return False
+
+    monkeypatch.setattr(podman.Engine, "run", inventory)
+    real_remove = podman.remove_tree
+    monkeypatch.setattr(podman, "remove_tree", interrupted_remove)
+    if in_worker:
+        assert podman._cleanup(
+            podman.Engine(root), [],
+            remove_store=lambda path: podman._remove_journal_store(path, journal_path, payload),
+        ) == (False, ["store_not_removed"])
+    else:
+        assert podman.cleanup_journal(journal_path) == (False, "store_not_removed")
+
+    def refuse_inventory(*_args, **_kwargs):
+        pytest.fail("a retired store must not reopen the partial Podman inventory")
+
+    monkeypatch.setattr(podman.Engine, "run", refuse_inventory)
+    parked = root.with_name("parked")
+    root.rename(parked)
+    root.mkdir(mode=0o700)
+    assert podman.cleanup_journal(journal_path) == (False, "path_identity_changed")
+    root.rmdir()
+    parked.rename(root)
+    root.chmod(0o755)
+    assert podman.cleanup_journal(journal_path) == (False, "retired_store_ownership_unverified")
+    root.chmod(0o700)
+
+    monkeypatch.setattr(podman, "remove_tree", real_remove)
+    assert podman.cleanup_journal(journal_path) == (True, "cleaned")
+    assert not root.exists() and not journal_path.exists()
+
+
+def test_store_removal_requires_a_durable_checkpoint(tmp_path, monkeypatch):
+    def disk_failure(*_args):
+        raise OSError("no space left")
+
+    def unexpected_remove(_path):
+        pytest.fail("must not start deletion without a checkpoint")
+
+    monkeypatch.setattr(podman, "_journal_write", disk_failure)
+    monkeypatch.setattr(podman, "remove_tree", unexpected_remove)
+    payload = {"phase": "released"}
+    assert not podman._remove_journal_store(tmp_path / "run", tmp_path / "journal.json", payload)
+    assert payload["phase"] == "released"
 
 
 class _UnstartableEngine:
@@ -273,6 +350,46 @@ class _UnstartableEngine:
 
     def run(self, *_args, **_kwargs):
         raise podman.VerificationFailure("engine_unavailable", "podman is not installed")
+
+
+@pytest.mark.parametrize("storage_remains", [True, False])
+def test_cleanup_unshares_with_the_private_engine_before_removing_config(tmp_path, monkeypatch, storage_remains):
+    engine = podman.Engine(tmp_path / "run")
+    engine.prepare()
+    rmtree = podman.shutil.rmtree
+    payload = [engine.storage, engine.run_root / "workspace", engine.run_root / "scratch-verifier",
+               engine.run_root / "data-0"]
+    for path in payload[1:]:
+        path.mkdir()
+
+    def ordinary_rmtree(path, **kwargs):
+        if path not in payload or (path == engine.storage and not storage_remains):
+            rmtree(path, **kwargs)
+
+    def unshare(argv, *, env, **kwargs):
+        assert argv == engine.prefix + ["unshare", "/usr/bin/rm", "-rf", "--", *map(str, payload)]
+        assert env == engine.env()
+        assert (engine.config / "storage.conf").is_file()
+        assert engine.runroot.is_dir()
+        assert engine.storage.exists() is storage_remains
+        engine.storage.mkdir(exist_ok=True)
+        for path in payload:
+            rmtree(path)
+
+    monkeypatch.setattr(podman.shutil, "rmtree", ordinary_rmtree)
+    monkeypatch.setattr(podman.subprocess, "run", unshare)
+    assert podman.remove_tree(engine.run_root)
+    assert not engine.run_root.exists()
+
+
+def test_cleanup_does_not_open_a_symlinked_store(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    engine = podman.Engine(tmp_path / "run")
+    engine.run_root.mkdir()
+    engine.storage.symlink_to(outside, target_is_directory=True)
+    assert not podman.remove_tree(engine.run_root)
+    assert outside.is_dir()
 
 
 def test_cleanup_removes_the_tree_only_when_nothing_was_allocated(tmp_path):

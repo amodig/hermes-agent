@@ -11,6 +11,8 @@ outside the (now-dead) group with SIGKILL afterwards.
 
 import os
 import signal
+import subprocess
+import sys
 import textwrap
 import time
 from types import SimpleNamespace
@@ -18,8 +20,6 @@ from types import SimpleNamespace
 import pytest
 
 pytestmark = pytest.mark.platforms("linux")
-
-import sys as _sys
 
 from tools.environments.local import LocalEnvironment
 
@@ -72,9 +72,7 @@ def test_timeout_kill_reaps_setsid_grandchild(tmp_path):
 
     env = LocalEnvironment(cwd=str(tmp_path))
     try:
-        import sys as _sys
-
-        cmd = f"{_sys.executable} -c {_sh_quote(script)} {_sh_quote(str(pid_file))}"
+        cmd = f"{sys.executable} -c {_sh_quote(script)} {_sh_quote(str(pid_file))}"
         result = env.execute(cmd, timeout=3)
 
         # The command must have hit the timeout/kill path.
@@ -156,7 +154,8 @@ def test_kill_process_never_killpgs_the_callers_own_group(monkeypatch):
     """A spawner that skipped ``setsid`` leaves the child in OUR process group (the Darwin
     gateway's posix_spawn shim, #107029): ``killpg`` there would SIGKILL the gateway itself.
     Teardown must go by PID and never signal the group."""
-    pytest.importorskip("psutil")
+    psutil = pytest.importorskip("psutil")
+    monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(children=lambda **kwargs: []))
 
     env = object.__new__(LocalEnvironment)
     killed = []
@@ -216,7 +215,7 @@ def test_kill_process_stops_the_scope_it_owns(tmp_path, monkeypatch):
             """
         ).strip()
         command = (
-            f"{_sys.executable} -c {_sh_quote(script)} {_sh_quote(str(pid_file))} "
+            f"{sys.executable} -c {_sh_quote(script)} {_sh_quote(str(pid_file))} "
             ">/dev/null 2>&1 & echo started"
         )
         env = LocalEnvironment(cwd=str(tmp_path))
@@ -252,3 +251,171 @@ def test_kill_process_stops_the_scope_it_owns(tmp_path, monkeypatch):
                 env.cleanup()
             except Exception:
                 pass
+
+
+class TestReapUntrackedGroupGuard:
+    """ProcessRegistry._reap_untracked terminates through _terminate_host_pid,
+    which revalidates the kernel start time captured at spawn before signalling.
+    pgid == pid only proves group leadership, not identity: a reaped child can
+    be recycled onto an unrelated process that leads its own group, and the old
+    raw killpg arm would have tree-killed the stranger."""
+
+    def test_termination_delegates_with_recorded_identity(self, monkeypatch):
+        """The shared terminate path receives the pid AND the start time
+        recorded at spawn; no group primitive is consulted or signalled."""
+        from unittest.mock import MagicMock
+
+        from tools.process_registry import ProcessRegistry
+
+        reg = ProcessRegistry()
+        proc = MagicMock()
+        proc.pid = 999
+        session = SimpleNamespace(systemd_unit="", _owned_pgid=None, host_start_time=4242)
+        calls, forbidden = [], []
+        monkeypatch.setattr(
+            ProcessRegistry, "_terminate_host_pid",
+            classmethod(
+                lambda cls, pid, expected_start=None: calls.append((pid, expected_start))))
+        monkeypatch.setattr(os, "getpgid", lambda pid: forbidden.append(("getpgid", pid)))
+        monkeypatch.setattr(os, "killpg", lambda pgid, sig: forbidden.append(("killpg", pgid)))
+
+        reg._reap_untracked(session, proc)
+
+        assert calls == [(999, 4242)]
+        assert forbidden == []
+
+    def test_group_leader_child_is_reaped(self, monkeypatch):
+        """Control: a real start_new_session child whose recorded start time
+        still matches is terminated."""
+        from tools.process_registry import ProcessRegistry
+
+        monkeypatch.setattr(ProcessRegistry, "_daemon_term_grace_seconds",
+                            staticmethod(lambda: 0.5))
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True)
+        try:
+            real_start = ProcessRegistry._safe_host_start_time(proc.pid)
+            assert real_start is not None, "no /proc start time on this platform?"
+            session = SimpleNamespace(systemd_unit="", _owned_pgid=None, host_start_time=real_start)
+
+            ProcessRegistry()._reap_untracked(session, proc)
+
+            assert proc.poll() is not None, "matching-identity child must be reaped"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+    def test_same_pid_new_start_time_group_leader_survives(self, monkeypatch):
+        """Regression: a group leader whose recorded start time does not match
+        (the recycled-PID shape: same numeric pid, different process) must NOT
+        be signalled, even though getpgid(pid) == pid authorized the old arm."""
+        from tools.process_registry import ProcessRegistry
+
+        monkeypatch.setattr(ProcessRegistry, "_daemon_term_grace_seconds",
+                            staticmethod(lambda: 0.5))
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True)
+        try:
+            real_start = ProcessRegistry._safe_host_start_time(proc.pid)
+            assert real_start is not None, "no /proc start time on this platform?"
+            assert os.getpgid(proc.pid) == proc.pid  # leads its group: old arm fired here
+            session = SimpleNamespace(systemd_unit="", _owned_pgid=None, host_start_time=real_start + 1)
+            # A stub Popen keeps the wait tail from parking 5s on the still-live child.
+            stub = SimpleNamespace(pid=proc.pid, wait=lambda timeout=None: None)
+
+            ProcessRegistry()._reap_untracked(session, stub)
+
+            assert not _wait_for_pid_exit(proc.pid, timeout=0.5)
+            assert proc.poll() is None
+        finally:
+            proc.kill()
+            proc.wait()
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_top_level_long_lived_process_requires_its_worker_scope(monkeypatch, tmp_path, available):
+    from unittest.mock import Mock
+
+    from tools import process_registry as registry
+    from tools.environments import local
+
+    env = object.__new__(LocalEnvironment)
+    env.env, env.cwd = {}, str(tmp_path)
+    spawn = Mock(return_value=SimpleNamespace(pid=12345))
+    monkeypatch.setattr("hermes_cli.process_identity.spawn_owned", spawn)
+    monkeypatch.setattr("gateway.status.get_process_start_time", lambda pid: 4242)
+    monkeypatch.setattr(local, "_make_run_env", dict)
+    monkeypatch.setattr(registry, "_is_supervised_gateway_process", lambda: True)
+    admit = Mock()
+    monkeypatch.setattr(registry, "require_autonomous_boundary", admit)
+    monkeypatch.setattr(registry, "_systemd_run_user_scope_available", lambda: available)
+    monkeypatch.setattr(local.shutil, "which", lambda name: "/fixture/systemd-run")
+    monkeypatch.setattr(registry, "_worker_memory_max_bytes", lambda: 64 << 20)
+    monkeypatch.setattr(registry, "systemd_user_bus_env", lambda env: {**env, "DBUS_SESSION_BUS_ADDRESS": "fixture"})
+
+    if not available:
+        with pytest.raises(registry.AutonomousResourceUnavailable):
+            env._spawn_long_lived(["fixture-service"], {})
+        spawn.assert_not_called()
+    else:
+        proc = env._spawn_long_lived(["fixture-service"], {})
+        argv = spawn.call_args.args[0]
+        assert "--slice=autonomous-workers.slice" in argv
+        assert argv[-2:] == ["--", "fixture-service"]
+        assert proc._hermes_scope_unit == argv[argv.index("--unit") + 1] + ".scope"
+        assert spawn.call_args.kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"] == "fixture"
+    admit.assert_called_once_with()
+
+
+def test_yield_to_background_keeps_the_foreground_scope(monkeypatch, tmp_path):
+    from tools.process_registry import ProcessRegistry
+
+    registry = ProcessRegistry()
+    monkeypatch.setattr(registry, "_track_started", lambda *args: None)
+    monkeypatch.setattr(registry, "_safe_host_start_time", lambda pid: 4242)
+    proc = SimpleNamespace(pid=12345, _hermes_scope_unit="hermes-worker-fixture.scope")
+    session = registry.adopt_local(proc, command="fixture", cwd=str(tmp_path))
+    assert session.systemd_unit == proc._hermes_scope_unit
+
+
+def test_hard_exit_signals_the_scope_without_waiting_on_systemd(monkeypatch):
+    from unittest.mock import Mock
+
+    from tools import process_registry as registry
+    from tools.environments import local
+
+    spawn = Mock()
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(registry, "_stop_systemd_unit", lambda *args: pytest.fail("blocking scope stop"))
+    monkeypatch.setattr(registry, "systemd_user_bus_env", lambda: {})
+    monkeypatch.setattr(local.shutil, "which", lambda name: "/fixture/systemctl")
+    monkeypatch.setattr(os, "getpgrp", lambda: 10)
+    killpg = Mock()
+    monkeypatch.setattr(os, "killpg", killpg)
+    proc = SimpleNamespace(pid=20, _hermes_pgid=20, _hermes_scope_unit="hermes-worker-fixture.scope", kill=Mock())
+
+    object.__new__(LocalEnvironment)._force_kill_process(proc)
+
+    assert spawn.call_args.args[0] == ["/fixture/systemctl", "--user", "kill", "--signal=SIGKILL", proc._hermes_scope_unit]
+    spawn.return_value.wait.assert_not_called()
+    spawn.return_value.communicate.assert_not_called()
+    killpg.assert_called_once_with(proc.pid, signal.SIGKILL)  # windows-footgun: ok — entire module is Linux-only
+
+
+@pytest.mark.parametrize("method", ["_kill_process", "_force_kill_process"])
+def test_recycled_leaders_tree_is_never_signalled(monkeypatch, method):
+    from unittest.mock import Mock
+
+    psutil = pytest.importorskip("psutil")
+    monkeypatch.setattr("gateway.status.get_process_start_time", lambda pid: 100000)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "killpg", lambda *args: pytest.fail("recycled group signalled"))
+    probe = Mock()
+    monkeypatch.setattr(psutil, "Process", probe)
+    proc = SimpleNamespace(pid=12345, _hermes_pgid=12345, _hermes_pgid_start=4242, kill=Mock())
+    getattr(object.__new__(LocalEnvironment), method)(proc)
+    probe.assert_not_called()
+    proc.kill.assert_not_called()

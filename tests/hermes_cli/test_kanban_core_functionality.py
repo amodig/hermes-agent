@@ -21,8 +21,6 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_db_workspace as kbw
-import dataclasses
 
 
 # ---------------------------------------------------------------------------
@@ -675,56 +673,16 @@ def test_pid_alive_detects_zombie(kanban_home):
 
 
 
-def test_default_spawn_does_not_auto_load_any_skill(kanban_home, monkeypatch):
-    """The dispatcher no longer auto-loads a bundled kanban skill.
+def test_worker_policy_does_not_auto_load_any_skill(kanban_home):
+    import json
+    from tests.hermes_cli.test_kanban_worker_spawn_toolsets import claimed_policy
 
-    The kanban lifecycle (formerly the kanban-worker/kanban-orchestrator
-    skills) is now injected into every worker's system prompt via
-    KANBAN_GUIDANCE, so _default_spawn must NOT append a `--skills` flag
-    when the task carries no per-task skills.
-
-    We intercept Popen to capture the argv without actually spawning a
-    hermes subprocess (which would hang trying to call an LLM).
-    """
-    captured = {}
-
-    class FakeProc:
-        def __init__(self):
-            self.pid = 99999
-
-    def fake_popen(cmd, **kwargs):
-        captured["cmd"] = cmd
-        captured["env"] = kwargs.get("env", {})
-        return FakeProc()
-
-    monkeypatch.setattr("subprocess.Popen", fake_popen)
-
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title="skill-loading test",
-                             assignee="some-profile")
-        # A granted worker always has a run; the launch contract refuses to place a
-        # task without one.
-        task = dataclasses.replace(kb.get_task(conn, tid), current_run_id=1)
-        workspace = kbw.resolve_workspace(task)
-        pid = kbd._default_spawn(task, str(workspace))
-        assert pid == 99999
-    finally:
-        conn.close()
-
-    cmd = captured["cmd"]
-    assert "--skills" not in cmd, (
-        f"spawn argv should not auto-load any skill: {cmd}"
-    )
-    assert "--accept-hooks" in cmd, f"spawn argv missing --accept-hooks: {cmd}"
-    assert cmd.index("--accept-hooks") < cmd.index("chat"), (
-        f"--accept-hooks must come before 'chat' in argv: {cmd}"
-    )
-    # Assignee + task env are still present
-    assert "some-profile" in cmd
-    env = captured["env"]
-    assert env.get("HERMES_KANBAN_TASK") == tid
-    assert env.get("HERMES_PROFILE") == "some-profile"
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="skill-loading test", assignee="default",
+                             workspace_kind="dir", workspace_path=str(kanban_home))
+        task = kb.claim_task(conn, tid)
+        context = json.loads(claimed_policy(conn, task, kanban_home).kanban_json)
+    assert (context["skills"], context["task_id"], context["profile"]) == ([], tid, "default")
 
 
 # ---------------------------------------------------------------------------
@@ -1383,7 +1341,7 @@ def _drive_gateway_ticks(
     default_pending = [f"default/{tid}" for tid, _reason in (results[0].respawn_guarded or [])]
 
     class _FakeDispatcher:
-        def __init__(self, kb, settings, should_stop=None, grant_guard=None):  # noqa: D107 - test double
+        def __init__(self, kb, settings, should_stop=None, grant_guard=None, handoff=None):  # noqa: D107 - test double
             pass
 
         def tick_once(self):
@@ -1589,6 +1547,7 @@ def test_dead_worker_reap_reads_the_log_of_the_dispatching_board(kanban_home):
     from hermes_cli import kanban_db_dispatch as kbd
     assert kb.get_current_board() == "default"
     board = "other-board"
+    kb.create_board(board)  # explicit creation; connect() must not create boards (#43243)
     conn = kbc.connect(board=board)
     try:
         tid = kb.create_task(conn, title="handoff", assignee="worker")
