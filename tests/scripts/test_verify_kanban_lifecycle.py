@@ -215,7 +215,8 @@ def test_native_witness_requires_literal_values_and_selected_identity(tmp_path):
                   grant_pipe=[16, 345], policy_plugin=guard)
     raw = dict(kernel=kernel, runtime_identity=identity, launched_before_claim=False, same_gateway=True,
                post_stop_same_gateway=True, model_http_requests=0, grant_write_attempts=0,
-               worker_scope_removed=True, gateway_collected=True, no_tool_calls=True, no_model_requests=True)
+               worker_scope_removed=True, gateway_collected=True, no_tool_calls=True, no_model_requests=True,
+               pre_stop_clean=True, stop_boundary="canonical")
 
     def error(raw, selected, root):
         return verify_kanban_lifecycle._native_evidence_error(raw, selected, root, guard)
@@ -223,9 +224,11 @@ def test_native_witness_requires_literal_values_and_selected_identity(tmp_path):
     assert error(raw, selected, tmp_path) is None
     assert error(raw | {"kernel": kernel | {"policy_plugin": guard | {"module_sha256": "old"}}}, selected, tmp_path)
     for key in ("same_gateway", "post_stop_same_gateway", "worker_scope_removed", "gateway_collected",
-                "no_tool_calls", "no_model_requests"):
+                "no_tool_calls", "no_model_requests", "pre_stop_clean"):
         assert error(raw | {key: False}, selected, tmp_path)
         assert error(raw | {key: 1}, selected, tmp_path)
+    for boundary in ("canonical ", "duplicate", "foreign", True, None):
+        assert error(raw | {"stop_boundary": boundary}, selected, tmp_path)
     for key in ("model_http_requests", "grant_write_attempts"):
         for bad in (False, None, 1, "0"):
             assert error(raw | {key: bad}, selected, tmp_path)
@@ -235,6 +238,53 @@ def test_native_witness_requires_literal_values_and_selected_identity(tmp_path):
         assert error(raw, selected | {key: "different"}, tmp_path)
     assert error(raw | {"kernel": kernel | {"executor_pid": 43}}, selected, tmp_path)
     assert error(raw | {"kernel": kernel | {"run_id": 4}}, selected, tmp_path)
+
+
+def test_native_stop_transcript_requires_clean_pre_stop_and_canonical_boundary():
+    from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE, FAILED_TURN_DISPLAY_KIND
+    from tests.gateway.fixtures import kanban_native_proof as native
+
+    reservation = dict(admission_id="admission", session_id="session", generation=7, epoch=3)
+    settled = ("admission", "session", 7, 3, "terminal", "interrupted")
+    canonical = ("assistant", AUTOMATION_INTERRUPTED_NOTICE, None, None, None, FAILED_TURN_DISPLAY_KIND)
+
+    def store(messages=(), admission=settled):
+        import sqlite3
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE session_admissions (admission_id TEXT, target_session_id TEXT, generation INTEGER, "
+                   "owner_epoch INTEGER, status TEXT, outcome TEXT)")
+        db.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, "
+                   "tool_calls TEXT, tool_call_id TEXT, tool_name TEXT, display_kind TEXT)")
+        db.execute("INSERT INTO session_admissions VALUES (?,?,?,?,?,?)", admission)
+        for row in messages:
+            db.execute("INSERT INTO messages (session_id,role,content,tool_calls,tool_call_id,tool_name,display_kind) "
+                       "VALUES ('session',?,?,?,?,?,?)", row)
+        return db
+
+    native.require_clean_transcript(store([("user", "do the card", None, None, None, None)]), "session")
+    for row in (("assistant", "foreign reply", None, None, None, None),
+                ("tool", "{}", None, "call", "kanban_complete", None)):
+        with pytest.raises(RuntimeError, match="before Stop"):
+            native.require_clean_transcript(store([row]), "session")
+
+    assert native.require_stop_boundary(store([canonical]), reservation) == "canonical"
+    assert native.require_stop_boundary(store(), reservation) == "none"
+    assert native.require_stop_boundary(store([("user", "do the card", None, None, None, None),
+                                               canonical]), reservation) == "canonical"
+    for messages in ([canonical, canonical],
+                     [("assistant", AUTOMATION_INTERRUPTED_NOTICE, None, None, None, "reply")],
+                     [("assistant", "foreign reply", None, None, None, FAILED_TURN_DISPLAY_KIND)],
+                     [("assistant", AUTOMATION_INTERRUPTED_NOTICE, None, None, None, None)],
+                     [("assistant", AUTOMATION_INTERRUPTED_NOTICE, "[]", None, None, FAILED_TURN_DISPLAY_KIND)],
+                     [("assistant", AUTOMATION_INTERRUPTED_NOTICE, None, None, "kanban_complete",
+                       FAILED_TURN_DISPLAY_KIND)],
+                     [("tool", "{}", None, "call", "kanban_complete", None)]):
+        with pytest.raises(RuntimeError, match="confirmed interruption boundary"):
+            native.require_stop_boundary(store(messages), reservation)
+    for admission in (settled[:2] + (8,) + settled[3:], settled[:4] + ("unknown", "interrupted"),
+                      settled[:5] + ("cancelled",)):
+        with pytest.raises(RuntimeError, match="exact generation"):
+            native.require_stop_boundary(store([canonical], admission), reservation)
 
 
 @pytest.mark.platforms("linux")

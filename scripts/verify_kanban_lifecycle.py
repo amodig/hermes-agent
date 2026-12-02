@@ -282,8 +282,10 @@ print(selected.resolve())
 def _native_evidence_error(raw, selected, root, guard):
     if not isinstance(raw, dict) or raw.get("launched_before_claim") is not False or any(
         raw.get(key) is not True for key in ("same_gateway", "post_stop_same_gateway", "no_tool_calls",
-                                             "no_model_requests", "worker_scope_removed", "gateway_collected")
-    ) or any(type(raw.get(key)) is not int or raw[key] != 0 for key in ("grant_write_attempts", "model_http_requests")):
+                                             "no_model_requests", "worker_scope_removed", "gateway_collected",
+                                             "pre_stop_clean")
+    ) or raw.get("stop_boundary") not in ("canonical", "none") or any(
+        type(raw.get(key)) is not int or raw[key] != 0 for key in ("grant_write_attempts", "model_http_requests")):
         return "missing native claim, cancellation or cleanup observations"
     kernel, identity = raw.get("kernel"), raw.get("runtime_identity")
     if not isinstance(kernel, dict) or not isinstance(identity, dict):
@@ -494,7 +496,8 @@ def _dispatcher_materialization_check(
                 diagnostics.append(error)
             else:
                 for key in ("kernel", "same_gateway", "post_stop_same_gateway", "no_tool_calls", "no_model_requests",
-                            "worker_scope_removed", "gateway_collected", "grant_write_attempts", "model_http_requests"):
+                            "worker_scope_removed", "gateway_collected", "grant_write_attempts", "model_http_requests",
+                            "pre_stop_clean", "stop_boundary"):
                     evidence[key] = raw_evidence[key]
                 _committed_interpreter(runtime_root, python)
                 evidence["installed_interpreter"] = python

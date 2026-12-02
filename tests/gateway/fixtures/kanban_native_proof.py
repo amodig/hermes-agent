@@ -96,6 +96,18 @@ class NativePeer(BaseHTTPRequestHandler):
             self.server.requests.append(1)
         super().handle_one_request()
 
+    def parse_request(self):
+        parsed = super().parse_request()
+        if parsed:
+            category = {
+                ("GET", "/v1/models"): "catalog",
+                ("POST", "/v1/chat/completions"): "completion",
+                ("POST", "/v1/responses"): "responses",
+            }.get((self.command, self.path.partition("?")[0]), "other")
+            counts = self.server.__dict__.setdefault("request_categories", {})
+            counts[category] = counts.get(category, 0) + 1
+        return parsed
+
     def log_message(self, *args):
         pass
 
@@ -367,9 +379,12 @@ def reserved(home, gateway_pid, active, prepared, reservation, desc, *, guard):
             and all(desc['runtime_identity'][k] == row['identity'][k]
                     for k in ('protocol', 'code_sha', 'fingerprint', 'module_root', 'version')),
             'kernel witness does not match the reserved claim and gateway')
+    import sqlite3
+    with sqlite3.connect(f'file:{Path(reservation["profile_id"]) / "state.db"}?mode=ro', uri=True) as transcript:
+        require_clean_transcript(transcript, reservation['session_id'])
     return dict(current, attempt_id=prepared['attempt_id'], execution_id=reservation['execution_id'],
                 gateway_start_time=desc['runtime_identity']['start_time'], instance_id=desc['instance_id'],
-                grant_pipe=row['grant_pipe'], policy_plugin=row['policy_plugin'])
+                grant_pipe=row['grant_pipe'], policy_plugin=row['policy_plugin'], pre_stop_clean=True)
 
 
 def require_same_gateway(kernel, desc, gateways, birth):
@@ -378,6 +393,33 @@ def require_same_gateway(kernel, desc, gateways, birth):
     require(gateways == [owner] and desc['state'] == 'ready' and desc['pid'] == identity['pid'] == owner['main_pid']
             and birth == identity['start_time'] == kernel['gateway_start_time']
             and desc['instance_id'] == kernel['instance_id'], 'post-Stop control belongs to a different gateway')
+
+
+def require_clean_transcript(store, session_id):
+    """Before Stop the turn has no reply or tool row: the executor never ran."""
+    require(store.execute(
+        "SELECT 1 FROM messages WHERE session_id=? AND role IN ('assistant','tool') LIMIT 1",
+        (session_id,)).fetchone() is None, 'assistant or tool activity before Stop')
+
+
+def require_stop_boundary(store, reservation):
+    """The owner's Stop settles this admission generation as interrupted and leaves at most the one
+    canonical boundary row. Returns 'canonical' or 'none' (a supported path with no assistant/tool row)."""
+    from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE, FAILED_TURN_DISPLAY_KIND
+    expected = (reservation['admission_id'], reservation['session_id'], reservation['generation'],
+                reservation['epoch'], 'terminal', 'interrupted')
+    settled = store.execute(
+        "SELECT admission_id,target_session_id,generation,owner_epoch,status,outcome "
+        "FROM session_admissions WHERE admission_id=?", (reservation['admission_id'],)).fetchone()
+    require(tuple(settled or ()) == expected, 'Stop did not settle this exact generation as interrupted')
+    rows = [tuple(row) for row in store.execute(
+        "SELECT role,content,tool_calls,tool_call_id,tool_name,display_kind FROM messages "
+        "WHERE session_id=? AND role IN ('assistant','tool') ORDER BY id", (reservation['session_id'],))]
+    if not rows:
+        return 'none'
+    require(rows == [('assistant', AUTOMATION_INTERRUPTED_NOTICE, None, None, None, FAILED_TURN_DISPLAY_KIND)],
+            'stopped turn did not end on the confirmed interruption boundary')
+    return 'canonical'
 
 
 def collected(home, store, reservation, kernel):
@@ -389,11 +431,11 @@ def collected(home, store, reservation, kernel):
     wait_until(lambda: not scope.exists() and listed_units() == [UNIT], timeout=20, interval=.2, what='worker scope collection')
     require_same_gateway(kernel, control(home, 'identify'), check_autonomous_boundary(pid=None)['gateways'],
                          process_start_time(kernel['gateway']['main_pid']))
-    require(not (home / 'hook-effect').exists() and not store.execute(
-        "SELECT 1 FROM messages WHERE session_id=? AND role IN ('assistant','tool') LIMIT 1",
-        (reservation['session_id'],)).fetchone(), 'unexpected model or tool activity')
+    require(kernel.get('pre_stop_clean') is True, 'pre-Stop transcript was not proven clean')
+    require(not (home / 'hook-effect').exists(), 'unexpected tool activity after Stop')
+    stop_boundary = require_stop_boundary(store, reservation)
     return dict(kernel=kernel, placement='native-cgroup-v2', same_gateway=True, post_stop_same_gateway=True,
-                no_tool_calls=True, worker_scope_removed=True)
+                no_tool_calls=True, worker_scope_removed=True, pre_stop_clean=True, stop_boundary=stop_boundary)
 
 
 def expose_drivers():
