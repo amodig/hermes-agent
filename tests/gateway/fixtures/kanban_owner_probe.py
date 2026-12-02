@@ -220,7 +220,11 @@ def pregrant_stop(home, owner, desc, board, store, active, prepared, reserved, p
     events = dict((k, json.loads(p or '{}')) for k, p in board.execute(
         'SELECT kind,payload FROM task_events WHERE run_id=?', (active.current_run_id,)))
     assert (home / 'activation-refusal').read_text() == 'managed_worker_stopped'
-    assert not {'worker_bound', 'worker_result'}.intersection(events) and not peer.requests
+    unexpected = {'worker_bound', 'worker_result'}.intersection(events)
+    assert not unexpected and not peer.requests, (
+        f"pre-grant cancellation: forbidden_events={sorted(unexpected)}, peer_requests={len(peer.requests)}"
+        f", parsed_categories={getattr(peer, 'request_categories', {})}"
+    )
     assert store.execute('SELECT execution_id,status FROM worker_executions').fetchall() == [
         (reserved['execution_id'], 'terminal')]
     receipt.update(runtime_identity=prepared['runtime_identity'],
@@ -332,6 +336,7 @@ def main(*, native=None):
             section = {'protocol': 1, 'image_store': None, 'workspaces': [
                 {'path': str(workspace), 'inspect': True, 'extra_source_paths': [], 'recipes': {}}]}
             native.stage_policy(owner)
+            cfg['model']['context_length'] = 32768  # The fixture has no remote model catalog.
             cfg['plugins'] = {'enabled': ['cto-consequence-guard']}
         else:
             from tests.hermes_cli.test_worker_execution import _policy_section, _stage_plugin
