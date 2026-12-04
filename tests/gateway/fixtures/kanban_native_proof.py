@@ -151,11 +151,92 @@ def armed_guest():
     subprocess.run(['/usr/bin/systemd-detect-virt', '--vm', '--quiet'], check=True, timeout=5, env={'PATH': os.defpath})
 
 
+def maintenance_binding(root):
+    """Bind the witness to this boot and the same fleet hold across the restart."""
+    import pwd
+
+    uid = os.getuid()
+    fleet = Path(pwd.getpwuid(uid).pw_dir) / '.hermes'
+    require(uid != 0 and fleet.resolve(strict=True) == fleet and root == fleet / 'hermes-agent',
+            'maintenance qualification requires the canonical user installation')
+    stop = (fleet / 'ESTOP').lstat()
+    require(stat.S_ISREG(stop.st_mode) and stop.st_uid == uid and not stop.st_mode & 0o022,
+            'maintenance qualification requires a private fleet ESTOP file')
+    return {'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+            'estop': [stop.st_dev, stop.st_ino, stop.st_ctime_ns]}
+
+
+def armed_maintenance(root):
+    binding = maintenance_binding(root)
+    marker = Path('/run/hermes-kanban-maintenance-proof')
+    info = marker.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+            'missing root-owned maintenance qualification authorization')
+    require(marker.read_text().splitlines() == [binding['boot_id'], str(os.getuid()), str(root)],
+            'maintenance authorization does not name this boot, user and installation')
+    return binding
+
+
+def require_proof_network(pid='self'):
+    namespace = os.environ.get('HERMES_PROOF_NETNS')
+    if namespace:
+        require(os.readlink(f'/proc/{pid}/ns/net') == namespace,
+                'proof process does not share the observed offline network namespace')
+
+
+@contextmanager
+def watch_offline(root):
+    import fcntl
+    import struct
+    import socket
+
+    # Subscribe before checking link state. Any link change or overflow makes
+    # the proof unusable, even if the interface is down again by teardown.
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE) as events:
+        events.bind((0, 1))  # RTMGRP_LINK
+        binding = armed_maintenance(root)
+        names = {name for _, name in socket.if_nameindex()}
+        require('lo' in names, 'maintenance qualification cannot enumerate the offline network')
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as links:
+            for name in names - {'lo'}:
+                # SIOCGIFFLAGS reads ifreq flags in the caller's network namespace.
+                data = fcntl.ioctl(links, 0x8913, struct.pack('256s', os.fsencode(name)))
+                require(not struct.unpack_from('H', data, 16)[0] & 1,
+                        'maintenance qualification requires all non-loopback interfaces down')
+        def finish():
+            if armed_maintenance(root) != binding:
+                raise RuntimeError('maintenance boot or fleet ESTOP changed during native qualification')
+            try:
+                events.recv(1, socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                return binding
+            raise RuntimeError('network link changed during maintenance qualification')
+
+        yield finish
+
+
 def listed_units():
     result = subprocess.run(['/usr/bin/systemctl', '--user', 'list-units', '--all', '--plain', '--no-legend',
                              'hermes-gateway*.service', 'hermes-worker-*.scope'],
                             capture_output=True, text=True, check=True, timeout=10)
-    return [line.split()[0] for line in result.stdout.splitlines() if line.strip()]
+    units = []
+    for line in filter(str.strip, result.stdout.splitlines()):
+        unit, *state = line.split()
+        if (os.environ.get('HERMES_PROOF_NETNS')
+                and unit in {'hermes-gateway.service', 'hermes-gateway-cto.service'}
+                and state[:3] == ['loaded', 'inactive', 'dead']):
+            details = subprocess.run(
+                ['/usr/bin/systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'SubState',
+                 '-p', 'MainPID', '-p', 'ControlPID', '-p', 'ControlGroup', unit],
+                capture_output=True, text=True, check=True, timeout=10,
+            )
+            fields = dict(line.split('=', 1) for line in details.stdout.splitlines())
+            if not fields.pop('ControlGroup', '') and fields == {
+                'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': '0', 'ControlPID': '0',
+            }:
+                continue
+        units.append(unit)
+    return units
 
 
 def exclusive(*, inside=False):
@@ -167,6 +248,9 @@ def exclusive(*, inside=False):
             'gateway or worker cgroup already occupied')
     tree = resources.CGROUP_ROOT / report['manager'].lstrip('/')
     require(not any(tree.rglob('hermes-worker-*.scope')), 'worker scope has not been collected')
+    if os.environ.get('HERMES_PROOF_NETNS'):
+        require(not any(tree.rglob('hermes-gateway.service'))
+                and not any(tree.rglob('hermes-gateway-cto.service')), 'production gateway cgroup has not been collected')
     if inside:
         require(report['gateways'][0]['main_pid'] == os.getpid(), 'observer is not the gateway MainPID')
     return report
@@ -181,6 +265,7 @@ def placement(pid, gateway_pid, task_id, run_id):
             and report['worker_cgroup'] == scope and report['worker_pid'] == pid,
             'foreign gateway, worker PID or task/run scope')
     for group, member in ((gateway['cgroup'], gateway_pid), (scope, pid)):
+        require_proof_network(member)
         require(resources.process_cgroup(resources.PROC_ROOT, member) == group
                 and str(member) in (resources.CGROUP_ROOT / group.lstrip('/') / 'cgroup.procs').read_text().split(),
                 'PID is not a kernel member of the claimed cgroup')
@@ -197,6 +282,7 @@ def gateway():
     threading.Thread(target=exit_on_eof, daemon=True).start()
     root = Path.cwd()
     home = Path(os.environ['HERMES_HOME'])
+    require_proof_network()
     private_startup(root, home)
     exclusive(inside=True)
     from gateway import session_kanban_dispatch as handoff
@@ -307,6 +393,8 @@ def service_python(env):
     # Forward neither the manager environment nor the operator's shell to the gateway.
     keys = ('HOME', 'PATH', 'TMPDIR', 'PYTHONPATH', 'PYTHONDONTWRITEBYTECODE', 'HERMES_HOME', 'HERMES_KANBAN_HOME',
             'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS')
+    if 'HERMES_PROOF_NETNS' in env:
+        keys += ('HERMES_PROOF_NETNS',)
     return ['/usr/bin/env', '-i', *(f'{k}={env[k]}' for k in keys), 'HERMES_DISABLE_LAZY_INSTALLS=1', sys.executable, '-I', '-B']
 
 
@@ -445,8 +533,14 @@ def expose_drivers():
     sys.modules['tests'] = tests
 
 
-def run(policy_root):
-    armed_guest()
+def run(policy_root, maintenance=False):
+    if maintenance:
+        require(bool(os.environ.get('HERMES_PROOF_NETNS')), 'missing maintenance network namespace')
+        require_proof_network()
+        armed_maintenance(Path.cwd())
+    else:
+        armed_guest()
+    exclusive()
     no_ambient_inputs(Path.cwd())
     private_interpreter(Path.cwd())
     source = Path(policy_root) / 'plugins/consequence_guard'

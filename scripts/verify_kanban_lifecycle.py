@@ -7,8 +7,9 @@ The ordered canonical and upgrade suites run in every source or installed
 context.  Installed runs execute the same fixtures against an explicitly
 selected runtime root. Source materialization additionally requires the Linux
 gateway fixture: its cgroup placement is synthetic, not installed evidence.
-Installed materialization requires explicit --native-dispatcher in an armed,
-exclusive disposable VM, using its own selected PM interpreter and live user bus.
+Installed materialization requires explicit native proof in an exclusive user
+manager: either an offline disposable VM or a separately authorized offline
+maintenance window on the installed host.
 Active verification is read-only and requires a later control-plane probe.
 Timeout receipts retain bounded partial stdout/stderr from source materialization.
 
@@ -25,6 +26,14 @@ for another install or combine it with an active production-manager result.
 The selected runtime must have no project .env and the guest no /etc/hermes managed
 layer. The proof freezes the policy owner's declared files; either policy tree changing
 invalidates the result.
+
+For same-install maintenance use --maintenance-dispatcher instead. Root must
+authorize the current boot, UID and canonical runtime root (one line each) in
+/run/hermes-kanban-maintenance-proof, with the fleet ESTOP held, the production
+gateway drained and stopped, all non-loopback interfaces down, and no worker
+scopes. This verifier never stops or starts the production gateway. Keep the
+same ESTOP through pre-apply; only this maintenance receipt can attest this
+installation. The project .env and /etc/hermes absence checks also apply here.
 Installed identity is read without booting the CLI. Native qualification refuses
 pending recovery and unknown identity; it never completes an update to earn a pass.
 If the independent observer cannot confirm collection, the receipt names the retained
@@ -253,7 +262,7 @@ def _native_manager_env() -> dict:
     return {"XDG_RUNTIME_DIR": str(runtime), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}"}
 
 
-def _committed_interpreter(root: Path, python: str) -> None:
+def _committed_interpreter(root: Path, python: str, maintenance: bool = False) -> None:
     # Query only PM's read-only selection in the invoking data root. A venv's
     # binary may be a symlink to the same executable as every other generation.
     code = """import runpy, sys
@@ -271,6 +280,8 @@ if (not selected or not pm.site_packages(selected).is_dir()
 print(selected.resolve())
 """
     env = {k: os.environ[k] for k in ("HOME", "HERMES_HOME") if k in os.environ}
+    if maintenance:
+        env = {"HOME": str(root.parent.parent), "HERMES_HOME": str(root.parent)}
     result = subprocess.run([python, "-I", "-S", "-B", "-c", code, str(NATIVE_DRIVER)], cwd=root,
                             env=env | {"PATH": os.defpath, "HERMES_DISABLE_LAZY_INSTALLS": "1"},
                             capture_output=True, text=True, timeout=15)
@@ -358,6 +369,21 @@ def _native_controller(command, runtime, env, proof_root, cleanup):
             raise RuntimeError(f"native collection unproven; private evidence retained at {proof_root}: {exc}") from exc
 
 
+def recheck_maintenance(root: Path, policy: Path, evidence: dict) -> dict:
+    """Revalidate the witness without booting the CLI or changing the install."""
+    driver = runpy.run_path(str(NATIVE_DRIVER))
+    driver["no_ambient_inputs"](root)
+    _committed_interpreter(root, sys.executable, True)
+    identity = _probe_identity(root, sys.executable, layer="installed")
+    plugin = policy / "plugins/consequence_guard"
+    guard = {"id": "cto-consequence-guard",
+             "module_sha256": sha256((plugin / "__init__.py").read_bytes()).hexdigest(),
+             "manifest_sha256": sha256((plugin / "plugin.yaml").read_bytes()).hexdigest()}
+    if error := _native_evidence_error(evidence, identity, root, guard):
+        raise RuntimeError(error)
+    return {"identity": identity, "binding": driver["maintenance_binding"](root)}
+
+
 def _dispatcher_materialization_check(
     layer: str,
     runtime_root: Path,
@@ -366,6 +392,7 @@ def _dispatcher_materialization_check(
     *,
     temp_root: Path | None = None,
     native_dispatcher: bool = False,
+    maintenance: bool = False,
     policy_root: Path | None = None,
     check_policy=None,
 ) -> dict:
@@ -374,7 +401,7 @@ def _dispatcher_materialization_check(
     native = layer == "installed" and native_dispatcher
     if layer != "source" and not native:
         return {"status": "failed", "evidence": evidence, "diagnostics": [
-            "installed materialization requires native guarded-owner evidence; use --native-dispatcher in a disposable VM"
+            "installed materialization requires native guarded-owner evidence"
         ]}
     diagnostics: list[str] = []
     with ExitStack() as cleanup:
@@ -401,8 +428,12 @@ def _dispatcher_materialization_check(
                 manager = _native_manager_env()
                 if policy_root is None or check_policy is None or python != sys.executable:
                     raise RuntimeError("native dispatcher requires frozen policy inputs and a committed interpreter")
-                runpy.run_path(str(NATIVE_DRIVER))["armed_guest"]()
-                _committed_interpreter(runtime_root, python)
+                driver = runpy.run_path(str(NATIVE_DRIVER))
+                if maintenance:
+                    driver["armed_maintenance"](runtime_root)
+                else:
+                    driver["armed_guest"]()
+                _committed_interpreter(runtime_root, python, maintenance)
                 check_policy()
                 plugin = policy_root / "plugins/consequence_guard"
                 guard = {"id": "cto-consequence-guard",
@@ -412,9 +443,12 @@ def _dispatcher_materialization_check(
                 return {"status": "failed", "diagnostics": [str(exc)], "evidence": evidence}
             env = dict(PATH=os.defpath, HOME=str(private_home), TMPDIR=str(proof_root), HERMES_HOME=str(profile),
                        PYTHONPATH=str(runtime_root), PYTHONDONTWRITEBYTECODE="1", HERMES_DISABLE_LAZY_INSTALLS="1", **manager)
+            if maintenance:
+                env["HERMES_PROOF_NETNS"] = os.readlink("/proc/self/ns/net")
             command = [python, "-I", "-B", "-c",
-                       "import runpy,sys; sys.path.insert(0,sys.argv[1]); runpy.run_path(sys.argv[2])['run'](sys.argv[3])",
-                       str(runtime_root), str(NATIVE_DRIVER), str(policy_root.resolve())]
+                       "import runpy,sys; sys.path.insert(0,sys.argv[1]); "
+                       "runpy.run_path(sys.argv[2])['run'](sys.argv[3], maintenance=sys.argv[4]=='1')",
+                       str(runtime_root), str(NATIVE_DRIVER), str(policy_root.resolve()), str(int(maintenance))]
         try:
             result = _native_controller(command, runtime_root, env, proof_root, cleanup) if native else subprocess.run(
                 command,
@@ -499,7 +533,7 @@ def _dispatcher_materialization_check(
                             "worker_scope_removed", "gateway_collected", "grant_write_attempts", "model_http_requests",
                             "pre_stop_clean", "stop_boundary"):
                     evidence[key] = raw_evidence[key]
-                _committed_interpreter(runtime_root, python)
+                _committed_interpreter(runtime_root, python, maintenance)
                 evidence["installed_interpreter"] = python
         required_identity = (
             "protocol",
@@ -714,11 +748,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--receipt-dir", type=Path, default=REPO_ROOT / ".lifecycle-receipts")
     parser.add_argument("--receipt", type=Path, default=None)
     parser.add_argument("--junit", type=Path, default=None)
-    parser.add_argument("--native-dispatcher", action="store_true",
-                        help="start an exclusive transient gateway in an explicitly armed disposable VM (installed only)")
+    native_mode = parser.add_mutually_exclusive_group()
+    native_mode.add_argument("--native-dispatcher", action="store_true",
+                             help="start an exclusive transient gateway in a disposable VM")
+    native_mode.add_argument("--maintenance-dispatcher", action="store_true",
+                             help="start an exclusive transient gateway on this offline paused installation")
     args = parser.parse_args(argv)
-    if args.native_dispatcher and (args.layer != "installed" or not args.runtime_root or not args.policy_root):
-        parser.error("--native-dispatcher requires --layer installed, --runtime-root and --policy-root")
+    native = args.native_dispatcher or args.maintenance_dispatcher
+    if native and (args.layer != "installed" or not args.runtime_root or not args.policy_root):
+        parser.error("native dispatcher proof requires --layer installed, --runtime-root and --policy-root")
 
     runtime_root = (args.runtime_root or REPO_ROOT).resolve()
     created = datetime.now(timezone.utc).isoformat()
@@ -738,18 +776,21 @@ def main(argv: list[str] | None = None) -> int:
             "dispatcher_materialization": _empty_materialization_check(),
         }
     receipt_path = args.receipt or args.receipt_dir / f"kanban-lifecycle-{args.layer}-{int(time.time())}.json"
-    private_policy = None
+    proof = ExitStack()
+    finish_maintenance = None
     try:
         policy_root = args.policy_root.resolve() if args.policy_root else None
         check_policy = None
-        if args.native_dispatcher:
+        if native:
             _native_manager_env()
             driver = runpy.run_path(str(NATIVE_DRIVER))
             driver["no_ambient_inputs"](runtime_root)
-            driver["armed_guest"]()
-            _committed_interpreter(runtime_root, sys.executable)
-            private_policy = tempfile.TemporaryDirectory(prefix="kanban-native-policy-")
-            frozen = Path(private_policy.name) / "policy"
+            if args.maintenance_dispatcher:
+                finish_maintenance = proof.enter_context(driver["watch_offline"](runtime_root))
+            else:
+                driver["armed_guest"]()
+            _committed_interpreter(runtime_root, sys.executable, args.maintenance_dispatcher)
+            frozen = Path(proof.enter_context(tempfile.TemporaryDirectory(prefix="kanban-native-policy-"))) / "policy"
             check_policy = _freeze_native_policy(policy_root, frozen)
             policy_root = frozen
         receipt["reference"]["policy_digest"] = check_policy() if check_policy else _policy_digest(policy_root)
@@ -763,9 +804,9 @@ def main(argv: list[str] | None = None) -> int:
         if not runtime_root.is_dir():
             raise RuntimeError(f"runtime root does not exist: {runtime_root}")
         identity = _probe_identity(runtime_root, sys.executable, layer=args.layer)
-        if args.native_dispatcher and (not identity.get("version") or identity["version"] == "unknown"
-                                      or not re.fullmatch(r"[a-f0-9]{40}", str(identity.get("code_sha")))
-                                      or not re.fullmatch(r"[a-f0-9]{64}", str(identity.get("fingerprint")))):
+        if native and (not identity.get("version") or identity["version"] == "unknown"
+                       or not re.fullmatch(r"[a-f0-9]{40}", str(identity.get("code_sha")))
+                       or not re.fullmatch(r"[a-f0-9]{64}", str(identity.get("fingerprint")))):
             raise RuntimeError("selected runtime did not report a complete native code identity")
         if args.layer == "installed":
             reported_root = identity.get("module_root")
@@ -795,7 +836,7 @@ def main(argv: list[str] | None = None) -> int:
             runtime_root,
             sys.executable,
             identity,
-            native_dispatcher=args.native_dispatcher,
+            native_dispatcher=native, maintenance=args.maintenance_dispatcher,
             policy_root=policy_root, check_policy=check_policy,
         )
         return_code, output, runner, pythonpath = _run_suite(
@@ -818,6 +859,8 @@ def main(argv: list[str] | None = None) -> int:
         materialization = receipt["result"]["checks"]["dispatcher_materialization"]
         if check_policy:
             check_policy()
+        if finish_maintenance is not None:
+            receipt["reference"]["maintenance"] = finish_maintenance()
         combined_exit_code = (
             0
             if return_code == 0 and materialization["status"] == "pass"
@@ -834,8 +877,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         receipt["result"]["diagnostics"].append(str(exc))
     finally:
-        if private_policy is not None:
-            private_policy.cleanup()
+        proof.close()
     _write_receipt(receipt_path, receipt)
     print(json.dumps(receipt, indent=2, sort_keys=True))
     status = receipt["result"]["status"]

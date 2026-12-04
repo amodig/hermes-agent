@@ -222,6 +222,7 @@ def test_native_witness_requires_literal_values_and_selected_identity(tmp_path):
         return verify_kanban_lifecycle._native_evidence_error(raw, selected, root, guard)
 
     assert error(raw, selected, tmp_path) is None
+    assert error({k: v for k, v in raw.items() if k != "kernel"}, selected, tmp_path)
     assert error(raw | {"kernel": kernel | {"policy_plugin": guard | {"module_sha256": "old"}}}, selected, tmp_path)
     for key in ("same_gateway", "post_stop_same_gateway", "worker_scope_removed", "gateway_collected",
                 "no_tool_calls", "no_model_requests", "pre_stop_clean"):
@@ -607,3 +608,137 @@ def test_native_refuses_before_service_on_preflight_failure(tmp_path, monkeypatc
     assert result["status"] == "incomplete" and result["diagnostics"]
     assert calls == {"authorization": ["authorization"], "commitment": ["authorization", "commitment"],
                      "unknown": ["authorization", "commitment", "identity"]}[stop]
+
+
+@pytest.mark.platforms("linux")
+def test_maintenance_binding_rejects_missing_or_symlink_estop(tmp_path, monkeypatch):
+    import os
+    import pwd
+    from types import SimpleNamespace
+    from tests.gateway.fixtures import kanban_native_proof as native
+
+    uid = os.getuid()
+    if uid == 0:
+        pytest.skip("maintenance proof requires a non-root user")
+    monkeypatch.setattr(pwd, "getpwuid", lambda _: SimpleNamespace(pw_dir=str(tmp_path)))
+    fleet = tmp_path / ".hermes"
+    fleet.mkdir()
+    root = fleet / "hermes-agent"
+    root.mkdir()
+    stop = fleet / "ESTOP"
+    with pytest.raises(FileNotFoundError):
+        native.maintenance_binding(root)
+    target = tmp_path / "not-the-hold"
+    target.touch()
+    stop.symlink_to(target)
+    with pytest.raises(RuntimeError, match="ESTOP"):
+        native.maintenance_binding(root)
+    stop.unlink()
+    stop.touch(mode=0o600)
+    binding = native.maintenance_binding(root)
+    assert binding["estop"] == [stop.stat().st_dev, stop.stat().st_ino, stop.stat().st_ctime_ns]
+    with pytest.raises(RuntimeError, match="canonical"):
+        native.maintenance_binding(tmp_path / "foreign")
+
+
+@pytest.mark.platforms("linux")
+def test_maintenance_allows_stopped_loaded_gateway_but_not_residual_activity(monkeypatch):
+    from types import SimpleNamespace
+    from tests.gateway.fixtures import kanban_native_proof as native
+
+    monkeypatch.setenv("HERMES_PROOF_NETNS", "net:[fixture]")
+    listing = "hermes-gateway.service loaded inactive dead Hermes gateway\n"
+    stopped = "ActiveState=inactive\nSubState=dead\nMainPID=0\nControlPID=0\n"
+    details = stopped
+    monkeypatch.setattr(native.subprocess, "run", lambda command, **_: SimpleNamespace(
+        stdout=listing if "list-units" in command else details))
+    assert native.listed_units() == []
+    details = stopped + "ControlGroup=/autonomous.slice/hermes-gateway.service\n"
+    assert native.listed_units() == ["hermes-gateway.service"]
+    details = stopped.replace("ControlPID=0", "ControlPID=101")
+    assert native.listed_units() == ["hermes-gateway.service"]
+
+
+@pytest.mark.platforms("linux")
+def test_maintenance_rejects_link_activity_during_proof(tmp_path, monkeypatch):
+    import os
+    import socket
+    from unittest.mock import MagicMock
+    from tests.gateway.fixtures import kanban_native_proof as native
+
+    sock = MagicMock()
+    events = sock.__enter__.return_value
+    monkeypatch.setattr(socket, "socket", lambda *args: sock)
+    monkeypatch.setattr(socket, "if_nameindex", lambda: [(1, "lo")])
+    monkeypatch.setattr(native, "armed_maintenance", lambda root: None)
+    monkeypatch.setenv("HERMES_PROOF_NETNS", os.readlink("/proc/self/ns/net"))
+    events.recv.side_effect = BlockingIOError
+    with native.watch_offline(tmp_path) as finish:
+        finish()
+    events.recv.side_effect = None
+    events.recv.return_value = b"link event"
+    with pytest.raises(RuntimeError, match="network link changed"), native.watch_offline(tmp_path) as finish:
+        finish()
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("names", [[], [(1, "lo"), (2, "eth0")]])
+def test_maintenance_rejects_missing_inventory_or_already_up_link(tmp_path, monkeypatch, names):
+    import fcntl
+    import os
+    import socket
+    import struct
+    from unittest.mock import MagicMock
+    from tests.gateway.fixtures import kanban_native_proof as native
+
+    sock = MagicMock()
+    sock.__enter__.return_value.recv.side_effect = BlockingIOError
+    monkeypatch.setattr(socket, "socket", lambda *args: sock)
+    monkeypatch.setattr(socket, "if_nameindex", lambda: names)
+    monkeypatch.setattr(fcntl, "ioctl", lambda *args: bytes(16) + struct.pack("H", 1))
+    monkeypatch.setattr(native, "armed_maintenance", lambda root: None)
+    monkeypatch.setenv("HERMES_PROOF_NETNS", os.readlink("/proc/self/ns/net"))
+    with pytest.raises(RuntimeError, match="enumerate|interfaces down"), native.watch_offline(tmp_path):
+        pytest.fail("qualification began without a proven offline interface inventory")
+
+
+def test_link_change_after_dispatcher_cleanup_cannot_mint_maintenance_receipt(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    v = verify_kanban_lifecycle
+    phase = []
+
+    @contextmanager
+    def watch(_):
+        phase.append("subscribed")
+        def finish():
+            assert phase == ["subscribed", "worker collected", "suite completed"]
+            raise RuntimeError("network link changed during maintenance qualification")
+        yield finish
+
+    def materialize(*args, **kwargs):
+        assert phase == ["subscribed"]
+        phase.append("worker collected")
+        return {"status": "pass"}
+
+    def suite(*args):
+        phase.append("suite completed")
+        return 0, "test_case (tests.Proof.test_case) ... ok\n", "unittest", str(tmp_path)
+
+    monkeypatch.setattr(v, "_native_manager_env", dict)
+    monkeypatch.setattr(v.runpy, "run_path", lambda _: {
+        "no_ambient_inputs": lambda _: None, "watch_offline": watch})
+    monkeypatch.setattr(v, "_committed_interpreter", lambda *args: None)
+    monkeypatch.setattr(v, "_freeze_native_policy", lambda *args: lambda: "d" * 64)
+    monkeypatch.setattr(v, "_probe_identity", lambda *args, **kwargs: {
+        "code_sha": "a" * 40, "fingerprint": "b" * 64, "version": "1", "module_root": str(tmp_path)})
+    monkeypatch.setattr(v, "_dispatcher_materialization_check", materialize)
+    monkeypatch.setattr(v, "_run_suite", suite)
+    monkeypatch.setattr(v, "_parse_scenarios", lambda *args: [{"name": "fixture"}])
+    receipt = tmp_path / "receipt.json"
+    assert v.main(["--layer", "installed", "--maintenance-dispatcher", "--runtime-root", str(tmp_path),
+                   "--policy-root", str(tmp_path), "--receipt", str(receipt)]) != 0
+    data = json.loads(receipt.read_text())
+    assert data["result"]["status"] != "pass"
+    assert "maintenance" not in data["reference"]
+    assert data["result"]["diagnostics"] == ["network link changed during maintenance qualification"]
