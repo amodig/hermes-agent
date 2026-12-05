@@ -34,6 +34,8 @@ gateway drained and stopped, all non-loopback interfaces down, and no worker
 scopes. This verifier never stops or starts the production gateway. Keep the
 same ESTOP through pre-apply; only this maintenance receipt can attest this
 installation. The project .env and /etc/hermes absence checks also apply here.
+Gateway and worker absence is rechecked after the conformance suite. This is a
+final inventory, not continuous monitoring of unit or cgroup activity.
 Installed identity is read without booting the CLI. Native qualification refuses
 pending recovery and unknown identity; it never completes an update to earn a pass.
 If the independent observer cannot confirm collection, the receipt names the retained
@@ -367,6 +369,27 @@ def _native_controller(command, runtime, env, proof_root, cleanup):
         except BaseException as exc:
             cleanup.pop_all()  # A still-running process may need this exact private home.
             raise RuntimeError(f"native collection unproven; private evidence retained at {proof_root}: {exc}") from exc
+
+
+def _final_maintenance_inventory(root: Path) -> None:
+    # Do not reuse the verifier's imports, shell environment or policy suite's home.
+    code = """import runpy, sys
+from pathlib import Path
+root = Path.cwd()
+sys.path.insert(0, str(root))
+from tools import autonomous_resources as resources
+if Path(resources.__file__).resolve() != root / 'tools/autonomous_resources.py':
+    raise SystemExit('boundary reader does not belong to selected runtime')
+runpy.run_path(sys.argv[1])['exclusive']()
+"""
+    with tempfile.TemporaryDirectory(prefix="kanban-inventory-") as home:
+        env = dict(PATH=os.defpath, HOME=home, HERMES_HOME=home, TMPDIR=home, HERMES_DISABLE_LAZY_INSTALLS="1",
+                   HERMES_PROOF_NETNS=os.readlink("/proc/self/ns/net"), **_native_manager_env())
+        result = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code, str(NATIVE_DRIVER)],
+                                cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=65)
+    if result.returncode:
+        raise RuntimeError(f"final maintenance inventory failed: {result.stderr.strip()[-1000:]}")
 
 
 def recheck_maintenance(root: Path, policy: Path, evidence: dict) -> dict:
@@ -860,6 +883,7 @@ def main(argv: list[str] | None = None) -> int:
         if check_policy:
             check_policy()
         if finish_maintenance is not None:
+            _final_maintenance_inventory(runtime_root)
             receipt["reference"]["maintenance"] = finish_maintenance()
         combined_exit_code = (
             0

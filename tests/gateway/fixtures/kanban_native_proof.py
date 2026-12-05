@@ -226,13 +226,13 @@ def listed_units():
                 and unit in {'hermes-gateway.service', 'hermes-gateway-cto.service'}
                 and state[:3] == ['loaded', 'inactive', 'dead']):
             details = subprocess.run(
-                ['/usr/bin/systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'SubState',
+                ['/usr/bin/systemctl', '--user', 'show', '--all', '-p', 'ActiveState', '-p', 'SubState',
                  '-p', 'MainPID', '-p', 'ControlPID', '-p', 'ControlGroup', unit],
                 capture_output=True, text=True, check=True, timeout=10,
             )
             fields = dict(line.split('=', 1) for line in details.stdout.splitlines())
-            if not fields.pop('ControlGroup', '') and fields == {
-                'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': '0', 'ControlPID': '0',
+            if fields == {
+                'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': '0', 'ControlPID': '0', 'ControlGroup': '',
             }:
                 continue
         units.append(unit)
@@ -247,10 +247,18 @@ def exclusive(*, inside=False):
     require([g['unit'] for g in report['gateways']] == units and not report['worker_scopes'],
             'gateway or worker cgroup already occupied')
     tree = resources.CGROUP_ROOT / report['manager'].lstrip('/')
-    require(not any(tree.rglob('hermes-worker-*.scope')), 'worker scope has not been collected')
-    if os.environ.get('HERMES_PROOF_NETNS'):
-        require(not any(tree.rglob('hermes-gateway.service'))
-                and not any(tree.rglob('hermes-gateway-cto.service')), 'production gateway cgroup has not been collected')
+    maintenance = bool(os.environ.get('HERMES_PROOF_NETNS'))
+    own = resources.CGROUP_ROOT / report['gateways'][0]['cgroup'].lstrip('/') if inside else None
+
+    def unreadable(exc):
+        raise exc  # An unreadable subtree is not evidence of absence.
+
+    for parent, directories, _ in os.walk(tree, onerror=unreadable):
+        for name in directories:
+            require(not (name.startswith('hermes-worker-') and name.endswith('.scope')),
+                    'worker scope has not been collected')
+            if maintenance and name.startswith('hermes-gateway') and name.endswith('.service'):
+                require(Path(parent) / name == own, 'gateway cgroup has not been collected')
     if inside:
         require(report['gateways'][0]['main_pid'] == os.getpid(), 'observer is not the gateway MainPID')
     return report

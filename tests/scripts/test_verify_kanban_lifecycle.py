@@ -649,13 +649,18 @@ def test_maintenance_allows_stopped_loaded_gateway_but_not_residual_activity(mon
     monkeypatch.setenv("HERMES_PROOF_NETNS", "net:[fixture]")
     listing = "hermes-gateway.service loaded inactive dead Hermes gateway\n"
     stopped = "ActiveState=inactive\nSubState=dead\nMainPID=0\nControlPID=0\n"
-    details = stopped
+    details = stopped + "ControlGroup=\n"
     monkeypatch.setattr(native.subprocess, "run", lambda command, **_: SimpleNamespace(
         stdout=listing if "list-units" in command else details))
     assert native.listed_units() == []
+    monkeypatch.delenv("HERMES_PROOF_NETNS")
+    assert native.listed_units() == ["hermes-gateway.service"]
+    monkeypatch.setenv("HERMES_PROOF_NETNS", "net:[fixture]")
+    details = stopped
+    assert native.listed_units() == ["hermes-gateway.service"]
     details = stopped + "ControlGroup=/autonomous.slice/hermes-gateway.service\n"
     assert native.listed_units() == ["hermes-gateway.service"]
-    details = stopped.replace("ControlPID=0", "ControlPID=101")
+    details = stopped.replace("ControlPID=0", "ControlPID=101") + "ControlGroup=\n"
     assert native.listed_units() == ["hermes-gateway.service"]
 
 
@@ -702,18 +707,49 @@ def test_maintenance_rejects_missing_inventory_or_already_up_link(tmp_path, monk
         pytest.fail("qualification began without a proven offline interface inventory")
 
 
-def test_link_change_after_dispatcher_cleanup_cannot_mint_maintenance_receipt(tmp_path, monkeypatch):
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("late", ["quiet", "link", "gateway-unit", "gateway-cgroup", "worker-cgroup"])
+def test_maintenance_final_inventory_after_dispatcher_cleanup(tmp_path, monkeypatch, late):
     from contextlib import contextmanager
 
     v = verify_kanban_lifecycle
     phase = []
+    binding = {"boot_id": "fixture", "estop": [1, 2, 3]}
+    manager = tmp_path / "cgroups" / "manager"
+    manager.mkdir(parents=True)
+    listing = tmp_path / "units"
+    listing.write_text("")
+    # Run the real final observer against a selected fixture runtime, with no host bus access.
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        "import runpy, subprocess\nfrom pathlib import Path\n"
+        "def systemctl(cmd, **kwargs):\n"
+        "    assert cmd[:3] == ['/usr/bin/systemctl', '--user', 'list-units']\n"
+        "    return subprocess.CompletedProcess(cmd, 0, stdout=Path('units').read_text())\n"
+        "subprocess.run = systemctl\n"
+        f"exclusive = runpy.run_path({str(v.NATIVE_DRIVER)!r})['exclusive']\n"
+    )
+    monkeypatch.setattr(v, "NATIVE_DRIVER", driver)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "__init__.py").touch()
+    (tools / "autonomous_resources.py").write_text(
+        "from pathlib import Path\nimport os\n"
+        "assert 'FOREIGN_PROOF_INPUT' not in os.environ and os.environ['HERMES_PROOF_NETNS']\n"
+        "CGROUP_ROOT = Path.cwd() / 'cgroups'\n"
+        "def check_autonomous_boundary(*, pid):\n"
+        "    return dict(manager='/manager', gateways=[], worker_scopes=[])\n"
+    )
+    monkeypatch.setenv("FOREIGN_PROOF_INPUT", "must not reach observer")
 
     @contextmanager
     def watch(_):
         phase.append("subscribed")
         def finish():
             assert phase == ["subscribed", "worker collected", "suite completed"]
-            raise RuntimeError("network link changed during maintenance qualification")
+            if late == "link":
+                raise RuntimeError("network link changed during maintenance qualification")
+            return binding
         yield finish
 
     def materialize(*args, **kwargs):
@@ -723,6 +759,12 @@ def test_link_change_after_dispatcher_cleanup_cannot_mint_maintenance_receipt(tm
 
     def suite(*args):
         phase.append("suite completed")
+        if late == "gateway-unit":
+            listing.write_text("hermes-gateway-other.service loaded active running Gateway\n")
+        elif late == "gateway-cgroup":
+            (manager / "hermes-gateway-other.service").mkdir()
+        elif late == "worker-cgroup":
+            (manager / "hermes-worker-other.scope").mkdir()
         return 0, "test_case (tests.Proof.test_case) ... ok\n", "unittest", str(tmp_path)
 
     monkeypatch.setattr(v, "_native_manager_env", dict)
@@ -736,9 +778,16 @@ def test_link_change_after_dispatcher_cleanup_cannot_mint_maintenance_receipt(tm
     monkeypatch.setattr(v, "_run_suite", suite)
     monkeypatch.setattr(v, "_parse_scenarios", lambda *args: [{"name": "fixture"}])
     receipt = tmp_path / "receipt.json"
-    assert v.main(["--layer", "installed", "--maintenance-dispatcher", "--runtime-root", str(tmp_path),
-                   "--policy-root", str(tmp_path), "--receipt", str(receipt)]) != 0
+    code = v.main(["--layer", "installed", "--maintenance-dispatcher", "--runtime-root", str(tmp_path),
+                   "--policy-root", str(tmp_path), "--receipt", str(receipt)])
     data = json.loads(receipt.read_text())
-    assert data["result"]["status"] != "pass"
-    assert "maintenance" not in data["reference"]
-    assert data["result"]["diagnostics"] == ["network link changed during maintenance qualification"]
+    if late == "quiet":
+        assert code == 0 and data["result"]["status"] == "pass"
+        assert data["reference"]["maintenance"] == binding
+    else:
+        assert code == 2 and data["result"]["status"] == "incomplete"
+        assert "maintenance" not in data["reference"]
+        expected = {"link": "network link changed", "gateway-unit": "user manager already has",
+                    "gateway-cgroup": "gateway cgroup has not been collected",
+                    "worker-cgroup": "worker scope has not been collected"}
+        assert expected[late] in data["result"]["diagnostics"][0]
