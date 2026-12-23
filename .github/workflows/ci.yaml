@@ -73,7 +73,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────
   detect:
     name: Detect affected areas
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.event_name == 'pull_request' && github.repository == 'amodig/hermes-agent' && 'ubuntu-24.04' || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 3
     outputs:
       python: ${{ steps.gate-lanes.outputs.python }}
@@ -361,7 +361,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.event_name == 'pull_request' && github.repository == 'amodig/hermes-agent' && 'ubuntu-24.04' || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 15
     outputs:
       needs-json: ${{ steps.evaluate.outputs.needs-json }}

@@ -19,7 +19,7 @@ permissions: {}
 jobs:
   relay:
     name: Relay to the trusted-tier gate
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository == 'amodig/hermes-agent' && 'ubuntu-24.04' || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 2
     steps:
       - run: echo "relayed"

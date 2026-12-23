@@ -545,13 +545,15 @@ def test_selection_receipt_partitions_real_e2e_step(tmp_path):
     job = _yaml(".github/workflows/tests.yml")["jobs"]["e2e"]
     step = next(s for s in job["steps"] if s.get("name") == "Run e2e tests")
     (tmp_path / "tests/e2e").mkdir(parents=True)
-    files = [f"tests/e2e/test_{i}.py" for i in range(4)]
+    slices = job["strategy"]["matrix"]["slice"]
+    assert slices
+    files = [f"tests/e2e/test_{i:03}.py" for i in range(len(slices) + 1)]
     for name in files:
         (tmp_path / name).write_text("def test_owned(): pass\n", encoding="utf-8")
     assert [
         workflow_steps.selected_files(step, {"matrix": {"slice": i}, "inputs": {}}, tmp_path)
-        for i in job["strategy"]["matrix"]["slice"]
-    ] == [{files[0], files[3]}, {files[1]}, {files[2]}]
+        for i in slices
+    ] == [set(files[i::len(slices)]) for i in range(len(slices))]
 
 
 @_NATIVE_WINDOWS_TOO
