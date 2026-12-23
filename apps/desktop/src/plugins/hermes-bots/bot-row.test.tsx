@@ -20,6 +20,8 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import * as sessionsApi from '@/api/sessions'
+// Load the Classic chat graph during collection, outside the reply test's timeout.
+import { SessionTileTabLead } from '@/app/chat/session-tile'
 import { openSession } from '@/app/open-session'
 import type { HermesConnection } from '@/global'
 import {
@@ -166,7 +168,6 @@ describe('remote Bot Chat status', () => {
   })
 
   it('shows a background Bot Chat reply only on its owning Classic tab until focus', async () => {
-    const { SessionTileTabLead } = await import('@/app/chat/session-tile')
     const { $sessionTiles } = await import('@/store/session-states')
     const { setPortalPreferred } = await import('@/store/shell-variant')
     const { dispose, publish } = await liveStudio()

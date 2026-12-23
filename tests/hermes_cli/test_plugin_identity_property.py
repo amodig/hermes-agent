@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import random
 import stat
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -175,7 +176,7 @@ def test_every_plugin_list_reader_gives_the_loaders_verdict(
     import hermes_constants
     import hermes_yaml as yaml
     from hermes_cli import plugins as plugins_mod
-    from hermes_cli import plugins_discovery
+    from hermes_cli import plugins_cmd, plugins_discovery
     from hermes_cli.left_core_migration import LEFT_CORE
     from hermes_cli.plugin_catalog import entry_from_mapping
     from hermes_cli.plugin_identity import one_bundled_walk
@@ -194,6 +195,9 @@ def test_every_plugin_list_reader_gives_the_loaders_verdict(
         return real_scan(directory, source, prefix=prefix, depth=depth, skip_names=skip_names)
 
     monkeypatch.setattr(plugins_discovery, "scan_directory", _cached_bundled_scan)
+    # CLI discovery parses the bundle separately. Each case has a fresh home and never edits a manifest.
+    monkeypatch.setattr(plugins_cmd, "_read_manifest_info", cache(plugins_cmd._read_manifest_info))
+    monkeypatch.setattr(plugins_cmd, "_manifest_parse_error", cache(plugins_cmd._manifest_parse_error))
 
     row = next((f for f in LEFT_CORE if f.plugin == plugin), None)
     entry = entry_from_mapping({"name": plugin, "repo": "https://github.com/NousResearch/hermes-official-plugins",
