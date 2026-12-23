@@ -148,7 +148,7 @@ if not {writable_data_mount!r}:
         index = command.index("--")
         command[index:index] = ["--bind", str(tmp_path), str(tmp_path)]
     before = snapshot(tmp_path)
-    result = subprocess.run(command, cwd=tmp_path,
+    result = subprocess.run(command, check=False, cwd=tmp_path,
                             env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
                             capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -223,7 +223,7 @@ def installation(tmp_path):
         "from pm.lock import Facts; from pm.packages import Venv; from pm.environments import runtime_facts_path; "
         f"Facts(runtime_facts_path(root)).record_state('venv', Venv(root).expected_stamp([]), [], environment=Path({str(environment)!r}))"
     )
-    prepared = subprocess.run([str(python), "-I", "-B", "-c", prepare], cwd=root, env=env,
+    prepared = subprocess.run([str(python), "-I", "-B", "-c", prepare], check=False, cwd=root, env=env,
                               capture_output=True, text=True, encoding="utf-8")
     assert prepared.returncode == 0, prepared.stderr
     tripwires = """
@@ -255,14 +255,14 @@ pm.sync_venv = forbidden
         before = snapshot(tmp_path)
         from hermes_cli.inspection import _sandbox_command
         result = subprocess.run(_sandbox_command([str(interpreter or python), *flags, "-c", script, *command]),
-                                cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
+                                check=False, cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
         assert snapshot(tmp_path) == before, result.stdout + result.stderr
         return result
     return root, home, state, environment, site, run
 
 
 def test_native_config_profile_and_admission_are_read_only(installation):
-    root, home, state, environment, site, run = installation
+    root, home, state, environment, _site, run = installation
     for name in ("a", "b", "a"):
         result = run("config-get", name, key="custom_prompt")
         assert result.returncode == 0, result.stderr
@@ -311,7 +311,7 @@ pm.venv_is_current = mutating_query
 @pytest.mark.parametrize("kind", ["subtree-symlink", "retargeted-bootstrap", "retargeted-interpreter"])
 def test_native_launcher_requires_canonical_root_binding(installation, kind):
     from hermes_cli._launchers import _launcher_script, _mint_shell_launcher, resolve_store_python
-    root, home, state, environment, site, run = installation
+    root, _home, _state, _environment, _site, run = installation
     launcher = root / ".hermes/bin/hermes"
     if kind == "subtree-symlink":
         fake = root / "unrelated-command"
@@ -335,7 +335,7 @@ def test_native_launcher_requires_canonical_root_binding(installation, kind):
 
 
 def test_disabled_memory_is_unavailable_without_plugin_host(installation):
-    root, home, state, environment, site, run = installation
+    _root, home, _state, _environment, _site, run = installation
     config = home / "profiles/a/config.yaml"
     config.write_text(config.read_text(encoding="utf-8-sig").replace("in_process", "host")  # windows-footgun: ok — nested read accepts BOM; outer write uses UTF-8
                       + "memory:\n  provider: ''\n", encoding="utf-8")
@@ -348,7 +348,7 @@ def test_disabled_memory_is_unavailable_without_plugin_host(installation):
 
 @pytest.mark.parametrize("stage", ["registration", "availability", "health"])
 def test_provider_output_and_exceptions_never_disclose_secrets(installation, stage):
-    root, home, state, environment, site, run = installation
+    _root, home, _state, _environment, _site, run = installation
     profile = home / "profiles/a"
     plugin = profile / "plugins/probe"
     plugin.mkdir(parents=True)
@@ -387,7 +387,7 @@ def register(ctx):
 
 @pytest.mark.parametrize("isolation", ["in_process", "host"])
 def test_native_reads_do_not_initialize_the_real_inference_registry(installation, isolation):
-    root, home, state, environment, site, run = installation
+    root, home, _state, _environment, _site, run = installation
     # Exercise real providers/ plus its shipped catalog, not an absent optional import.
     assert (root / "providers/__init__.py").is_file()
     assert (root / "plugins/model-providers/fireworks/__init__.py").is_file()
@@ -410,7 +410,7 @@ def test_native_reads_do_not_initialize_the_real_inference_registry(installation
 
 
 def test_native_refusals_and_kernel_boundary(installation):
-    root, home, state, environment, site, run = installation
+    root, home, _state, _environment, _site, run = installation
     for flags in (("-I",), ("-B",)):
         result = run("capabilities", flags=flags)
         assert result.returncode == 1 and "-I -B" in result.stderr
@@ -447,7 +447,7 @@ subprocess.run([sys.executable, '-I', '-B', '-c', code], check=True)
     "import subprocess; subprocess.run(['/bin/true'], check=True)",
 ])
 def test_native_swallowed_mutations_still_refuse(installation, attempt):
-    root, home, state, environment, site, run = installation
+    _root, _home, _state, _environment, _site, run = installation
     injection = f"""
 original_query = pm.venv_is_current
 def bad_query(**kwargs):
@@ -462,7 +462,7 @@ pm.venv_is_current = bad_query
 
 @pytest.mark.parametrize("changed", ["reselected", "disappeared"])
 def test_inspection_refuses_selection_changes_after_the_domain_read(installation, changed):
-    root, home, state, environment, site, run = installation
+    _root, _home, _state, _environment, _site, run = installation
     replacement = "None" if changed == "disappeared" else 'Path("/foreign/environment")'
     injection = f"""
 import hermes_cli.inspection as inspection
@@ -513,7 +513,7 @@ def test_native_config_inspection_neither_repairs_dotenv_nor_falls_back_on_bad_y
 
 @pytest.mark.parametrize("redaction_opt_out", [False, True])
 def test_native_config_redacts_credentials(installation, redaction_opt_out):
-    root, home, state, environment, site, run = installation
+    _root, home, _state, _environment, _site, run = installation
     config = home / "profiles/a/config.yaml"
     config.write_text(config.read_text(encoding="utf-8-sig")  # windows-footgun: ok — nested read accepts BOM; outer write uses UTF-8
                       + "mcp_servers:\n  private:\n    headers:\n      Authorization: Bearer do-not-disclose-this-secret\n      api_key: 912837465019\n",
@@ -533,7 +533,7 @@ def test_native_config_redacts_credentials(installation, redaction_opt_out):
     ("managed", 93), ("stale-path", 93), ("malformed-legacy", 93),
 ])
 def test_native_gateway_definition_uses_only_metadata(installation, tmp_path, unit_state, watchdog):
-    root, home, state, environment, site, run = installation
+    root, home, _state, environment, _site, run = installation
     subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True,
                    text=True, encoding="utf-8",
                    env={"HOME": str(home.parent), "PATH": os.defpath,
@@ -604,7 +604,7 @@ subprocess.run = metadata_only
 
 
 def test_native_memory_health_does_not_initialize_or_hide_writes(installation):
-    root, home, state, environment, site, run = installation
+    _root, home, _state, _environment, site, run = installation
     received = []
     class Health(BaseHTTPRequestHandler):
         def do_GET(self):

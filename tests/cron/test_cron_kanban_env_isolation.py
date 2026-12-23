@@ -33,7 +33,7 @@ import threading
 
 import pytest
 
-from tests.hermes_cli.test_kanban_gateway_restart_handoff import worker_setup  # noqa: F401
+from tests.hermes_cli.test_kanban_gateway_restart_handoff import worker_setup
 
 
 @pytest.fixture(autouse=True)

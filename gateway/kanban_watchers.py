@@ -83,7 +83,7 @@ class GatewayKanbanWatchersMixin:
             return True
         return not bool(getattr(self, "_running", True))
 
-    def _kanban_grant_lock(self) -> "threading.Lock":
+    def _kanban_grant_lock(self) -> threading.Lock:
         """Lock serializing the stop transition against a worker grant.
 
         The dispatcher's launch runs in a worker thread while the drain/stop flags

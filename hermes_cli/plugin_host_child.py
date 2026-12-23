@@ -281,7 +281,7 @@ class HostRuntime:
         for name in dir(obj):
             if name.startswith("_") or name in instance:
                 continue
-            raw = inspect.getattr_static(obj, name, None)
+            raw = _plugin_member(obj, name)
             if isinstance(raw, property) or type(raw).__name__ == "cached_property":
                 live.append(name)
                 continue
@@ -544,8 +544,8 @@ class HostRuntime:
             raise PluginHostUnsupported(f"provider profile {profile.name!r} runs only in-process: {reason}")
         from providers.base import ProviderProfile
         attr = str(params["attr"])
-        if attr.startswith("_") or (attr not in vars(profile) and
-                inspect.getattr_static(type(profile), attr, None) is inspect.getattr_static(ProviderProfile, attr, None)):
+        member = _plugin_member(profile, attr, base=ProviderProfile)
+        if attr.startswith("_") or member is _NO_MEMBER or member is None or isinstance(member, property):
             raise PluginHostUnsupported(f"{profile.name}.{attr} is not a hosted override")
         target = getattr(profile, attr)
         args, kwargs = self._decode_args(params)
@@ -988,10 +988,22 @@ def capture_profiles(path: str, module_name: str, *, fingerprint: Optional[str] 
     return providers._load_host_profiles(Path(path), module_name, expected_fingerprint=fingerprint)
 
 
+_NO_MEMBER = object()
+
+
+def _plugin_member(obj: Any, name: str, *, base: type | None = None) -> Any:
+    """Read the plugin's declaration without binding descriptors or exposing unchanged base members."""
+    raw = inspect.getattr_static(obj, name, _NO_MEMBER)
+    if base is not None and raw is inspect.getattr_static(base, name, _NO_MEMBER):
+        return _NO_MEMBER
+    return raw
+
+
 def _host_unsupported_reason(profile: Any) -> str | None:
     """Why *profile* cannot run behind the plugin host (Hermes then refuses it), or None."""
     from providers.base import ProviderProfile
-    if "create_client" in vars(profile) or type(profile).create_client is not ProviderProfile.create_client:
+    if ("create_client" in vars(profile)
+            or _plugin_member(type(profile), "create_client") is not ProviderProfile.create_client):
         return "it overrides create_client(), which returns a live SDK client"
     return None
 
@@ -1018,10 +1030,11 @@ def describe_profile(profile: Any) -> dict[str, Any]:
     for name in dir(type(profile)):
         if name.startswith("_") or name in fields or name in calls:
             continue
-        attr = getattr(type(profile), name)
-        if attr is getattr(ProviderProfile, name, object()):
+        raw = _plugin_member(type(profile), name, base=ProviderProfile)
+        if raw is _NO_MEMBER:
             continue
-        if isinstance(inspect.getattr_static(profile, name), property) or not callable(attr):
+        attr = getattr(type(profile), name)
+        if isinstance(raw, property) or not callable(attr):
             fields[name] = encode(getattr(profile, name))
             continue
         calls[name] = {"async": is_async_callable(attr), "sig": describe_signature(getattr(profile, name)),

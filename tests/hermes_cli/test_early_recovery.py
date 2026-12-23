@@ -43,7 +43,7 @@ def test_cli_child_reaches_parser_while_parent_holds_installation_lock(tmp_path,
     with installation_mutation_lock(tmp_path):
         result = subprocess.run(
             [sys.executable, "-m", "hermes_cli.main", "desktop", "--help"],
-            capture_output=True, text=True, cwd=tmp_path,
+            check=False, capture_output=True, text=True, cwd=tmp_path,
             env={**os.environ, "PYTHONPATH": str(REPO_ROOT),
                  "HERMES_HOME": str(home), "HOME": str(tmp_path)},
             timeout=60,

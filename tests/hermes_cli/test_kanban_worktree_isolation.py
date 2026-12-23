@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch  # noqa: F401
+from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch
 
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_graph import decompose_triage_task
@@ -3116,7 +3116,6 @@ def test_review_completion_is_fenced_to_granted_candidate(
         elif rebind_at == "during-completion":
             def prepare_acceptance(*args):
                 rebind()
-                return None
             monkeypatch.setattr(kanban_pr_acceptance_store, "prepare_acceptance", prepare_acceptance)
 
         def complete():

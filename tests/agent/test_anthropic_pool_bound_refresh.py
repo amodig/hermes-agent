@@ -20,6 +20,7 @@ import httpx
 import pytest
 
 from agent import anthropic_adapter, anthropic_credentials
+from agent.credential_persistence import fingerprint_secret_value
 from agent.credential_pool import STATUS_DEAD, CredentialPool, PooledCredential, load_pool
 from agent.credential_pool_bound_refresh import refresh_bound_entry
 from agent.runtime_scope import bind_profile_scope
@@ -458,7 +459,7 @@ def test_bound_renewal_observes_peer_commit_while_waiting(tmp_path, monkeypatch,
 @pytest.mark.parametrize("borrowed", [False, True], ids=["owner", "borrower"])
 @pytest.mark.parametrize("due", [False, True], ids=["fresh", "due"])
 @pytest.mark.parametrize("change", [
-    "removed", "removed_after", "retained", "benched", "dead", "benched_previous", "benched_other"])
+    "removed", "removed_after", "retained", "benched", "dead", "benched_previous", "benched_other", "benched_other_stale"])
 def test_bound_login_save_respects_concurrent_removal(tmp_path, monkeypatch, borrowed, due, change):
     root = Path(os.environ["HERMES_HOME"])
     config = "model:\n  provider: anthropic\n"
@@ -480,6 +481,7 @@ def test_bound_login_save_respects_concurrent_removal(tmp_path, monkeypatch, bor
         (home / "config.yaml").write_text(config, encoding="utf-8")
     with bind_profile_scope(home):
         live = load_pool("anthropic")
+        stale = load_pool("anthropic") if change == "benched_other_stale" else None
     row, = live.entries()
     assert row.access_token == CLI and row.id == peer.entries()[0].id
     assert (row.id in live._borrowed_root_ids) == borrowed
@@ -496,11 +498,13 @@ def test_bound_login_save_respects_concurrent_removal(tmp_path, monkeypatch, bor
             saved_other.set()
             with bind_profile_scope(root):
                 assert peer.remove_index(1).id == row.id
-        if change == "benched_other" and not saved_other.is_set():  # a later login, benched before the re-read
+        if change in ("benched_other", "benched_other_stale") and not saved_other.is_set():
             saved_other.set()
+            # A writer that saw the save can replace it; a stale writer still remembers the first login.
+            writer = stale or load_pool("anthropic")
             login(THIRD, "fake-third", fresh)
-            third = peer._sync_anthropic_entry_from_credentials_file(peer.entries()[0])
-            peer._mark_exhausted(third, 429, {"reset_at": time.time() + 7200})
+            third = writer._sync_anthropic_entry_from_credentials_file(writer.entries()[0])
+            writer._mark_exhausted(third, 429, {"reset_at": time.time() + 7200})
             login(OTHER, "fake-second", 1 if due else fresh)
         return saved
 
@@ -534,17 +538,16 @@ def test_bound_login_save_respects_concurrent_removal(tmp_path, monkeypatch, bor
         post.assert_not_called()
         assert result is None
         assert read_credential_pool("anthropic")[0]["last_status"] == ("exhausted" if change == "benched" else "dead")
-    elif change == "benched_other":
-        assert result is None or result.access_token != THIRD
-        if borrowed:  # the saved bench names another login, so the new one still serves
-            assert result.access_token == (RENEWED if due else OTHER)
-            assert post.call_count == int(due)
     elif due:
         post.assert_called_once_with("fake-second", use_json=False)
         assert result.access_token == RENEWED
     else:
         post.assert_not_called()
         assert result.access_token == OTHER
+        if change in ("benched_other", "benched_other_stale"):
+            saved, = read_credential_pool("anthropic")
+            assert saved["secret_fingerprint"] == fingerprint_secret_value(OTHER if stale else THIRD)
+            assert saved.get("last_status") == (None if stale else "exhausted")
 
 
 def test_bound_previous_pool_respects_post_cap(pool, monkeypatch, no_refresh_post):

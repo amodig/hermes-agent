@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 
+from hermes_cli._startup_fast import project_root_str
 from hermes_cli.config_inspection import inspection_config_scope
 
 PROTOCOL = 1
@@ -82,7 +83,7 @@ class _MutationGuard:
             "shutil.copyfile", "shutil.copymode", "shutil.copystat", "shutil.rmtree",
         }
         if event == "open":
-            path, mode, flags = args
+            path, _mode, flags = args
             denied = not isinstance(path, int) and bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
         elif event == "sqlite3.connect":
             denied = args[0] != ":memory:"
@@ -130,7 +131,7 @@ def _pending(root: Path) -> None:
 def _admit(root: Path, launcher: Path, guard: _MutationGuard) -> Path:
     if not sys.flags.isolated or not sys.dont_write_bytecode:
         raise RuntimeError("native inspection requires committed Python -I -B")
-    if root != Path(__file__).resolve().parents[1]:
+    if Path(__file__).resolve() != root / "hermes_cli" / "inspection.py":
         raise RuntimeError("inspection module belongs to a different runtime root")
     from pm.environments import committed_venv, owning_home_root
     from hermes_cli._launchers import _launcher_python, _launcher_script, resolve_store_python
@@ -143,7 +144,7 @@ def _admit(root: Path, launcher: Path, guard: _MutationGuard) -> Path:
     if published is None or python.parent.resolve() / python.name != published.parent.resolve() / published.name:
         raise RuntimeError("inspection launcher is not bound to the recorded publication interpreter")
     command = [str(python), "-I", "-c", _launcher_script("hermes", root, None)]
-    if launcher.read_bytes() != f'#!/bin/sh\nexec {shlex.join(command)} "$@"\n'.encode("utf-8"):
+    if launcher.read_bytes() != f'#!/bin/sh\nexec {shlex.join(command)} "$@"\n'.encode():
         raise RuntimeError("inspection launcher is not bound to this runtime root")
     home = os.environ.get("HERMES_HOME")
     owner = owning_home_root(root)
@@ -297,7 +298,7 @@ def main(argv=None) -> int:
             command = [sys.executable, "-I", "-B", "-c",
                        "import sys; sys.path.insert(0, sys.argv.pop(1)); "
                        "from hermes_cli.inspection import main; raise SystemExit(main())",
-                       str(Path(__file__).resolve().parents[1]), *(argv if argv is not None else sys.argv[1:])]
+                       project_root_str(), *(argv if argv is not None else sys.argv[1:])]
             child = subprocess.run(_sandbox_command(command), close_fds=True, capture_output=True,
                                    text=True, encoding="utf-8", check=False)
             sys.stdout.write(child.stdout)

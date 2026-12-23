@@ -96,7 +96,7 @@ class RuntimeIdentity:
         }
 
     @classmethod
-    def from_value(cls, value: Mapping[str, Any]) -> "RuntimeIdentity":
+    def from_value(cls, value: Mapping[str, Any]) -> RuntimeIdentity:
         try:
             identity = cls(
                 protocol=int(value["protocol"]),
@@ -121,7 +121,10 @@ class RuntimeIdentity:
 
 
 def _module_root(module_root: Optional[os.PathLike[str] | str] = None) -> Path:
-    return Path(module_root or Path(__file__).resolve().parents[1]).resolve()
+    if not module_root:
+        from hermes_cli._startup_fast import project_root_str
+        module_root = project_root_str()
+    return Path(module_root).resolve()
 
 
 def current_host_epoch() -> str:
@@ -164,7 +167,7 @@ def process_start_time(pid: Optional[int] = None) -> int:
         ) from exc
     # Microseconds are stable across the parent/child psutil calls while
     # avoiding float-noise from the platform API.
-    return int(round(float(created) * 1_000_000))
+    return round(float(created) * 1_000_000)
 
 
 _PROCESS_START_TIME = int(time.time_ns())
@@ -270,7 +273,7 @@ def _runtime_stamp(root: Path) -> Path:
         # actual Python code directory in the output manifest (scripts/build/agent.py).
         out = stamp.parent.parent.parent
         try:
-            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8-sig"))
             code = Path(manifest["runtime"]["repoDir"])
             if (manifest["repo"] == "share/hermes-agent" and out / manifest["repo"] == stamp.parent
                     and code.is_absolute() and (code / "hermes_cli").resolve() == root / "hermes_cli"):

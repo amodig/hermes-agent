@@ -38,7 +38,7 @@ def _make_runtime_fixture(root: Path) -> None:
     """Small real install: production bootstrap, dynamic imports, and resources."""
     package = root / "hermes_cli"
     package.mkdir(parents=True)
-    for name in ("kanban_runtime.py", "kanban_runtime_generation.py",
+    for name in ("kanban_runtime.py", "kanban_runtime_generation.py", "_startup_fast.py",
                  "plugin_isolation.py", "worker_startup.py",
                  # The granted execution modules ride with the startup module: the
                  # dispatcher grant retention imports the parsing helpers there.

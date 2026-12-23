@@ -90,7 +90,7 @@ def test_retag_gate_is_per_board(db, tmp_path):
     assert db.sessions.retag_worker_sessions(str(board_b)) == 1
 
 
-from tests._fixtures.autonomous_boundary import stub_scope_capability  # noqa: F401
+from tests._fixtures.autonomous_boundary import stub_scope_capability
 
 
 @pytest.fixture(autouse=True)

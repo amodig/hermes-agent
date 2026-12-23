@@ -91,7 +91,7 @@ def test_review_tools_redact_handoff_and_route_changes(
 
 
 def test_kanban_link_remains_registered() -> None:
-    import tools.kanban_tools  # noqa: F401 - registers the tools
+    import tools.kanban_tools  # registers the tools
     from tools.registry import registry
 
     entry = registry.get_entry("kanban_link")

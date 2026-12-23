@@ -464,7 +464,7 @@ def test_write_pool_never_merges_cooldown_onto_reauthed_entry(classic_env):
 def test_dashboard_pool_manages_shared_root_from_named_profile(tmp_path, monkeypatch):
     """Adding/listing/removing shared keys must never target the launch profile."""
     import asyncio
-    import agent.secret_scope as secret_scope
+    from agent import secret_scope
     from fastapi import HTTPException
     from tui_gateway import launch_profile_policy
     from hermes_cli.web_models import CredentialPoolAdd

@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch  # noqa: F401
+from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch
 
 from hermes_cli import kanban as kanban_cli
 from hermes_cli import kanban_db as kb

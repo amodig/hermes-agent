@@ -239,12 +239,12 @@ def _launch_failure_or_shutdown(exc: BaseException, task_id: str) -> None:
 # plus a total size cap.
 _RECENT_WORKER_EXIT_TTL_SECONDS = 600
 _RECENT_WORKER_EXITS_MAX = 4096
-_recent_worker_exits: "dict[int, tuple[int, float]]" = {}
-_worker_pid_aliases: "dict[int, int]" = {}
+_recent_worker_exits: dict[int, tuple[int, float]] = {}
+_worker_pid_aliases: dict[int, int] = {}
 """Map retained launcher PIDs to the verified Hermes worker PID."""
-_worker_processes: "dict[int, Any]" = {}
+_worker_processes: dict[int, Any] = {}
 """Live submitter handles retained until the dispatcher reaps their children."""
-_worker_runtime_snapshots: "dict[int, Path]" = {}
+_worker_runtime_snapshots: dict[int, Path] = {}
 """Runtime generations retained until their worker's actual process exits."""
 
 
@@ -331,7 +331,7 @@ def _record_worker_exit(pid: int, raw_status: int) -> None:
             _recent_worker_exits.pop(_pid, None)
 
 
-def _classify_worker_exit(pid: int) -> "tuple[str, Optional[int]]":
+def _classify_worker_exit(pid: int) -> tuple[str, Optional[int]]:
     """``(kind, code)`` for a reaped worker PID: ``clean_exit`` (rc 0 while
     still ``running`` = protocol violation), ``rate_limited``
     (``KANBAN_RATE_LIMIT_EXIT_CODE``, never counts as a failure),
@@ -350,13 +350,13 @@ def _classify_worker_exit(pid: int) -> "tuple[str, Optional[int]]":
     return ("unknown", None)
 
 
-def reap_worker_zombies() -> "list[int]":
+def reap_worker_zombies() -> list[int]:
     """Reap exited workers without blocking; poll retained handles on Windows."""
     from hermes_cli.kanban_runtime_generation import sweep_runtime_generations
 
     _reap_worker_execution_journals()
     sweep_runtime_generations()
-    reaped: "list[int]" = []
+    reaped: list[int] = []
     if os.name != "nt":
         for launcher_pid in tuple(_worker_processes):
             try:
@@ -477,13 +477,14 @@ def _validate_worker_entrypoint() -> None:
     if not os.environ.get("HERMES_BIN", "").strip():
         return
     import sysconfig
+    from hermes_cli._startup_fast import project_root_str
 
     command = _dispatcher()._resolve_hermes_argv()
     canonical = {
         (Path(sysconfig.get_path("scripts")) / name).resolve()
         for name in ("hermes", "hermes.exe")
     }
-    canonical.add(Path(__file__).resolve().parents[1] / "hermes")
+    canonical.add(Path(project_root_str()) / "hermes")
     if len(command) == 1 and Path(command[0]).resolve() in canonical:
         return
     raise RuntimeError(
@@ -761,7 +762,7 @@ def _scope_activation_epoch(unit_name: str) -> Optional[int]:
             completed = subprocess.run(
                 [*systemctl, "--user", "--timestamp=unix", "show", unit_name,
                  "--property=ActiveEnterTimestamp", "--value"],
-                capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+                check=False, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
                 env=systemd_scope.systemd_user_bus_env(),
             )
             value = completed.stdout.strip().lstrip("@").strip()
@@ -852,7 +853,7 @@ def _orphan_scope_run(conn: sqlite3.Connection, owner: dict[str, Any]):
     return None
 
 
-def _run_worker_identity(run) -> "tuple[Optional[int], Any]":
+def _run_worker_identity(run) -> tuple[Optional[int], Any]:
     """``(pid, started_at)`` recorded for the worker of *run*.
 
     ``_set_worker_pid`` writes the run row's pair at spawn, and the worker's own
@@ -1053,7 +1054,7 @@ def _reconcile_worker_scope(
 
 def reconcile_orphan_worker_scopes(
     conn: sqlite3.Connection, *, apply: bool = True, board: Optional[str] = None,
-) -> "list[dict[str, Any]]":
+) -> list[dict[str, Any]]:
     """Reap worker scopes left standing by an attempt that already ended (#57).
 
     A transient ``systemd-run --scope`` unit stays ACTIVE while anything at all
@@ -1146,12 +1147,8 @@ def reconcile_orphan_worker_scopes(
 
 def _worker_project_plugins_enabled(env: dict[str, str]) -> bool:
     """Resolve only the discovery gate, without changing the dispatcher environment."""
-    import codecs
-    import io
-
-    from dotenv.main import DotEnv
-    from dotenv.variables import parse_variables
-    from hermes_cli.env_loader import _sanitized_env_content
+    from hermes_cli.dotenv_parser import parse_dotenv_file, parse_dotenv_text, resolve_dotenv_assignments
+    from hermes_cli.env_loader import _home_runs_elsewhere, dotenv_text_for_load
     from hermes_cli.managed_scope import get_managed_dir
     from utils import is_truthy_value
 
@@ -1160,31 +1157,20 @@ def _worker_project_plugins_enabled(env: dict[str, str]) -> bool:
     managed = get_managed_dir()
     # Match load_hermes_dotenv's profile/1Password/managed ordering. The sealed
     # source excludes .env, so the CLI's installation-root fallback is absent.
-    for path, override in (
-        (home / ".env", True),
-        (home / ".op.env", False),
-        (managed / ".env" if managed is not None else None, True),
-    ):
-        if path is None or not path.is_file():
+    layers = [] if _home_runs_elsewhere(home) else [(home / ".env", True), (home / ".op.env", False)]
+    if managed is not None:
+        layers.append((managed / ".env", True))
+    for path, override in layers:
+        if not path.is_file():
             continue
-        if path.name == ".op.env" and values.get("OP_SERVICE_ACCOUNT_TOKEN"):
-            continue
-        raw = path.read_bytes()
-        # .op.env is intentionally not sanitized by the child.
-        content = _sanitized_env_content(raw) if path.name == ".env" else None
-        if content is None:
-            try:
-                with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig") as stream:
-                    content = stream.read()
-            except UnicodeDecodeError:
-                content = raw.removeprefix(codecs.BOM_UTF8).decode("latin-1")
-        parsed = DotEnv(None, stream=io.StringIO(content)).parse()
-        resolved = {}
-        for name, value in parsed:
-            if value is not None:
-                context = {**values, **resolved} if override else {**resolved, **values}
-                value = "".join(atom.resolve(context) for atom in parse_variables(value))
-            resolved[name] = value
+        if path.name == ".op.env":
+            if values.get("OP_SERVICE_ACCOUNT_TOKEN"):
+                continue
+            # Like the child, never repair a NUL-damaged opt-in in .op.env.
+            assignments = parse_dotenv_file(path, strip_nul=False)
+        else:
+            assignments = parse_dotenv_text(dotenv_text_for_load(path.read_bytes()))
+        resolved = resolve_dotenv_assignments(assignments, values, override=override)
         for name, value in resolved.items():
             if value is not None and (override or name not in values):
                 values[name] = value

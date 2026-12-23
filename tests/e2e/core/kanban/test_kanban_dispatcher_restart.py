@@ -115,7 +115,7 @@ def test_dispatcher_sigkill_mid_tick_never_destroys_or_duplicates_cards(tmp_path
                  "from hermes_cli.kanban_runtime import runtime_identity; "
                  "from hermes_cli.kanban_runtime_generation import prepare_runtime_generation; "
                  "prepare_runtime_generation(runtime_identity())"],
-                cwd=str(board.root), env=board.env(), capture_output=True, text=True, timeout=300,
+                check=False, cwd=str(board.root), env=board.env(), capture_output=True, text=True, timeout=300,
             )
             assert prepared.returncode == 0, prepared.stderr
             created = {}

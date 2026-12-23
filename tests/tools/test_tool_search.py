@@ -1203,7 +1203,7 @@ class TestIssue41NativeCasCatalog:
         }
         completed = subprocess.run(
             [sys.executable, str(script)],
-            cwd=_REPO_ROOT,
+            check=False, cwd=_REPO_ROOT,
             env=env,
             capture_output=True,
             text=True,

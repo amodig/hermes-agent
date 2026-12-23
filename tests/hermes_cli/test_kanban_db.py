@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch  # noqa: F401
+from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch
 
 import sqlite_support
 from hermes_cli import kanban_db as kb
@@ -645,7 +645,9 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
     monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
 
     def spawn_via_real_boundary(task, workspace, board=None, **_kwargs):
-        kbd._restart_safe_worker_argv(task, ["hermes", "chat"])  # raises: real probe verdict, real _degrade()
+        kbd._restart_safe_worker_argv(
+            task, ["hermes", "chat"], preparation_id="a" * 32 if native_preclaim else None,
+        )
         raise AssertionError("unreachable")
 
     from types import SimpleNamespace
@@ -664,7 +666,8 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
             "SELECT status, block_kind, consecutive_failures, last_failure_error FROM tasks WHERE id = ?", (tid,),
         ).fetchone()
         assert (row["status"], row["block_kind"], row["consecutive_failures"]) == ("ready", None, 0)
-        assert "enable-linger" in row["last_failure_error"]
+        assert "restart-safe systemd scope" in row["last_failure_error"]
+        assert "systemd-run --user --scope is unavailable" in row["last_failure_error"]
         runs = conn.execute(
             "SELECT outcome, metadata FROM task_runs WHERE task_id = ? ORDER BY id", (tid,),
         ).fetchall()
@@ -2172,7 +2175,7 @@ def test_archive_non_running_task_does_not_attempt_termination(kanban_home):
         assert row is None
 
 
-from tests._fixtures.autonomous_boundary import stub_scope_capability  # noqa: F401
+from tests._fixtures.autonomous_boundary import stub_scope_capability
 
 
 @pytest.fixture(autouse=True)

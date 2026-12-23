@@ -627,7 +627,7 @@ def test_launch_external_worker_refuses_without_a_scope(
     """Managed gateway + no bus, through the real helper and real config plumbing:
     the fire is refused BEFORE the handoff, so no payload, no ack and no Popen is
     created from an uncertain attempt."""
-    import cron.scheduler as scheduler
+    from cron import scheduler
     from gateway import systemd_scope
 
     job = {"id": "job-1", "execution_id": "exec-1", "prompt": "work"}
@@ -1294,9 +1294,9 @@ def test_managed_gateway_restart_preserves_active_worker_and_single_side_effect(
     bearing -- while the survivor's scope is live a replacement is refused, and
     the slot returns only after the whole scope has emptied.
     """
-    import cron.delivery_queue as delivery_queue
-    import cron.executions as executions
-    import cron.scheduler as scheduler
+    from cron import delivery_queue
+    from cron import executions
+    from cron import scheduler
     from cron.jobs import create_job, use_cron_store
     from gateway.config import Platform, PlatformConfig
     from gateway.status import _pid_exists
@@ -1410,7 +1410,6 @@ def test_managed_gateway_restart_preserves_active_worker_and_single_side_effect(
             deadline = time.monotonic() + 120
             current = None
             worker_pid = None
-            worker_cgroup = ""
             while time.monotonic() < deadline:
                 if parent.poll() is not None:
                     pytest.fail(
@@ -1425,7 +1424,7 @@ def test_managed_gateway_restart_preserves_active_worker_and_single_side_effect(
                     except FileNotFoundError:
                         group = ""
                     if group.startswith(boundary.workers_group + "/"):
-                        worker_pid, worker_cgroup = candidate, group
+                        worker_pid = candidate
                         break
                 time.sleep(0.05)
             assert worker_pid is not None, (
@@ -1452,7 +1451,7 @@ def test_managed_gateway_restart_preserves_active_worker_and_single_side_effect(
                  f"--slice={boundary.workers_unit}",
                  "--unit", f"hermes-worker-replacement-{boundary.token}.scope",
                  "--", "/bin/true"],
-                capture_output=True, text=True, timeout=30,
+                check=False, capture_output=True, text=True, timeout=30,
                 env=fixture.user_bus_env(),
             )
             assert second.returncode != 0, "a second native worker was admitted"
@@ -1483,7 +1482,7 @@ def test_managed_gateway_restart_preserves_active_worker_and_single_side_effect(
                      f"--slice={boundary.workers_unit}",
                      "--unit", f"hermes-worker-after-{boundary.token}.scope",
                      "--", "/bin/true"],
-                    capture_output=True, text=True, timeout=30,
+                    check=False, capture_output=True, text=True, timeout=30,
                     env=fixture.user_bus_env(),
                 )
                 if freed.returncode == 0:

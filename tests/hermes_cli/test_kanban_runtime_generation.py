@@ -1048,7 +1048,7 @@ try:
 except BlockingIOError:
     print('busy')
 """, str(source), str(runtime_storage)],
-            env={**os.environ, "PYTHONPATH": str(source), "HERMES_HOME": str(source / "third-profile"),
+            check=False, env={**os.environ, "PYTHONPATH": str(source), "HERMES_HOME": str(source / "third-profile"),
                  "TMPDIR": str(probe_tmp), "TEMP": str(probe_tmp), "TMP": str(probe_tmp)},
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
         )

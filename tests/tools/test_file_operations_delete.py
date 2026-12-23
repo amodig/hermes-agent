@@ -20,8 +20,9 @@ def ops(tmp_path):
     return ShellFileOperations(env, cwd=str(tmp_path))
 
 
-def test_delete_file_removes_regular_file(ops, tmp_path):
-    target = tmp_path / "doomed.txt"
+@pytest.mark.parametrize("filename", ["doomed.txt", "a 'quoted' $name (ü).txt"])
+def test_delete_file_removes_regular_file(ops, tmp_path, filename):
+    target = tmp_path / filename
     target.write_text("bye", encoding="utf-8")
 
     result = ops.delete_file(str(target))

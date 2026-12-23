@@ -91,7 +91,7 @@ def test_branch_does_not_inherit_bot_chat_identity_or_teammate_tools(tmp_path, m
         def agent_for(sid):
             return AIAgent(session_db=db, persistence=db, session_id=sid, model="test-model", platform="cli",
                            provider="custom", base_url="http://localhost:1/v1", api_key="unused", quiet_mode=True,
-                           enabled_toolsets=[], skip_memory=True)
+                           enabled_toolsets=["todo"], skip_memory=True)
 
         seed_session(db, "parent", "cli", model="test-model")
         db.sessions.set_title("parent", "Bot Chat")
@@ -108,6 +108,8 @@ def test_branch_does_not_inherit_bot_chat_identity_or_teammate_tools(tmp_path, m
             try:
                 _restore_or_build_system_prompt(child, None, history)
                 assert not message_agent_authorized(child)
+                assert not ensure_message_agent_tool(child)
+                assert "message_agent" not in child.valid_tool_names
                 assert "Capability epoch:" not in child._cached_system_prompt
             finally:
                 child.close()

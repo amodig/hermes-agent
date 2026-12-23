@@ -27,7 +27,7 @@ def _run_generation_worker(
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [*prepared.command_prefix, *args],
-        cwd=cwd,
+        check=False, cwd=cwd,
         env={**os.environ, **prepared.env, **(env or {})},
         capture_output=True,
         text=True,

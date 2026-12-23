@@ -846,7 +846,7 @@ def test_bounded_show_projection_and_fingerprint_share_one_transaction(evidence_
     ("payload", '{"bad":NaN}'),
 ])
 def test_bounded_show_refuses_damaged_evidence(evidence_board, column, value):
-    kb, conn, tid = evidence_board
+    _kb, conn, tid = evidence_board
     table = {"payload": "task_events", "metadata": "task_runs", "lifecycle_contract": "tasks"}[column]
     key = "id" if table == "tasks" else "task_id"
     conn.execute(f"UPDATE {table} SET {column} = ? WHERE {key} = ?", (value, tid))
@@ -874,7 +874,7 @@ def test_bounded_show_expands_raw_slice_before_redacting(evidence_board):
 
 
 def test_bounded_show_escape_budget_and_nested_run_arrays(evidence_board, capsys):
-    kb, conn, tid = evidence_board
+    _kb, conn, tid = evidence_board
     body = "\x00" * 20000 + "é🦄 restriction: no production writes"
     conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (body, tid))
     metadata = {"a/~": [{"index": index, "restriction": "no writes " * 50} for index in range(250)]}
@@ -1043,7 +1043,7 @@ def evidence_worker(evidence_board, monkeypatch, tmp_path):
 def test_bounded_show_authenticated_worker_can_read_same_board_parent(evidence_worker, monkeypatch):
     from hermes_cli import worker_startup
 
-    kb, conn, tid, parent = evidence_worker
+    _kb, conn, tid, parent = evidence_worker
     assert _evidence({"section": "task"})["task_id"] == tid
     assert _evidence({"section": "task", "task_id": parent})["task_id"] == parent
     assert _evidence({"section": "task", "board": "other"},
@@ -1442,7 +1442,7 @@ def test_goal_mode_review_quarantine_requires_operator_context(
 ):
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
     from tests.hermes_cli.test_kanban_handoff import _repo, _commit
-    from tools import kanban_tools  # noqa: F401 — ensure registration
+    from tools import kanban_tools  # ensure registration
     from tools.registry import registry
 
     handler = registry.get_entry("kanban_block").handler
@@ -3156,7 +3156,7 @@ def test_a_deferred_history_row_never_reports_the_page_complete(evidence_board):
 
 def test_a_deferred_entry_never_reports_the_section_complete(evidence_board):
     """Same rule for container pages: an oversized child is not a delivered value."""
-    kb, conn, tid = evidence_board
+    _kb, conn, tid = evidence_board
     body = "b" * 40000
     conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (body, tid))
     conn.commit()

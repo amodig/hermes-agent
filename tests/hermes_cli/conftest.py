@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 
-from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch  # noqa: F401
+from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch
 
 
 @pytest.fixture

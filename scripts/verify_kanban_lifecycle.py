@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from hashlib import sha256
 import json
 import os
@@ -59,7 +59,7 @@ import subprocess
 import sys
 import tempfile
 import time
-import xml.etree.ElementTree as ET
+from xml.etree.ElementTree import ParseError
 
 
 PROTOCOL = 1
@@ -230,7 +230,7 @@ def _probe_identity(runtime_root: Path, python: str, *, layer: str) -> dict:
         env["HERMES_KANBAN_HOME"] = home
         result = subprocess.run(
             command,
-            cwd=runtime_root,
+            check=False, cwd=runtime_root,
             env=env,
             capture_output=True,
             text=True,
@@ -251,7 +251,7 @@ def _probe_identity(runtime_root: Path, python: str, *, layer: str) -> dict:
 def _native_manager_env() -> dict:
     if sys.platform != "linux" or not os.environ.get("XDG_RUNTIME_DIR") or not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
         raise RuntimeError("native dispatcher requires the explicit Linux user bus of a disposable VM")
-    uid = os.getuid()
+    uid = os.getuid()  # windows-footgun: ok — Linux-only native proof, guarded above
     runtime = Path(f"/run/user/{uid}")
     bus = runtime / "bus"
     if (not uid or os.environ["XDG_RUNTIME_DIR"] != str(runtime)
@@ -284,7 +284,7 @@ print(selected.resolve())
     env = {k: os.environ[k] for k in ("HOME", "HERMES_HOME") if k in os.environ}
     if maintenance:
         env = {"HOME": str(root.parent.parent), "HERMES_HOME": str(root.parent)}
-    result = subprocess.run([python, "-I", "-S", "-B", "-c", code, str(NATIVE_DRIVER)], cwd=root,
+    result = subprocess.run([python, "-I", "-S", "-B", "-c", code, str(NATIVE_DRIVER)], check=False, cwd=root,
                             env=env | {"PATH": os.defpath, "HERMES_DISABLE_LAZY_INSTALLS": "1"},
                             capture_output=True, text=True, timeout=15)
     if result.returncode or result.stdout.strip() != str(Path(sys.prefix).resolve()):
@@ -361,7 +361,7 @@ def _native_controller(command, runtime, env, proof_root, cleanup):
                 [command[0], "-I", "-S", "-B", "-c",
                  "import runpy,sys; sys.path.insert(0,sys.argv[1]); "
                  "runpy.run_path(sys.argv[2])['external_collection'](int(sys.argv[3]))",
-                 str(runtime), str(NATIVE_DRIVER), str(group)], cwd=runtime, env=env,
+                 str(runtime), str(NATIVE_DRIVER), str(group)], check=False, cwd=runtime, env=env,
                 capture_output=True, text=True, errors="replace", timeout=65,
             )
             if result.returncode:
@@ -386,7 +386,7 @@ runpy.run_path(sys.argv[1])['exclusive']()
         env = dict(PATH=os.defpath, HOME=home, HERMES_HOME=home, TMPDIR=home, HERMES_DISABLE_LAZY_INSTALLS="1",
                    HERMES_PROOF_NETNS=os.readlink("/proc/self/ns/net"), **_native_manager_env())
         result = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code, str(NATIVE_DRIVER)],
-                                cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                check=False, cwd=root, env=env, stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, timeout=65)
     if result.returncode:
         raise RuntimeError(f"final maintenance inventory failed: {result.stderr.strip()[-1000:]}")
@@ -476,7 +476,7 @@ def _dispatcher_materialization_check(
         try:
             result = _native_controller(command, runtime_root, env, proof_root, cleanup) if native else subprocess.run(
                 command,
-                cwd=profile,
+                check=False, cwd=profile,
                 env=env,
                 capture_output=True,
                 text=True,
@@ -668,8 +668,14 @@ def _parse_scenarios(stdout: str, junit: Path | None) -> list[dict]:
     if pending is not None:
         _append(pending, None)
     if junit is not None and junit.exists():
+        from defusedxml import ElementTree
+
+        try:
+            report = ElementTree.parse(junit)
+        except (ParseError, ValueError) as exc:
+            raise RuntimeError(f"unreadable JUnit report: {exc}") from exc
         scenarios = []
-        for case in ET.parse(junit).getroot().iter("testcase"):
+        for case in report.getroot().iter("testcase"):
             status = "passed"
             if case.find("skipped") is not None:
                 status = "skipped"
@@ -691,7 +697,7 @@ def _run_suite(layer: str, runtime_root: Path, python: str, junit: Path | None) 
             env = _installed_env(home, runtime_root)
             env.update(HERMES_PYTHON=python, HERMES_CONFORMANCE_RUNTIME_ROOT=str(runtime_root))
             result = subprocess.run([python, "-c", _installed_unittest_runner(), *map(str, TEST_FILES)],
-                                    cwd=runtime_root, env=env, capture_output=True, text=True,
+                                    check=False, cwd=runtime_root, env=env, capture_output=True, text=True,
                                     encoding="utf-8", errors="replace", timeout=300)
         return result.returncode, result.stdout + result.stderr, "python -c <installed conformance runner>", str(runtime_root)
     env = os.environ.copy()
@@ -715,7 +721,7 @@ def _run_suite(layer: str, runtime_root: Path, python: str, junit: Path | None) 
         cwd = REPO_ROOT
     result = subprocess.run(
         command,
-        cwd=cwd,
+        check=False, cwd=cwd,
         env=env,
         capture_output=True,
         text=True,
@@ -744,7 +750,7 @@ def _run_scenario_probe(layer: str, runtime_root: Path, python: str) -> tuple[in
     command = [python, "-m", "unittest", "-v", *TEST_MODULES]
     result = subprocess.run(
         command,
-        cwd=REPO_ROOT,
+        check=False, cwd=REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,
@@ -783,7 +789,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("native dispatcher proof requires --layer installed, --runtime-root and --policy-root")
 
     runtime_root = (args.runtime_root or REPO_ROOT).resolve()
-    created = datetime.now(timezone.utc).isoformat()
+    created = datetime.now(UTC).isoformat()
     receipt = {
         "schema_version": 2,
         "created_at": created,

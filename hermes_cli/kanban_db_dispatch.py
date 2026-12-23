@@ -179,7 +179,7 @@ class DispatchResult:
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
 
 
-def describe_suppression(results: Iterable[Optional["DispatchResult"]]) -> str:
+def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     """Name task-level and tick-level holds in dispatcher health warnings."""
     counts: dict[str, int] = {}
     pressure: Optional[str] = None
@@ -204,7 +204,7 @@ def describe_suppression(results: Iterable[Optional["DispatchResult"]]) -> str:
 
 
 
-def _exit_code_kind(code: int) -> "tuple[str, int]":
+def _exit_code_kind(code: int) -> tuple[str, int]:
     """Classify a worker exit regardless of whether a reaper or log observed it."""
     if code == 0:
         return ("clean_exit", 0)
@@ -2556,6 +2556,9 @@ def dispatch_once(
     The loser returns ``skipped_locked=True`` without DB writes. The native
     autonomous-worker boundary remains the final resource admission authority.
 
+    A supplied ``spawn_fn(task, workspace, board=board)`` is called once per
+    prepared claim. Supplying a callback does not grant execution authority.
+
     ``should_stop`` lets the owning gateway/daemon cancel in-flight launches as
     soon as it starts draining, so no worker is handed a card by a process that
     is going away.
@@ -2622,20 +2625,8 @@ def dispatch_once(
     return result
 
 
-def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -> Optional[int]:
-    """Back-compat: older spawn_fn signatures (and test stubs) accept only
-    ``(task, workspace)``; pass ``board`` only when the callable supports it."""
-    import inspect
-    try:
-        inspect.signature(spawn_fn).bind(task, workspace, board=board)
-    except (TypeError, ValueError):
-        return spawn_fn(task, workspace)
-    # A callback may already have launched before raising; never invoke it twice.
-    return spawn_fn(task, workspace, board=board)
-
-
 def _note_handoff_refusal(
-    task_id: str, version: int, error: dict[str, Any], result: "DispatchResult",
+    task_id: str, version: int, error: dict[str, Any], result: DispatchResult,
     *, lane: str, board: Optional[str],
 ) -> None:
     if any(item["task_id"] == task_id for item in result.handoff_refused):
@@ -2682,7 +2673,7 @@ def _note_handoff_refusal(
 
 
 def _note_claim_hold(
-    conn: sqlite3.Connection, task_id: str, result: "DispatchResult",
+    conn: sqlite3.Connection, task_id: str, result: DispatchResult,
     *, lane: str, board: Optional[str], expected_task=None,
 ) -> None:
     """Report a current handoff hold, never a historical refusal or a CAS winner.
@@ -2726,7 +2717,7 @@ def _launch_failure_phase(exc: BaseException) -> str:
     return "runtime_identity" if isinstance(exc, RuntimeIdentityError) else "launch"
 
 
-def _note_launch_cancelled(task_id: str, error: str, result: "DispatchResult") -> None:
+def _note_launch_cancelled(task_id: str, error: str, result: DispatchResult) -> None:
     """Record a launch the dispatcher cancelled on purpose.
 
     The card was never claimed, so there is nothing to undo in the DB and nothing
@@ -2741,7 +2732,7 @@ def _note_launch_cancelled(task_id: str, error: str, result: "DispatchResult") -
 
 
 def _pause_claimed_run_for_shutdown(
-    conn: sqlite3.Connection, claimed, result: "DispatchResult", exc: BaseException,
+    conn: sqlite3.Connection, claimed, result: DispatchResult, exc: BaseException,
 ) -> bool:
     """Cancel a claimed-but-ungranted launch and pause that exact run.
 
@@ -2768,8 +2759,8 @@ def _pause_claimed_run_for_shutdown(
 
 
 def _record_granted_spawn(
-    conn: sqlite3.Connection, claimed, launch: "WorkerLaunch", workspace: str,
-    result: "DispatchResult", board: Optional[str], count_spawn,
+    conn: sqlite3.Connection, claimed, launch: WorkerLaunch, workspace: str,
+    result: DispatchResult, board: Optional[str], count_spawn,
 ) -> bool:
     """Bookkeeping for a worker that has ALREADY received its grant.
 
@@ -3072,7 +3063,7 @@ def _dispatch_lane_task(
             claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
         # A callback may create commits before raising or returning no launch.
         spawn_entered = True
-        launch = _call_spawn_fn(spawn_fn, claimed, str(workspace), board)
+        launch = spawn_fn(claimed, str(workspace), board=board)
         if isinstance(launch, WorkerLaunch):
             pid = launch.pid
             launch_identity = launch.runtime_identity
@@ -3298,7 +3289,7 @@ def _dispatch_once_locked(
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
-    call ``spawn_fn(task, workspace_path, board) -> Optional[int]``, recording
+    call ``spawn_fn(task, workspace_path, board=board)`` or the embedded handoff, recording
     the PID so later ticks catch crashes before the TTL. Cap semantics:
     :func:`_tick_spawn_budget`."""
     result = DispatchResult()
@@ -3481,8 +3472,8 @@ def run_daemon(
         stop_event.wait(timeout=interval)
 
 
-from hermes_cli import kanban_worker_runtime as _kwr  # noqa: E402
-from hermes_cli import kanban_runtime as _kr  # noqa: E402
+from hermes_cli import kanban_worker_runtime as _kwr
+from hermes_cli import kanban_runtime as _kr
 
 WorkerLaunch = _kwr.WorkerLaunch
 WorkerLaunchInterrupted = _kwr.WorkerLaunchInterrupted
@@ -3509,7 +3500,7 @@ _restart_safe_worker_argv = _kwr._restart_safe_worker_argv
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.
-from hermes_cli import kanban_db as _kb  # noqa: E402
-from hermes_cli import kanban_db_connect as _kbc  # noqa: E402
-from hermes_cli import kanban_db_workspace as _kbw  # noqa: E402
-from hermes_cli import kanban_db_default_assignee as _kbda  # noqa: E402
+from hermes_cli import kanban_db as _kb
+from hermes_cli import kanban_db_connect as _kbc
+from hermes_cli import kanban_db_workspace as _kbw
+from hermes_cli import kanban_db_default_assignee as _kbda

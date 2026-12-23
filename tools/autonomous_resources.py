@@ -167,7 +167,7 @@ def check_ancestors(root, group: str, expected: Mapping[str, object]) -> dict:
     root = Path(root)
     directory = root / group.lstrip("/")
     effective = [None, None, None]
-    rows: List[dict] = []
+    rows: list[dict] = []
     while directory != root:
         try:
             values = [(directory / key).read_text(encoding="utf-8-sig").strip() for key in CGROUP_LIMITS]
@@ -243,7 +243,7 @@ def _cgroup_populated(directory: Path) -> Optional[bool]:
     return None
 
 
-def live_worker_scope_cgroups(root, manager_group: str) -> List[str]:
+def live_worker_scope_cgroups(root, manager_group: str) -> list[str]:
     """Cgroups of LIVE Hermes worker scopes under *manager_group*.
 
     Discovered from the cgroup tree rather than from gateway ancestry: a granted
@@ -257,7 +257,7 @@ def live_worker_scope_cgroups(root, manager_group: str) -> List[str]:
     )
     root = Path(root)
     directory = root / manager_group.lstrip("/")
-    found: List[str] = []
+    found: list[str] = []
     for candidate in sorted(directory.rglob(f"{WORKER_SCOPE_PREFIX}*{WORKER_SCOPE_SUFFIX}")):
         if not candidate.is_dir():
             continue
@@ -327,7 +327,7 @@ class _Snapshot:
     observed_at: Optional[float] = None
 
 
-def _user_manager_env() -> Dict[str, str]:
+def _user_manager_env() -> dict[str, str]:
     """Reach the same owned user bus as scoped spawns from a system service.
 
     This verifier is imported standalone by the CTO host check, so it cannot
@@ -366,7 +366,7 @@ def _user_manager_env() -> Dict[str, str]:
     return env
 
 
-def _show_units(names, *, system: bool = False) -> Dict[str, Dict[str, str]]:
+def _show_units(names, *, system: bool = False) -> dict[str, dict[str, str]]:
     """Read *names*' properties from the user manager, or the system one.
 
     An unknown unit is reported by systemd as ``LoadState=not-found`` with exit
@@ -374,13 +374,13 @@ def _show_units(names, *, system: bool = False) -> Dict[str, Dict[str, str]]:
     missing policy -- an absent unit must not be indistinguishable from an
     unqueried one.
     """
-    units: Dict[str, Dict[str, str]] = {}
+    units: dict[str, dict[str, str]] = {}
     for name in names:
         try:
             completed = subprocess.run(
                 ["systemctl", *(("show",) if system else ("--user", "show")),
                  "--property=" + ",".join(UNIT_PROPERTIES), "--", name],
-                capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                check=False, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
                 env=None if system else _user_manager_env(),
             )
         except (OSError, subprocess.SubprocessError) as exc:
@@ -394,12 +394,12 @@ def _show_units(names, *, system: bool = False) -> Dict[str, Dict[str, str]]:
     return units
 
 
-def _known_gateway_units(contract: _Contract) -> List[str]:
+def _known_gateway_units(contract: _Contract) -> list[str]:
     try:
         completed = subprocess.run(
             ["systemctl", "--user", "list-units", "--all", "--no-legend", "--plain",
              f"{contract.gateway_unit_prefix}*"],
-            capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+            check=False, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
             env=_user_manager_env(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -418,7 +418,7 @@ def _oomd_active() -> bool:
         completed = subprocess.run(
             ["systemctl", "show", "systemd-oomd.service",
              "--property=Id,LoadState,ActiveState,SubState,NeedDaemonReload"],
-            capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+            check=False, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         _fail(f"cannot establish systemd-oomd state ({exc})")
@@ -542,11 +542,11 @@ def _parse_oomd_dump(text: str) -> dict:
     return targets
 
 
-def _ancestor_unit_names(manager_group: str) -> List[str]:
+def _ancestor_unit_names(manager_group: str) -> list[str]:
     return ["-.slice", *Path(manager_group).parts[1:]]
 
 
-def _ancestor_units(names: List[str]) -> Dict[str, Dict[str, str]]:
+def _ancestor_units(names: list[str]) -> dict[str, dict[str, str]]:
     return _show_units(names, system=True)
 
 
@@ -685,7 +685,7 @@ def _require_shared_ancestors_clean(
     }
 
 
-def _require_gateways(snapshot: _Snapshot, aggregate: str, contract: _Contract) -> List[dict]:
+def _require_gateways(snapshot: _Snapshot, aggregate: str, contract: _Contract) -> list[dict]:
     """Every active gateway lives directly in the aggregate.
 
     A second gateway left behind in the interactive controls slice would keep

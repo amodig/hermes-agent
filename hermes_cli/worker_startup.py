@@ -77,7 +77,7 @@ class WorkerGrantContext:
     run_id: int
     preparation_id: str
     claim_lock: str
-    runtime_identity: "RuntimeIdentity"
+    runtime_identity: RuntimeIdentity
     #: Frozen explicit execution authority, when the dispatcher granted one.
     execution: Any = None
     #: Why the dispatcher withheld execution authority; descriptive, never authority.
@@ -136,7 +136,7 @@ def _require_path(value: Any, label: str, *, directory: bool) -> str:
     return text
 
 
-def _retain_worker_grant(grant: dict, actual: "RuntimeIdentity", *, dispatch=None) -> None:
+def _retain_worker_grant(grant: dict, actual: RuntimeIdentity, *, dispatch=None) -> None:
     """Keep the dispatcher's final grant as this process's only startup authority.
 
     Called by the worker bootstrap AFTER its final identity checks and BEFORE it

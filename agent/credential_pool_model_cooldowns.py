@@ -18,6 +18,7 @@ from typing import Any, Dict, Iterable, Optional, TYPE_CHECKING
 from agent.credential_pool_errors import (
     COOLDOWN_KIND_ENTITLEMENT, COOLDOWN_KIND_TRANSIENT, COOLDOWN_KIND_WINDOW, COOLDOWN_KINDS, bench_fields,
 )
+from agent.credential_pool_selection import with_disk_status
 from agent.credential_pool_timestamps import _parse_absolute_timestamp
 from agent.credential_sources import claude_code_row_off
 from agent.retry_utils import LIVE_RETRY_WAIT_CAP_S
@@ -190,8 +191,12 @@ def merge_row_model_cooldowns(
     (*base_fingerprint*) holds a peer's newer key, which keeps its place and its cooldowns.
     """
     disk_fingerprint = disk_entry.get("secret_fingerprint")
-    if base_fingerprint and disk_fingerprint and disk_fingerprint != base_fingerprint:
-        entry = {**entry, "secret_fingerprint": disk_fingerprint}
+    if base_fingerprint and disk_fingerprint and disk_fingerprint not in (base_fingerprint, entry.get("secret_fingerprint")):
+        # A stale writer's verdict must not be relabelled with another login's fingerprint.
+        entry = with_disk_status(entry, disk_entry)
+        entry["secret_fingerprint"] = disk_fingerprint
+        entry.pop("model_cooldowns", None)
+        entry.pop("model_cooldown_kinds", None)
     mem, disk = (row.get("access_token") or row.get("secret_fingerprint") or "" for row in (entry, disk_entry))
     if mem and disk and mem != disk:
         return entry, True

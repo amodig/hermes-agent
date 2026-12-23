@@ -4073,9 +4073,9 @@ from hermes_cli.kanban_db_connect import (
     init_db,
     write_txn,
 )
-from hermes_cli.kanban_db_lifecycle_completion import edit_task, set_priority  # noqa: E402
-from hermes_cli.kanban_db_graph import decompose_triage_task  # noqa: E402
-from hermes_cli.kanban_db_workspace import (  # noqa: E402
+from hermes_cli.kanban_db_lifecycle_completion import edit_task, set_priority
+from hermes_cli.kanban_db_graph import decompose_triage_task
+from hermes_cli.kanban_db_workspace import (
     _cleanup_workspace,
     _is_managed_scratch_path,
     _managed_scratch_path_info,
@@ -4102,7 +4102,7 @@ from hermes_cli.kanban_db_dispatch import (
     get_dispatch_guards,
     spawnable_lane_ids,
 )
-from hermes_cli.kanban_db_lifecycle import (  # noqa: E402
+from hermes_cli.kanban_db_lifecycle import (
     ArtifactPreservationError,
     _assert_no_lifecycle_role_references,
     _capture_acceptance,

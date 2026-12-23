@@ -448,7 +448,7 @@ def _host_worker_scopes() -> list[str]:
     completed = subprocess.run(
         ["systemctl", "--user", "show", "autonomous-workers.slice",
          "--property=ControlGroup", "--value"],
-        capture_output=True, text=True, timeout=30, env=fixture.user_bus_env(),
+        check=False, capture_output=True, text=True, timeout=30, env=fixture.user_bus_env(),
         stdin=subprocess.DEVNULL,
     )
     group = completed.stdout.strip()
@@ -546,7 +546,7 @@ def _second_worker_starts(boundary, bus_env, *, keep: bool = False) -> bool:
         return True
     if proc.poll() is None:
         subprocess.run(
-            ["systemctl", "--user", "stop", unit], env=bus_env,
+            ["systemctl", "--user", "stop", unit], check=False, env=bus_env,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
         )
         proc.wait(timeout=30)

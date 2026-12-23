@@ -529,13 +529,13 @@ def test_real_transient_slices_satisfy_the_boundary_for_a_real_launcher(tmp_path
         code = (
             "import os;"
             "from tools import autonomous_resources as ar;"
-            "ar._LIVE_CONTRACT = ar._Contract(**%r);"
+            f"ar._LIVE_CONTRACT = ar._Contract(**{boundary.contract_kwargs()!r});"
             "report = ar.check_autonomous_boundary(pid=os.getpid());"
             "print(report['launcher_cgroup'])"
-        ) % (boundary.contract_kwargs(),)
+        )
         completed = subprocess.run(
             boundary.launcher_argv([sys.executable, "-c", code], unit_suffix="adm"),
-            capture_output=True, text=True, timeout=60, env=fixture.user_bus_env(),
+            check=False, capture_output=True, text=True, timeout=60, env=fixture.user_bus_env(),
             cwd=str(Path(ar.__file__).resolve().parents[1]),
         )
         assert completed.returncode == 0, completed.stderr
@@ -833,7 +833,7 @@ def test_root_queries_are_option_safe_and_manager_specific(monkeypatch):
         return subprocess.CompletedProcess(argv, 0, "Id=-.slice\n", "")
 
     monkeypatch.setattr(ar.subprocess, "run", run)
-    monkeypatch.setattr(ar, "_user_manager_env", lambda: {})
+    monkeypatch.setattr(ar, "_user_manager_env", dict)
     ar._show_units(["-.slice"])
     ar._show_units(["-.slice"], system=True)
     assert "--user" in calls[0] and "--user" not in calls[1]

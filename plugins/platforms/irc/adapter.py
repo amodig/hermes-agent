@@ -304,10 +304,10 @@ class IRCAdapter(BasePlatformAdapter):
         self._host = _local_host() if self.coordination else ""
         self._session_id: Optional[str] = None
         self._address: Optional[str] = None
-        self._peers: Dict[str, Dict[str, str]] = {}
+        self._peers: dict[str, dict[str, str]] = {}
         self._inbox = deque(maxlen=INBOX_LIMIT)
-        self._hello_replies: Dict[str, float] = {}
-        self._hello_reply_tasks: Dict[str, asyncio.Task] = {}
+        self._hello_replies: dict[str, float] = {}
+        self._hello_reply_tasks: dict[str, asyncio.Task] = {}
         record_irc_startup_route(self.startup_route())
 
     def startup_route(self) -> dict:
@@ -440,7 +440,7 @@ class IRCAdapter(BasePlatformAdapter):
         await self._send_raw(f"JOIN {self.channel}")
         try:
             await asyncio.wait_for(self._joined.wait(), timeout=15.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             await self.disconnect()
             if self.has_fatal_error:
                 return False
@@ -550,7 +550,7 @@ class IRCAdapter(BasePlatformAdapter):
             self._request_dedupe.is_duplicate(key)
         return True
 
-    def status_payload(self) -> Dict[str, Any]:
+    def status_payload(self) -> dict[str, Any]:
         return {
             "connected": self.is_connected,
             "account": self.sasl_account,
@@ -563,14 +563,14 @@ class IRCAdapter(BasePlatformAdapter):
             "peers": sorted(self._peers.values(), key=lambda peer: (peer["account"], peer["address"])),
         }
 
-    def read_inbox(self, limit: int = 10) -> Dict[str, Any]:
+    def read_inbox(self, limit: int = 10) -> dict[str, Any]:
         if not self.coordination or not self.is_connected:
             return {"error": "not-connected"}
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= INBOX_READ_LIMIT:
             return {"error": "invalid-limit"}
         return {"untrusted": True, "entries": list(self._inbox)[-limit:]}
 
-    async def send_note(self, target, text, *, note_id=None) -> Dict[str, Any]:
+    async def send_note(self, target, text, *, note_id=None) -> dict[str, Any]:
         """Queue one advisory note; it is never a model turn, tool call or task change."""
         note_id = note_id or str(uuid.uuid4())
         error = lambda reason: {"noteId": note_id, "error": reason}
@@ -847,7 +847,7 @@ class IRCAdapter(BasePlatformAdapter):
             self._warn_timestamp(account, "missing")
             return
         try:
-            stamp = datetime.datetime.fromisoformat(tags["time"].replace("Z", "+00:00"))
+            stamp = datetime.datetime.fromisoformat(tags["time"])
             if stamp.tzinfo is None:
                 self._warn_timestamp(account, "naive")
                 return
@@ -1051,7 +1051,7 @@ class IRCAdapter(BasePlatformAdapter):
                     await self._send_raw(line)
             logger.info("IRC coordination request=%s outcome=%s", request_id, status)
             return SendResult(success=True, message_id=request_id)
-        except (OSError, ValueError, asyncio.TimeoutError):
+        except (TimeoutError, OSError, ValueError):
             return SendResult(success=False, error="unavailable")
 
     async def _finish_request(self, request_id, status, body):
@@ -1090,7 +1090,7 @@ class IRCAdapter(BasePlatformAdapter):
             async with asyncio.timeout(REQUEST_TIMEOUT):
                 await self._send_raw(line)
                 return await future
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return error("timeout")
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():

@@ -68,7 +68,6 @@ def worker_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     source = tmp_path / "install"
     MODULE._make_runtime_fixture(source)
     _install_profile_readers(source)
-    shutil.copy2(MODULE.RUNTIME_ROOT / "hermes_cli/_startup_fast.py", source / "hermes_cli/_startup_fast.py")
     prepared = []
 
     def prepare(_expected, *, workspace=None, profile_home=None, project_plugins_enabled=None):
@@ -140,7 +139,7 @@ def _capture_component(workspace, task):
 
 
 def _run_component(workspace, generation, env):
-    result = subprocess.run(generation.command_prefix, cwd=workspace, env=env, stdin=subprocess.DEVNULL,
+    result = subprocess.run(generation.command_prefix, check=False, cwd=workspace, env=env, stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
     observed = json.loads((workspace.parent / "receipt.json").read_text())
@@ -283,7 +282,8 @@ _PROJECT_PLUGIN_CAPTURE_CASES = [
     ("0", "profile", "utf-8", "HERMES_ENABLE_PROJECT_PLUGINS=1\n", True),
     ("1", "profile", "utf-8", "HERMES_ENABLE_PROJECT_PLUGINS=0\n", False),
     ("0", "profile", "utf-8", "WORKER_PROJECT_GATE=on\nHERMES_ENABLE_PROJECT_PLUGINS=${WORKER_PROJECT_GATE}\n", True),
-    ("1", "profile", "utf-8", "WORKER_PROJECT_GATE\nHERMES_ENABLE_PROJECT_PLUGINS=${WORKER_PROJECT_GATE:-1}\n", False),
+    # A bare key doesn't bind a value, so the profile's explicit default applies.
+    ("1", "profile", "utf-8", "WORKER_PROJECT_GATE\nHERMES_ENABLE_PROJECT_PLUGINS=${WORKER_PROJECT_GATE:-1}\n", True),
     ("1", "profile", "utf-8", "HERMES_ENABLE_PROJECT_PLUGINS\n", False),
     (None, "profile", "utf-8", "HERMES_ENABLE_PROJECT_PLUGINS\n", False),
     ("0", "profile", "utf-16", "HERMES_ENABLE_PROJECT_PLUGINS=1\n", True),
@@ -423,7 +423,7 @@ def test_standalone_refusal_precedes_executable_pth_and_cli(worker_setup, monkey
 def test_managed_gateway_worker_spawn_fails_closed_without_scope(
     worker_setup, monkeypatch, forbid_worker_spawn,
 ):
-    workspace, task = worker_setup
+    _workspace, task = worker_setup
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway-test")
     monkeypatch.setattr("gateway.systemd_scope._is_supervised_gateway_process", lambda: True)
     monkeypatch.setattr("gateway.systemd_scope._systemd_run_user_scope_available", lambda: False)
@@ -435,7 +435,7 @@ def test_managed_gateway_worker_spawn_fails_closed_without_scope(
 def test_managed_gateway_scope_builder_fails_closed_if_binary_disappears(
     worker_setup, monkeypatch, forbid_worker_spawn,
 ):
-    workspace, task = worker_setup
+    _workspace, task = worker_setup
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway-test")
     monkeypatch.setattr("gateway.systemd_scope._is_supervised_gateway_process", lambda: True)
     monkeypatch.setattr("gateway.systemd_scope._systemd_run_user_scope_available", lambda: True)
@@ -555,7 +555,7 @@ def test_real_user_systemd_places_probe_in_exact_worker_scope(worker_setup, monk
             [sys.executable, "-I", "-c", "from pathlib import Path; print(Path('/proc/self/cgroup').read_text())"],
             unit_suffix=suffix,
         )
-        result = subprocess.run(command, env=fixture.user_bus_env(), capture_output=True, text=True, timeout=30)
+        result = subprocess.run(command, check=False, env=fixture.user_bus_env(), capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, result.stderr
         group, = [line[3:] for line in result.stdout.splitlines() if line.startswith("0::")]
         assert group == f"{boundary.workers_group}/{unit}"
@@ -678,7 +678,7 @@ def test_worker_survives_a_real_user_service_restart(tmp_path, monkeypatch):
             ["systemd-run", "--user", "--scope", "--quiet", "--collect",
              f"--slice={boundary.workers_unit}", "--unit", f"{name}.scope",
              "--", "/bin/true"],
-            capture_output=True, text=True, timeout=30, env=bus_env,
+            check=False, capture_output=True, text=True, timeout=30, env=bus_env,
         )
 
     worker_pid = None
@@ -699,7 +699,7 @@ def test_worker_survives_a_real_user_service_restart(tmp_path, monkeypatch):
                  f"--property=StandardOutput=append:{service_log}",
                  f"--property=StandardError=append:{service_log}",
                  sys.executable, "-B", str(harness_py)],
-                capture_output=True, text=True, timeout=30, env=bus_env,
+                check=False, capture_output=True, text=True, timeout=30, env=bus_env,
             )
             assert launch.returncode == 0, launch.stderr
             deadline = time.monotonic() + 30
@@ -836,7 +836,7 @@ def test_occupied_native_slot_refuses_admission_and_reopens_on_release(tmp_path,
             "import json, os, sys\n"
             "sys.path.insert(0, sys.argv[1])\n"
             "from tools import autonomous_resources as ar\nfrom gateway import systemd_scope as pr\n"
-            "ar._LIVE_CONTRACT = ar._Contract(**%r)\n"
+            f"ar._LIVE_CONTRACT = ar._Contract(**{boundary.contract_kwargs()!r})\n"
             "out = {}\n"
             "try:\n"
             "    report = pr.require_autonomous_boundary()\n"
@@ -848,8 +848,7 @@ def test_occupied_native_slot_refuses_admission_and_reopens_on_release(tmp_path,
             "except ar.AutonomousResourceUnavailable as exc:\n"
             "    out['admission'] = 'drift'\n"
             "    out['admission_error'] = str(exc)\n"
-            "print('__ADMISSION__' + json.dumps(out, sort_keys=True))\n"
-            % (boundary.contract_kwargs(),),
+            "print('__ADMISSION__' + json.dumps(out, sort_keys=True))\n",
             encoding="utf-8",
         )
 
@@ -859,7 +858,7 @@ def test_occupied_native_slot_refuses_admission_and_reopens_on_release(tmp_path,
                     [sys.executable, "-B", str(probe), runtime_root],
                     unit_suffix="adm",
                 ),
-                capture_output=True, text=True, timeout=120, env=fixture.user_bus_env(),
+                check=False, capture_output=True, text=True, timeout=120, env=fixture.user_bus_env(),
             )
             assert completed.returncode == 0, completed.stderr
             for line in completed.stdout.splitlines():

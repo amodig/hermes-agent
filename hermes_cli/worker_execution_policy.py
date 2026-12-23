@@ -352,8 +352,8 @@ def capture_git_identity(workspace: str) -> Optional[dict[str, Any]]:
 def _run_git_probe(args: list[str]) -> str:
     env = _minimal_git_env(None)
     try:
-        result = subprocess.run(  # noqa: S603 -- fixed absolute executable
-            [_GIT, *args], cwd="/", env=env, stdin=subprocess.DEVNULL,
+        result = subprocess.run(  # fixed absolute executable
+            [_GIT, *args], check=False, cwd="/", env=env, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=GIT_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -855,7 +855,7 @@ def _workspace_head_from_identity(git: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
-def parse_grant_section(section: Any, grant: Any) -> "ExecutionAuthority":
+def parse_grant_section(section: Any, grant: Any) -> ExecutionAuthority:
     """Deep-freeze and cross-check the retained dispatcher grant section."""
     if not isinstance(section, Mapping):
         raise WorkerExecutionUnavailable("worker_execution_malformed", "worker execution grant is missing")

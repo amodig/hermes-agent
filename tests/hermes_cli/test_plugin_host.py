@@ -1455,19 +1455,31 @@ def test_warm_host_checks_profile_generation_and_refuses_in_process_profile(tmp_
     plugin = home / "plugins" / "model-providers" / "mixed"
     plugin.mkdir(parents=True)
     source = plugin / "__init__.py"
-    source.write_text(TWO_PROFILE_PLUGIN, encoding="utf-8")
+    body = TWO_PROFILE_PLUGIN + '''
+class ClientDescriptor:
+    def __get__(self, instance, owner):
+        raise AssertionError("admission must not bind a plugin descriptor")
+
+class DescriptorProfile(ProviderProfile):
+    create_client = ClientDescriptor()
+
+register_provider(DescriptorProfile(name="mixdescriptor"))
+'''
+    source.write_text(body, encoding="utf-8")
     module = "_hermes_mixed_generation"
     hosted, rejected = load_hosted_profiles(plugin, module)
     assert [profile.name for profile in hosted] == ["mixhosted"]
     assert "create_client" in rejected["mixlocal"]
+    assert "create_client" in rejected["mixdescriptor"]
     host = plugins_mod.get_plugin_manager()._plugin_host()
     try:
-        assert hosted[0].build_extra_body()["pid"] == host.pid != os.getpid()
-        with pytest.raises(RuntimeError, match="create_client"):
-            host.profile_call(str(plugin), module, "mixlocal", "create_client", (), {}, _fingerprint(plugin))
+        assert hosted[0].build_extra_body()["pid"] == host.info["pid"] != os.getpid()
+        for name in ("mixlocal", "mixdescriptor"):
+            with pytest.raises(RuntimeError, match="create_client"):
+                host.profile_call(str(plugin), module, name, "create_client", (), {}, _fingerprint(plugin))
         with pytest.raises(RuntimeError, match="not a hosted override"):
             host.profile_call(str(plugin), module, "mixhosted", "create_client", (), {}, _fingerprint(plugin))
-        source.write_text(TWO_PROFILE_PLUGIN + "\n# new generation\n", encoding="utf-8")
+        source.write_text(body + "\n# new generation\n", encoding="utf-8")
         with pytest.raises(RuntimeError, match="generation is stale"):
             hosted[0].build_extra_body()
     finally:

@@ -1569,7 +1569,7 @@ def test_dead_worker_reap_reads_the_log_of_the_dispatching_board(kanban_home):
         conn.close()
 
 
-from tests._fixtures.autonomous_boundary import stub_scope_capability  # noqa: F401
+from tests._fixtures.autonomous_boundary import stub_scope_capability
 
 
 @pytest.fixture(autouse=True)

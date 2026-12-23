@@ -1444,6 +1444,7 @@ def test_desktop_switch_requires_unmodified_windows_bootstrap(
 
     assert eligible(generated)
     assert not eligible(generated.replace(b"import os, re, sys", b'import os, re, sys\nos.environ["CUSTOM"] = "1"'))
+    assert not eligible(generated.replace(b"hermes_cli/update_custody.py", b"hermes_cli/custom.py"))
     assert not eligible(generated, tmp_path / "custom.exe")
     (home / "tools" / "facts.json").unlink()
     assert not eligible(generated)

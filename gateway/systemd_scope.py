@@ -198,14 +198,14 @@ def _slice_inherit_supported(binary: str) -> bool:
     if _IS_LINUX:
         try:
             result = subprocess.run(
-                [binary, "--help"], capture_output=True, stdin=subprocess.DEVNULL, timeout=3,
+                [binary, "--help"], check=False, capture_output=True, stdin=subprocess.DEVNULL, timeout=3,
             )
             supported = b"--slice-inherit" in (result.stdout or b"")
             if supported:
                 probe_unit = f"hermes-probe-inherit-{os.getpid()}-{uuid.uuid4().hex[:8]}"
                 result = subprocess.run(
                     _systemd_scope_argv(binary, probe_unit, "/bin/sh", "-c", "exit 0", slice_inherit=True),
-                    capture_output=True, stdin=subprocess.DEVNULL, timeout=3,
+                    check=False, capture_output=True, stdin=subprocess.DEVNULL, timeout=3,
                     env=systemd_user_bus_env(),
                 )
                 supported = result.returncode == 0

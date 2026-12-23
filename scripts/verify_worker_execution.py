@@ -687,7 +687,7 @@ def _launch(
     }
     tree_before = _tree_digest(workspace)
     worker_pid: int | None = None
-    setattr(state, "worker_pid", None)
+    state.worker_pid = None
     with boundary, worker_check, capacity:
         result = kbd.dispatch_once(
             connection, max_spawn=1, max_in_progress=4, max_in_progress_per_profile=4,
@@ -836,7 +836,6 @@ def _launch(
                 if worker_pid and not runtime._pid_alive(worker_pid):
                     break
                 time.sleep(0.2)
-    finally_kill = False
     final = kb.get_task(connection, review)
     events = connection.execute(
         "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (review,),

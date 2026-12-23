@@ -19,7 +19,7 @@ def run_probe(tmp_path, mode):
     home = tmp_path / 'state'
     env = dict(child_env(), HOME=str(tmp_path / 'user'), USERPROFILE=str(tmp_path / 'user'),
                HERMES_HOME=str(home), PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE='1', KANBAN_PROBE_MODE=mode)
-    result = subprocess.run([sys.executable, __file__], cwd=root, env=env, stdin=subprocess.DEVNULL,
+    result = subprocess.run([sys.executable, __file__], check=False, cwd=root, env=env, stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=560)
     assert result.returncode == 0, (result.stdout, result.stderr, [
         path.read_text(errors='replace')[-4000:] for path in home.glob('*.log')])

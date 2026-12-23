@@ -736,7 +736,7 @@ def test_historical_irc_request_native_socket_profile_scope_and_disconnect(home,
             ]:
                 result = await asyncio.to_thread(query_gateway_control, home, "irc-request", params=params, timeout=3)
                 assert result["error"] == error
-            reader, writer = await asyncio.open_unix_connection(str(resolve_client_socket_path(home)))
+            _reader, writer = await asyncio.open_unix_connection(str(resolve_client_socket_path(home)))
             writer.write(json.dumps({"protocol": 1, "verb": "irc-request", "params": {
                 "profile": "alpha", "target": PEER_ADDRESS, "question": "wait"}}).encode() + b"\n")
             await writer.drain()
@@ -944,7 +944,7 @@ def test_irc_advisory_verbs_initialize_secondary_profiles_with_one_default_worke
 
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: home.parent)
-    monkeypatch.setattr("hermes_cli.managed_scope.load_managed_env", lambda: {})
+    monkeypatch.setattr("hermes_cli.managed_scope.load_managed_env", dict)
     scope_threads = []
     load_scope = gateway.run._load_profile_secret_scope
 

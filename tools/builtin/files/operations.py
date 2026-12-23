@@ -917,7 +917,7 @@ class ShellFileOperations(FileOperations):
         On the local backend ``sys.executable`` is always a working
         interpreter — and on Windows it dodges the Microsoft Store
         ``python``/``python3`` alias stub (exit 49, "Python was not
-        found") that otherwise breaks inline ``-c`` snippets. Remote
+        found") that otherwise breaks Python snippets. Remote
         backends (docker/ssh/...) don't have the agent's interpreter, so
         they fall back to ``python3`` on their own PATH (the ``python``
         fallback is handled at the call site).
@@ -927,21 +927,10 @@ class ShellFileOperations(FileOperations):
         return "python3"
 
     def _exec_python_snippet(self, snippet: str, py: str | None = None) -> ExecuteResult:
-        """Run a Python ``snippet`` in the terminal backend's interpreter.
-
-        Base64-encodes the snippet so it survives every shell/quoting layer
-        as pure ASCII: Windows ``subprocess`` list-arg quoting and ``bash``
-        double-quote processing both eat backslashes, which otherwise
-        corrupts Windows paths (``C:\\Users\\x``) and byte literals
-        (``b'\\xfe\\xff'``) embedded in a ``-c`` program. ``exec`` decodes
-        and runs it unchanged.
-        """
-        encoded = base64.b64encode(snippet.encode("utf-8")).decode("ascii")
+        """Pipe source directly so shell quoting cannot alter Windows paths or byte literals."""
         if py is None:
             py = self._python_interpreter_cmd()
-        return self._exec(
-            f"{py} -c \"import base64; exec(base64.b64decode('{encoded}').decode())\""
-        )
+        return self._exec(f"{py} -", stdin_data=snippet)
 
     def _try_read_utf16(self, path: str, offset: int, limit: int,
                         file_size: int) -> Optional[ReadResult]:
@@ -1493,13 +1482,13 @@ class ShellFileOperations(FileOperations):
         return get_write_denied_error(self._expand_path(path), verb=verb, entry=True)
 
     def delete_file(self, path: str) -> WriteResult:
-        """Delete a single file (directories rejected) via the backend's ``python -c``
+        """Delete a single file (directories rejected) via the backend's Python
         so one code path works on local/docker/ssh AND Windows shells (no ``rm``)."""
         denied = self.entry_write_denied(path, verb="Delete")
         if denied:
             return WriteResult(error=denied)
         path = self._expand_path(path)
-        # Path baked in via repr() for shell-independent quoting; no
+        # JSON string quoting keeps the path a literal; no
         # ``unlink(missing_ok=True)`` (a 3.7 remote interpreter lacks it).
         snippet = (
             "import shutil, pathlib, sys\n"

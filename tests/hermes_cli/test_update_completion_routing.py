@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from hermes_cli import main, main_web_build, update_cmd, update_cmd_zip, update_cmd_maint
-from tests.compat.old_updater_support import fresh_child, no_external_work  # noqa: F401
+from tests.compat.old_updater_support import fresh_child, no_external_work
 
 
 @pytest.mark.parametrize("hook,args,kwargs", [
@@ -85,7 +85,7 @@ def test_completion_child_can_lock_installation_after_parent_handoff(tmp_path, m
              "lock = installation_mutation_lock(sys.argv[2], blocking=False); "
              "lock.__enter__(); lock.__exit__(None, None, None)",
              str(root), str(tmp_path)],
-            cwd=tmp_path, capture_output=True, text=True, timeout=15,
+            check=False, cwd=tmp_path, capture_output=True, text=True, timeout=15,
         )
         assert result.returncode == 0, result.stderr
         return {"exit_code": 0, "receipt": None, "windows_resume": None}

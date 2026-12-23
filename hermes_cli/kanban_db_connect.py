@@ -96,7 +96,7 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
                 )
             # Reads remain available during contention; claims require an open
             # attested under admission, not a later guess at a replaced path.
-            setattr(conn, "_hermes_kanban_file_identity", identity)
+            conn._hermes_kanban_file_identity = identity
             conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
         except BaseException:
             with contextlib.suppress(Exception):

@@ -3,10 +3,9 @@
 Unit contracts first (retry authority, the live run/claim proof, the recovery
 loop), then call-site behaviour, then the goal-mode veto as one table.
 
-Under the unified gateway runtime a dispatcher-spawned worker no longer runs the
-agent: ``hermes_cli.kanban_worker_client`` submits the claim to the profile owner,
-and the owner runs the turns in ``gateway.session_kanban.run_worker_turns`` against
-the bound frame's db/run/claim carrier. The call-site tests therefore drive that
+The legacy ``hermes_cli.kanban_worker_client`` reads an existing receipt from the
+profile owner. The owner runs the turns in ``gateway.session_kanban.run_worker_turns``
+against the bound frame's db/run/claim carrier. The call-site tests drive that
 real owner seam (real board, real claim, real lease proof) and read the outcome the
 dispatcher books — ``worker_exit_code`` — plus the client's exit/summary half. The
 exit mapping itself is ``hermes_cli.turn_exit.turn_exit_code`` (pinned row by row by
@@ -456,6 +455,7 @@ def owner_worker(tmp_path, clear_kanban_env, monkeypatch):
     from hermes_cli.kanban_db_connect import connect_closing
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    path = kb.init_db().resolve()
     for key, value in (("HERMES_KANBAN_TASK", "t_foreign"), ("HERMES_KANBAN_DB", str(tmp_path / "nope.db")),
                        ("HERMES_KANBAN_RUN_ID", "999"), ("HERMES_KANBAN_CLAIM_LOCK", "foreign")):
         monkeypatch.setenv(key, value)
@@ -465,11 +465,9 @@ def owner_worker(tmp_path, clear_kanban_env, monkeypatch):
     def install(script, *, goal_mode=False, expires=None, recovery=None):
         if recovery is not None:
             monkeypatch.setenv("HERMES_KANBAN_TURN_RECOVERY", str(recovery))
-        kb.init_db()
-        path = kb.kanban_db_path()
         with connect_closing(path) as conn:
             task_id = kb.create_task(conn, title="recover", assignee="default")
-            task = kb.claim_task(conn, task_id, claimer="private-host:owner")
+            task = kb.claim_task(conn, task_id)
             assert task is not None
             with kb.write_txn(conn):
                 kb._append_event(conn, task_id, "worker_bound",
@@ -582,9 +580,8 @@ def test_claim_denial_stops_before_model_reentry(owner_worker, caplog):
 
 
 def test_worker_client_reports_the_owner_exit_and_reply(owner_worker, monkeypatch, capsys):
-    """The dispatcher-spawned process is the client half: it exits with the code the owner
-    booked for this exact attempt, ends its log with the attempt's reply, and writes the
-    exit trailer the dead-worker sweep reads — so an exhausted wall still releases as 75."""
+    """The receipt client prints this attempt's reply and exits with the owner's code.
+    The dead-worker sweep reads the exit trailer to release an exhausted wall as 75."""
     import asyncio
     from contextlib import asynccontextmanager
 
@@ -600,7 +597,9 @@ def test_worker_client_reports_the_owner_exit_and_reply(owner_worker, monkeypatc
 
         async def rpc(self, method, **params):
             submitted.append(method)
-            assert method == "kanban.run" and params["task_id"] == context["task_id"]
+            assert method == "kanban.run" and params["board"] == "default"
+            for key in ("task_id", "run_id", "claim_lock", "db"):
+                assert params[key] == context[key]
             return {"session_id": "s1", "receipt": {"status": "terminal", "admission_id": "a1"}}
 
     @asynccontextmanager

@@ -47,7 +47,7 @@ if _bootstrap_root not in sys.path:
     sys.path.insert(0, _bootstrap_root)
 
 _early_runtime_argv = sys.argv[1:]
-from hermes_cli import _startup_fast  # noqa: E402
+from hermes_cli import _startup_fast
 
 # A literal ``~``/``$VAR`` in HERMES_HOME must become absolute before any reader.
 _startup_fast.normalize_hermes_home_env()

@@ -80,7 +80,7 @@ def test_live_host_recaptures_a_rewritten_profile_source(tmp_path, monkeypatch):
         assert old is not None
         assert tuple(old.env_vars) == ("OLD_KEY",)
         assert old.ping() == {"code": "v1"}  # first use starts the host, which captures v1 here
-        host_pid = host.pid
+        host_pid = host.info["pid"]  # Popen may own a Windows venv launcher, not the interpreter.
         assert old.helper_mark() == "alpha"
 
         source.write_bytes(v2.encode("utf-8"))

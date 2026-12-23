@@ -194,7 +194,7 @@ toolsets:
     assert resolved != ["kanban"]
 
 
-from tests._fixtures.autonomous_boundary import stub_scope_capability  # noqa: F401
+from tests._fixtures.autonomous_boundary import stub_scope_capability
 
 
 @pytest.fixture(autouse=True)

@@ -30,7 +30,7 @@ from agent.redact_credential_stores import (
     may_have_assignment_key, redact_credential_store_lines,
 )
 from agent.redact_headers import (
-    SECRET_HEADER_NAME_LIST as SECRET_HEADER_NAME_LIST, _SECRET_HEADER_NAMES as _SECRET_HEADER_NAMES,
+    SECRET_HEADER_NAME_LIST, _SECRET_HEADER_NAMES,
     _COOKIE_HEADER_JSON_RE, _COOKIE_HEADER_JSON_UNTERMINATED_RE, _SECRET_HEADER_JSON_RE,
     _SECRET_HEADER_JSON_UNTERMINATED_RE, is_reference_value, json_header_value_is_credential,
     redact_authorization_headers, redact_cookie_assignments, redact_header_credentials,

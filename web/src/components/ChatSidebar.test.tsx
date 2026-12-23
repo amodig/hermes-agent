@@ -4,7 +4,6 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { EVENTS_CONNECT_TIMEOUT_MS, EVENTS_MAX_RECONNECT_ATTEMPTS } from '@/lib/events-reconnect'
-import { ChatSidebar } from './ChatSidebar'
 
 // Static on purpose: a dynamic import inside a test charges ChatSidebar's cold
 // module transform to that test's timeout, and a test that times out mid-import

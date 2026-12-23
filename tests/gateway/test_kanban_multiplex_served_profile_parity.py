@@ -112,7 +112,7 @@ def test_notifier_pings_run_under_the_subscribers_profile(served, monkeypatch):
     assert alpha_adapter.sent[0]["strict"] is True
 
 
-from tests._fixtures.autonomous_boundary import stub_scope_capability  # noqa: F401
+from tests._fixtures.autonomous_boundary import stub_scope_capability
 
 
 @pytest.fixture(autouse=True)

@@ -15,6 +15,7 @@ import tomllib
 from urllib.parse import urlsplit
 from zipfile import BadZipFile, ZipFile
 
+from hermes_cli._early_recovery import RECOVERY_CLOSURE
 from hermes_cli.bundle_migration._paths import _norm_path_key, _profile_homes
 from hermes_cli.bundle_migration.models import DowngradeRisk, SourceGitState
 
@@ -345,6 +346,7 @@ _V0236_MODULE_EVICTION = """\
     for name in [n for n in sys.modules if n.split('.')[0] in ('hermes_cli', 'hermes_bootstrap', 'hermes_constants', 'pm')]:
         del sys.modules[name]
 """
+_V0236_RECOVERY_CLOSURE = ("hermes_cli/_early_recovery.py", "hermes_cli/update_lock.py", "hermes_cli/update_custody.py")
 
 
 def _generated_launcher(path: Path, root: Path, python: Path) -> bool:
@@ -354,7 +356,12 @@ def _generated_launcher(path: Path, root: Path, python: Path) -> bool:
         return False
     # Vary only the trusted bundled template. Never normalize or run the checkout's script.
     current = _launchers._launcher_script(path.stem, root, None)
-    scripts = (current, current.replace(_launchers._MODULE_EVICTION, _V0236_MODULE_EVICTION))
+    fork_legacy = current.replace(_launchers._MODULE_EVICTION, _V0236_MODULE_EVICTION)
+    scripts = (current, fork_legacy)
+    # Upstream v0.23.6 embedded a smaller closure. Never rewrite a lookalike in the checkout path.
+    closure = repr(RECOVERY_CLOSURE)
+    if fork_legacy.count(closure) == _launchers._CLOSURE_REPAIR.count("__CLOSURE__"):
+        scripts += (fork_legacy.replace(closure, repr(_V0236_RECOVERY_CLOSURE)),)
     if path.suffix == ".exe":
         with ZipFile(path) as archive:
             return (

@@ -100,9 +100,9 @@ def remove_tree(path: Path) -> bool:
         if remaining or os.path.lexists(engine.storage):
             # Podman may recreate its graphroot while entering the namespace.
             try:
-                subprocess.run(  # noqa: S603 -- fixed executable, owned paths
+                subprocess.run(  # fixed executable, owned paths
                     engine.prefix + ["unshare", "/usr/bin/rm", "-rf", "--", str(engine.storage), *remaining],
-                    env=engine.env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=120.0,
+                    check=False, env=engine.env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=120.0,
                 )
             except (OSError, subprocess.SubprocessError):
                 pass
@@ -349,7 +349,7 @@ class Engine:
         if supervise is not None:
             supervise()
         try:
-            process = subprocess.Popen(  # noqa: S603 -- fixed executable and constructed argv
+            process = subprocess.Popen(  # fixed executable and constructed argv
                 [*self.prefix, *args], cwd=str(self.run_root), env=self.env(),
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
@@ -993,7 +993,7 @@ def _make_scratch(run_root: Path, name: str) -> Path:
 
 
 def _attest_expiry(
-    container: Container, spec: "_Spec", deadline: float, *, keeper: bool = False,
+    container: Container, spec: _Spec, deadline: float, *, keeper: bool = False,
 ) -> None:
     """Every container's own conmon deadline must fit the invocation deadline.
 
@@ -1440,7 +1440,7 @@ def run_verification(
             "recipe": str(recipe.get("id")),
             "policy_digest": authority.policy_digest,
             "grant_digest": authority.bound_digest,
-            "runtime_identity": getattr(getattr(grant, "runtime_identity", None), "as_dict", lambda: {})(),
+            "runtime_identity": getattr(getattr(grant, "runtime_identity", None), "as_dict", dict)(),
             "images": {
                 reference: {"image_id": entry["image_id"], "archive_sha256": entry["sha256"]}
                 for reference, entry in images.items()

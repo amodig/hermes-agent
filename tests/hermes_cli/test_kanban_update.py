@@ -260,6 +260,7 @@ def test_claimed_update_is_rejected_and_run_history_links_and_comments_survive(
         assert after.version == claimed.version
         assert after.current_run_id == claimed.current_run_id
         assert after.claim_lock == claimed.claim_lock
+        assert kb.list_runs(conn, task_id) == before_runs
         after_events = [
             (event.kind, event.payload, event.run_id)
             for event in kb.list_events(conn, task_id)

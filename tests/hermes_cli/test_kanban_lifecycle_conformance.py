@@ -2523,7 +2523,7 @@ class KanbanLifecycleConformance(MODULE.KanbanConformanceFixture):
             try:
                 completed = subprocess.run(
                     prepared.command_prefix + ["runtime-identity", "--json"],
-                    env={**os.environ, **prepared.env}, capture_output=True, text=True, timeout=10,
+                    check=False, env={**os.environ, **prepared.env}, capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 self.assertTrue(same_code_identity(prepared.identity, json.loads(completed.stdout)))
@@ -2573,13 +2573,13 @@ assert recovery.recover_if_needed(project_root=root, argv=[]) is (sys.argv[3] ==
                 # Other test files share the interpreter installation, not this fixture's locks.
                 with patch.object(generations, "_runtime_storage_root", lambda: source / "runtime-storage"), generations.installation_mutation_lock(source):
                     deferred = subprocess.run(
-                        command + ["defer"], env=env, capture_output=True, text=True, timeout=10,
+                        command + ["defer"], check=False, env=env, capture_output=True, text=True, timeout=10,
                     )
                 self.assertEqual(deferred.returncode, 0, deferred.stderr)
                 self.assertFalse((source / "installer-ran").exists())
                 self.assertEqual((source / marker).read_text(encoding="utf-8"), "pid=0\n")
                 recovered = subprocess.run(
-                    command + ["recover"], env=env, capture_output=True, text=True, timeout=10,
+                    command + ["recover"], check=False, env=env, capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(recovered.returncode, 0, recovered.stderr)
                 self.assertTrue((source / "installer-ran").exists())
@@ -3564,7 +3564,7 @@ class KanbanPhaseAwareHandoff(MODULE.KanbanConformanceFixture):
         repo, base = self._repo()
         tid, validation, run = self._same_card_graph(repo)
         head = self._commit(repo, 1)
-        judge, patcher = self._judge(("implementation", "done"), ("review", "done"))
+        _judge, patcher = self._judge(("implementation", "done"), ("review", "done"))
         with patcher, patch("agent.auxiliary_client.get_text_auxiliary_client",
                             lambda *a, **k: (object(), "judge-double")):
             self._handoff("tool_request_review", tid, run, base, head)

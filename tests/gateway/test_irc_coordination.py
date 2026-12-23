@@ -89,7 +89,7 @@ def offline_consultations(monkeypatch):
 
 
 def frame(body, *, account=PEER, nick=None, destination="#agents", tags="", stamp=None):
-    stamp = stamp or datetime.datetime.now(datetime.timezone.utc).isoformat()
+    stamp = stamp or datetime.datetime.now(datetime.UTC).isoformat()
     return f"@account={account};time={stamp}{tags} :{nick or account}!u@host PRIVMSG {destination} :{body}"
 
 
@@ -592,7 +592,7 @@ async def test_required_capability_withdrawal_disconnects_and_stops_admission(ad
 @pytest.mark.asyncio
 async def test_timestamp_warnings_are_bounded_and_private(adapter, monkeypatch, caplog):
     adapter.handle_message = AsyncMock()
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     clock = [100.0]
     monkeypatch.setattr(irc, "time", SimpleNamespace(time=lambda: now.timestamp(), monotonic=lambda: clock[0]))
     adapter._connection_started = now.timestamp() - 1
@@ -640,7 +640,7 @@ async def test_timestamp_conversion_failures_warn_without_dispatch(adapter, monk
     def timestamp():
         raise error("private-platform-diagnostic")
 
-    stamp = SimpleNamespace(tzinfo=datetime.timezone.utc, timestamp=timestamp)
+    stamp = SimpleNamespace(tzinfo=datetime.UTC, timestamp=timestamp)
     monkeypatch.setattr(irc, "datetime", SimpleNamespace(
         datetime=SimpleNamespace(fromisoformat=lambda value: stamp)))
     await adapter._handle_line(raw)

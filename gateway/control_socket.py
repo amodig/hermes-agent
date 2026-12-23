@@ -551,7 +551,7 @@ class GatewayControlServer:
             # Release only when the actual thread exits, not when its asyncio wrapper is cancelled.
             future.add_done_callback(lambda completed: self._irc_wait_slots.release())
             return await asyncio.wait_for(asyncio.wrap_future(future), timeout=CONTROL_TIMEOUT)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return _irc_failure(request, "timeout")
         except RuntimeError:
             return _irc_failure(request, "unavailable")

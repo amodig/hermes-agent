@@ -390,7 +390,7 @@ def test_hard_exit_signals_the_scope_without_waiting_on_systemd(monkeypatch):
     spawn = Mock()
     monkeypatch.setattr(subprocess, "Popen", spawn)
     monkeypatch.setattr(registry, "_stop_systemd_unit", lambda *args: pytest.fail("blocking scope stop"))
-    monkeypatch.setattr(registry, "systemd_user_bus_env", lambda: {})
+    monkeypatch.setattr(registry, "systemd_user_bus_env", dict)
     monkeypatch.setattr(local.shutil, "which", lambda name: "/fixture/systemctl")
     monkeypatch.setattr(os, "getpgrp", lambda: 10)
     killpg = Mock()

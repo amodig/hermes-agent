@@ -327,7 +327,7 @@ def test_native_ambient_input_refused_before_any_launch(ambient, tmp_path, monke
     marker.touch()
     lstat = Path.lstat
     monkeypatch.setattr(Path, "lstat", lambda p: lstat(tmp_path / "managed") if p == Path("/etc/hermes") else lstat(p))
-    monkeypatch.setattr(v, "_native_manager_env", lambda: {})
+    monkeypatch.setattr(v, "_native_manager_env", dict)
     monkeypatch.setattr(v.subprocess, "run", lambda *a, **k: pytest.fail("launched before checking ambient inputs"))
     assert v.main(["--layer", "installed", "--native-dispatcher", "--runtime-root", str(tmp_path),
                    "--policy-root", str(tmp_path), "--receipt", str(receipt)]) == 2
@@ -386,7 +386,7 @@ def test_native_exception_cleanup_observes_and_never_stops_scopes(tmp_path, monk
 
     proc = SimpleNamespace(stdin=BytesIO(), wait=lambda **kw: 0)
     monkeypatch.setattr(native.subprocess, "Popen", lambda *a, **kw: proc)
-    monkeypatch.setattr(native, "listed_units", lambda: [])
+    monkeypatch.setattr(native, "listed_units", list)
     monkeypatch.setattr(native, "exclusive", lambda: calls.append("exclusive"))
     monkeypatch.setattr(waiting, "wait_until", once)
     with pytest.raises(RuntimeError, match="residual" if residual else "proof failed"):
@@ -453,7 +453,8 @@ def test_installed_identity_uses_production_reader_without_booting_cli(tmp_path)
     import shutil
     package = tmp_path / "hermes_cli"
     package.mkdir()
-    for path in ("hermes_cli/kanban_runtime.py", "hermes_cli/kanban_runtime_generation.py", "hermes_constants.py"):
+    for path in ("hermes_cli/kanban_runtime.py", "hermes_cli/kanban_runtime_generation.py",
+                 "hermes_cli/_startup_fast.py", "hermes_constants.py"):
         shutil.copyfile(SCRIPT.parents[1] / path, tmp_path / path)
     (package / "__init__.py").write_text('__version__ = "fixture"\n')
     (package / "main.py").write_text("raise SystemExit('CLI boot is forbidden')\n")
@@ -496,7 +497,7 @@ assert not lazy_installs_allowed() and sys.executable == sys.argv[3] and 'MANAGE
     prefix = native.service_python(env)
     child = ["-c", script, str(root), str(SCRIPT.parents[1]), sys.executable]
     for launch, expected in ((prefix, 0), ([p for p in prefix if p != "HERMES_DISABLE_LAZY_INSTALLS=1"], 1)):
-        proc = subprocess.run([*launch, *child], cwd=root, env={"PATH": os.defpath, "MANAGER_SECRET": "not-forwarded"},
+        proc = subprocess.run([*launch, *child], check=False, cwd=root, env={"PATH": os.defpath, "MANAGER_SECRET": "not-forwarded"},
                               capture_output=True, text=True, timeout=15)
         assert proc.returncode == expected, proc.stderr
         if expected:
@@ -549,7 +550,7 @@ def test_outer_timeout_rechecks_collection_and_preserves_uncollected_home(tmp_pa
               "gateways": [], "worker_scopes": []}
     monkeypatch.setattr(resources, "CGROUP_ROOT", tmp_path)
     monkeypatch.setattr(resources, "check_autonomous_boundary", lambda *, pid: report)
-    monkeypatch.setattr(native, "listed_units", lambda: [])
+    monkeypatch.setattr(native, "listed_units", list)
     monkeypatch.setattr(native, "expose_drivers", lambda: None)  # pytest already owns tests.*
     def once(predicate, **kw):
         if not predicate():
@@ -590,7 +591,7 @@ def test_native_refuses_before_service_on_preflight_failure(tmp_path, monkeypatc
         if stop == name:
             raise RuntimeError(f"refused {name}")
 
-    monkeypatch.setattr(v, "_native_manager_env", lambda: {})
+    monkeypatch.setattr(v, "_native_manager_env", dict)
     monkeypatch.setattr(v.runpy, "run_path", lambda _: {
         "no_ambient_inputs": lambda _: None, "armed_guest": lambda: gate("authorization")})
     monkeypatch.setattr(v, "_committed_interpreter", lambda *args: gate("commitment"))

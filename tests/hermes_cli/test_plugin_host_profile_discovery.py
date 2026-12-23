@@ -71,6 +71,9 @@ def test_discovery_then_rpc_reuses_instance_and_refreshes_source_generation(tmp_
     bytecode = Path(py_compile.compile(str(late), doraise=True,
                                      invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP))
     original_bytecode = bytecode.read_bytes()
+    # Settle both discovery roots so a slow extraction cannot trigger a rescan on the next lookup.
+    for root in (home / "plugins", plugin_dir.parent):
+        os.utime(root, ns=(stamp, stamp))
 
     manager = plugins_mod.get_plugin_manager()
     host = manager._plugin_host()

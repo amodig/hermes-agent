@@ -77,7 +77,7 @@ _MAX_BODY = 20_000
 _MAX_LIMIT = 50
 _DEFAULT_LIMIT = 20
 
-_OPERATIONS: Dict[str, Mapping[str, frozenset]] = {
+_OPERATIONS: dict[str, Mapping[str, frozenset]] = {
     "github_issue_list": {"required": frozenset({"repo"}), "optional": frozenset({"state", "limit"})},
     "github_issue_view": {"required": frozenset({"repo", "number"}), "optional": frozenset()},
     "github_issue_create": {"required": frozenset({"repo", "title"}), "optional": frozenset({"body"})},
@@ -147,7 +147,7 @@ def _repo(value: Any) -> str:
     return text
 
 
-def _validate(args: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
+def _validate(args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     if not isinstance(args, Mapping):
         raise _Refuse("arguments must be an object")
     operation = args.get("operation")
@@ -167,7 +167,7 @@ def _validate(args: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
     if missing:
         raise _Refuse(f"{operation}: missing required parameter(s): {', '.join(missing)}")
 
-    clean: Dict[str, Any] = {"operation": operation}
+    clean: dict[str, Any] = {"operation": operation}
     if "repo" in args:
         clean["repo"] = _repo(args["repo"])
     if "number" in args:
@@ -219,7 +219,7 @@ def _wrapper() -> Path:
     return path
 
 
-def _operation_argv(operation: str, clean: Mapping[str, Any], wrapper: Path) -> List[str]:
+def _operation_argv(operation: str, clean: Mapping[str, Any], wrapper: Path) -> list[str]:
     """The exact argv for *operation*; every element is fixed by the table."""
     w = str(wrapper)
     if operation == "github_issue_list":
@@ -250,7 +250,7 @@ def _operation_argv(operation: str, clean: Mapping[str, Any], wrapper: Path) -> 
     raise _Refuse(f"{operation}: no fixed execution")
 
 
-def _payload_env(home: Path) -> Dict[str, str]:
+def _payload_env(home: Path) -> dict[str, str]:
     """The child's entire environment. Nothing inherited: no tokens, proxy or shell setup."""
     return {
         "HOME": str(home),
@@ -262,7 +262,7 @@ def _payload_env(home: Path) -> Dict[str, str]:
     }
 
 
-def _resolve(name: str) -> List[str]:
+def _resolve(name: str) -> list[str]:
     from hermes_platform.resolver import locate_command
 
     command = list(locate_command(name).command or ())
@@ -279,7 +279,7 @@ _EFFECTIVE_KEYS = {
 }
 
 
-def _memory_bounds(workers_effective: Mapping[str, Any]) -> Tuple[int, int]:
+def _memory_bounds(workers_effective: Mapping[str, Any]) -> tuple[int, int]:
     """512MiB, clamped down to whatever finite bound the worker slice already carries."""
     bound = MEMORY_BYTES
     for systemd_key in ("MemoryHigh", "MemoryMax"):
@@ -292,8 +292,8 @@ def _memory_bounds(workers_effective: Mapping[str, Any]) -> Tuple[int, int]:
 
 
 def _service_argv(
-    payload: List[str], *, slice_unit: str, memory_high: int, memory_max: int, home: Path,
-) -> List[str]:
+    payload: list[str], *, slice_unit: str, memory_high: int, memory_max: int, home: Path,
+) -> list[str]:
     return [
         *_resolve("systemd-run"),
         "--user", "--quiet", "--pipe", "--wait", "--collect",
@@ -319,19 +319,19 @@ def _service_argv(
 # Launch: readiness gate, placement proof, then the grant
 # --------------------------------------------------------------------------
 
-def _systemctl(argv: List[str]) -> Optional[subprocess.CompletedProcess]:
+def _systemctl(argv: list[str]) -> Optional[subprocess.CompletedProcess]:
     from gateway.systemd_scope import systemd_user_bus_env
 
     try:
         return subprocess.run(
-            argv, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
+            argv, check=False, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
             env=systemd_user_bus_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
 
 
-def _unit_properties() -> Optional[Dict[str, str]]:
+def _unit_properties() -> Optional[dict[str, str]]:
     """One read of the control service's own properties, or None when unreadable."""
     completed = _systemctl([
         *_resolve("systemctl"), "--user", "show", CONTROL_UNIT,
@@ -389,7 +389,7 @@ def _verify_launch(
 
     try:
         actual_start = process_start_time(pid)
-    except Exception as exc:  # noqa: BLE001 - unreadable identity is a refusal
+    except Exception as exc:  # unreadable identity is a refusal
         return f"service PID {pid} start time is unreadable ({exc})"
     if int(readiness.get("start_time") or 0) != int(actual_start):
         return f"service PID {pid} start time changed after readiness"
@@ -419,7 +419,7 @@ def _verify_launch(
             Path("/sys/fs/cgroup"), expected_group,
             {"MemoryHigh": memory_high, "MemoryMax": memory_max, "MemorySwapMax": 0},
         )["effective_limits"]
-    except Exception as exc:  # noqa: BLE001 - unreadable limits are a refusal, not a crash
+    except Exception as exc:  # unreadable limits are a refusal, not a crash
         return f"effective limits for {expected_group} are unreadable ({exc})"
     for key, expected in (("MemoryHigh", memory_high), ("MemoryMax", memory_max),
                           ("MemorySwapMax", 0)):
@@ -432,10 +432,12 @@ def _verify_launch(
     return None
 
 
-def _runtime_fields() -> Dict[str, Any]:
+def _runtime_fields() -> dict[str, Any]:
     """Code/generation identity of the running runtime. Never environment or secrets."""
+    from hermes_cli._startup_fast import project_root_str
+
     generation = os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION")
-    fields: Dict[str, Any] = {"module_root": str(Path(__file__).resolve().parent.parent)}
+    fields: dict[str, Any] = {"module_root": project_root_str()}
     if generation:
         try:
             from hermes_cli.kanban_runtime_generation import generation_manifest
@@ -444,18 +446,18 @@ def _runtime_fields() -> Dict[str, Any]:
             fields["code"] = identity.get("code_sha")
             fields["generation"] = identity.get("generation")
             return fields
-        except Exception:  # noqa: BLE001 - identity is evidence, never a launch gate
+        except Exception:  # identity is evidence, never a launch gate
             fields["generation"] = generation
     try:
         from hermes_cli.kanban_runtime import _git_sha
 
         fields["code"] = _git_sha(Path(fields["module_root"]))
-    except Exception:  # noqa: BLE001
+    except Exception:
         fields["code"] = None
     return fields
 
 
-def _run_operation(operation: str, clean: Mapping[str, Any]) -> Dict[str, Any]:
+def _run_operation(operation: str, clean: Mapping[str, Any]) -> dict[str, Any]:
     wrapper = _wrapper()
     home = Path.home()
     try:
@@ -522,7 +524,7 @@ def _run_operation(operation: str, clean: Mapping[str, Any]) -> Dict[str, Any]:
             pass
 
     drain = _start_drain_thread(proc, output)
-    errors: List[bytes] = []
+    errors: list[bytes] = []
 
     stderr_kept = 0
 
@@ -559,7 +561,7 @@ def _run_operation(operation: str, clean: Mapping[str, Any]) -> Dict[str, Any]:
     stderr = b"".join(errors)
     text = output.render()
     truncated = getattr(output, "_total_chars", 0) > output.max_chars
-    result: Dict[str, Any] = {
+    result: dict[str, Any] = {
         "ok": exit_code == 0 and refusal is None,
         "operation": operation,
         "unit": CONTROL_UNIT,
@@ -587,9 +589,9 @@ def _run_operation(operation: str, clean: Mapping[str, Any]) -> Dict[str, Any]:
 # Read-only diagnostics
 # --------------------------------------------------------------------------
 
-def _diagnostics() -> Dict[str, Any]:
+def _diagnostics() -> dict[str, Any]:
     """Inventory the boundary and the control service; never mutate, never dispatch."""
-    payload: Dict[str, Any] = {
+    payload: dict[str, Any] = {
         "operation": "runtime_diagnostics",
         "unit": None,
         "caller": {"pid": os.getpid()},
@@ -597,7 +599,7 @@ def _diagnostics() -> Dict[str, Any]:
     }
     try:
         payload["caller"]["cgroup"] = process_cgroup(Path("/proc"), os.getpid())
-    except Exception as exc:  # noqa: BLE001 - per-read error, never a hard failure
+    except Exception as exc:  # per-read error, never a hard failure
         payload["reads"]["caller_cgroup"] = str(exc)
     try:
         placement = check_autonomous_placement(pid=os.getpid())
@@ -611,7 +613,7 @@ def _diagnostics() -> Dict[str, Any]:
             "aggregate": placement["aggregate_effective_limits"],
             "workers": placement["workers_effective_limits"],
         }
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         payload["caller"]["placement_ok"] = False
         payload["reads"]["placement"] = str(exc)
         try:
@@ -626,7 +628,7 @@ def _diagnostics() -> Dict[str, Any]:
                 "aggregate": inventory["aggregate_effective_limits"],
                 "workers": inventory["workers_effective_limits"],
             }
-        except Exception as inventory_error:  # noqa: BLE001
+        except Exception as inventory_error:
             payload["reads"]["inventory"] = str(inventory_error)
 
     properties = _unit_properties()
@@ -736,7 +738,7 @@ def _handle(args: Mapping[str, Any], **_kwargs) -> str:
         return json.dumps(_run_operation(operation, clean), ensure_ascii=False)
     except _Refuse as exc:
         return tool_error(f"{TOOL_NAME}: {exc}")
-    except Exception as exc:  # noqa: BLE001 - tool results never raise
+    except Exception as exc:  # tool results never raise
         return tool_error(f"{TOOL_NAME}: {exc}")
 
 

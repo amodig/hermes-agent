@@ -1070,9 +1070,7 @@ def _get_lifecycle_state(
             validation_accepted = False
     required_review_ok = review_accepted
     required_validation_ok = validation_accepted
-    if row["status"] == "archived":
-        state["acceptance"] = "stale"
-    elif state["diagnostics"] and any(
+    if row["status"] == "archived" or any(
         d in {"candidate_missing", "candidate_head_mismatch", "goal_revision_stale", "role_conflict"}
         for d in state["diagnostics"]
     ):

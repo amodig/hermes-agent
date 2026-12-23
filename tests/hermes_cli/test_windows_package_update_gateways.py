@@ -288,7 +288,8 @@ def start(tmp_path, monkeypatch):
     def _start(exe: str, seconds: float) -> subprocess.Popen:
         if not (folder / exe).exists():
             shutil.copy(shutil.which("sleep") or "/bin/sleep", folder / exe)
-        procs.append(subprocess.Popen([str(folder / exe), str(seconds)], stdin=subprocess.DEVNULL))
+        # Multicall coreutils dispatches on argv[0]; psutil must still see the renamed executable.
+        procs.append(subprocess.Popen(["sleep", str(seconds)], executable=folder / exe, stdin=subprocess.DEVNULL))
         return procs[-1]
 
     yield _start
@@ -305,7 +306,7 @@ def test_store_wait_returns_once_the_packages_other_processes_exit(tmp_path, sta
 
     result = release.pause(app.pid, tmp_path / "pause.json", wait_seconds=30)
 
-    assert gateway.poll() is not None
+    assert gateway.poll() == 0
     assert (result["all_exited"], result["remaining"]) == (True, [])
 
 

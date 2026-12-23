@@ -279,7 +279,7 @@ from tests._fixtures.live_system_guard import (
     _LIVE_SYSTEM_GUARD_BYPASS_MARK,
     _live_system_guard,
 )
-from tests._fixtures.autonomous_boundary import (  # noqa: F401 — registers here
+from tests._fixtures.autonomous_boundary import (  # registers here
     _stub_autonomous_boundary,
 )
 from tests._fixtures.fake_clock import fake_clock  # fixture registers here

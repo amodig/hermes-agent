@@ -92,10 +92,10 @@ class SafeRoot:
         with contextlib.suppress(OSError):
             os.close(self.fd)
 
-    def __enter__(self) -> "SafeRoot":
+    def __enter__(self) -> SafeRoot:
         return self
 
-    def __exit__(self, *_exc: Any) -> None:
+    def __exit__(self, *_exc: object) -> None:
         self.close()
 
     def _walk(self, parts: list[str], *, final_dir: bool) -> int:
@@ -370,10 +370,10 @@ class SyntheticGit:
             _refuse("git_metadata_unsafe", _bounded(exc))
         try:
             env = _minimal_git_env(None)
-            result = subprocess.run(  # noqa: S603 -- fixed absolute executable
+            result = subprocess.run(  # fixed absolute executable
                 [_GIT, "config", "--no-includes", "--file", f"/proc/self/fd/{fd}",
                  "--null", "--get-regexp", r"^(core\.repositoryformatversion|extensions\..*)$"],
-                cwd=str(self.root), env=env, stdin=subprocess.DEVNULL,
+                check=False, cwd=str(self.root), env=env, stdin=subprocess.DEVNULL,
                 capture_output=True, timeout=GIT_TIMEOUT_SECONDS, pass_fds=(fd,),
             )
         except (OSError, subprocess.SubprocessError) as exc:
@@ -452,8 +452,8 @@ class SyntheticGit:
             *harden_git_argv(args),
         ]
         try:
-            return subprocess.run(  # noqa: S603 -- fixed executable, validated argv
-                argv, cwd=str(cwd or self.root), env=env,
+            return subprocess.run(  # fixed executable, validated argv
+                argv, check=False, cwd=str(cwd or self.root), env=env,
                 stdin=subprocess.DEVNULL if input is None else None, input=input,
                 capture_output=True, timeout=GIT_TIMEOUT_SECONDS,
             )
@@ -535,7 +535,7 @@ def _git_tracked(git: SyntheticGit) -> dict[str, tuple[str, str]]:
 
 def _index_digest(git: SyntheticGit) -> str:
     try:
-        info = os.lstat(git.path / "index")
+        os.lstat(git.path / "index")
     except OSError:
         return "sha256:" + sha256_hex(b"missing-index")
     with open(git.path / "index", "rb") as handle:
@@ -1106,7 +1106,7 @@ def _diff_text(git: SyntheticGit, scope: list[str], path: Optional[str], target:
     drained = 0
     with open(target, "xb") as sink:
         try:
-            process = subprocess.Popen(  # noqa: S603 -- fixed executable, validated argv
+            process = subprocess.Popen(  # fixed executable, validated argv
                 argv, cwd=str(git.root), env=env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )

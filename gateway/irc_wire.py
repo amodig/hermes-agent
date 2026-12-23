@@ -208,7 +208,7 @@ class ResponseAssembly:
         request_id, status, part, total, body = parsed
         if request_id != self.request_id:
             return None
-        if len(f"PRIVMSG {destination} :{text}".encode("utf-8")) > IRC_BYTES - PREFIX_HEADROOM:
+        if len(f"PRIVMSG {destination} :{text}".encode()) > IRC_BYTES - PREFIX_HEADROOM:
             raise ValueError("response-too-long")
         if self.total is not None and total != self.total:
             raise ValueError("total-mismatch")

@@ -17,6 +17,7 @@ import errno
 import importlib.machinery
 import importlib.metadata
 import hashlib
+import io
 import importlib.util
 import json
 import os
@@ -78,7 +79,10 @@ def installation_mutation_lock(module_root=None, *, blocking=True):
     """
     if os.environ.get(_GENERATION_ENV):
         raise _error("immutable workers cannot mutate their installed runtime")
-    root = Path(module_root or Path(__file__).resolve().parents[1]).resolve()
+    if module_root is None:
+        from hermes_cli._startup_fast import project_root_str
+        module_root = project_root_str()
+    root = Path(module_root).resolve()
     keys = {root, Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()}
     target = os.environ.get("HERMES_LAZY_INSTALL_TARGET", "").strip()
     if target:
@@ -951,7 +955,7 @@ def _managed_activation(actual, attempt_id, pin):
     from hermes_cli import worker_startup
 
     limit = 4 * 1024 * 1024  # managed_worker.MAX_FRAME, without importing the worker before release
-    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)  # windows-footgun: ok — Linux-only managed activation
     signal.alarm(60)  # Also bounds a partial line from a stalled owner.
     try:
         line = sys.stdin.buffer.readline(limit + 1)
@@ -1023,7 +1027,7 @@ def _bootstrap():
             managed = _managed_activation(actual, sys.argv[2], sys.argv[3])
         except Exception:
             raise SystemExit("kanban_executor_grant_unavailable") from None
-        stream = os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0)
+        stream = io.FileIO(os.dup(sys.stdout.fileno()), "wb")
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())  # .pth output is never a protocol frame.
         os.environ["HERMES_HOME"] = managed["home"]
     elif os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH") or os.environ.get("HERMES_KANBAN_RUNTIME_FENCE"):

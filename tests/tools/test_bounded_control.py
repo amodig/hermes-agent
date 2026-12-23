@@ -608,10 +608,9 @@ def test_control_runs_beside_two_occupied_worker_slots(tmp_path, monkeypatch):
             # Both slots full: a third autonomous worker is refused.
             probe = _launch_in(boundary,
                 [sys.executable, "-c",
-                 "import os,sys;sys.path.insert(0,%r);"
+                 f"import os,sys;sys.path.insert(0,{str(_launch_repo())!r});"
                  "from tools.autonomous_resources import check_autonomous_boundary;"
-                 "import json;print(json.dumps(check_autonomous_boundary(pid=os.getpid())))"
-                 % str(_launch_repo())],
+                 "import json;print(json.dumps(check_autonomous_boundary(pid=os.getpid())))"],
                 env=_driver_env(_launch_repo(), boundary, home, "hermes-control-unused.service",
                                 {}, tmp_path / "probe.json"),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,

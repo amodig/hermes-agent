@@ -209,7 +209,7 @@ class FrozenDict(Mapping):
     def __repr__(self) -> str:
         return f"FrozenDict({self._data!r})"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, Mapping):
             return dict(self._data) == {str(k): v for k, v in other.items()}
         return NotImplemented
