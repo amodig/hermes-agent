@@ -783,7 +783,7 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
 
       if (promptOverlay && !fallThroughForScroll) {
         if (isCtrl(key, ch, 'c')) {
-          cancelOverlayFromCtrlC()
+          void cancelOverlayFromCtrlC()
         }
 
         return
@@ -802,7 +802,7 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
       }
 
       if (isCtrl(key, ch, 'c') || (key.escape && hasSensitivePrompt(overlay))) {
-        cancelOverlayFromCtrlC()
+        void cancelOverlayFromCtrlC()
       } else if (key.escape && overlay.sessions) {
         patchOverlayState({ sessions: false })
       }

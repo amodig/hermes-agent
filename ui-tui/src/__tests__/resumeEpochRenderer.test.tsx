@@ -92,8 +92,8 @@ it('resumes a successor with a reset epoch while retaining original attempted ad
     const attempted = queue.stage('ambiguous')
     attempted.settle!(false)
     const waiting = queue.enqueue('not attempted')
-    lifecycle.resumeById('old-session')
-    await vi.waitFor(() => expect(getUiState().sid).toBe('successor'))
+    await lifecycle.resumeById('old-session')
+    expect(getUiState().sid).toBe('successor')
     expect(getUiState().info?.execution_epoch).toBe('new')
     expect(getUiState().busy).toBe(false)
     expect(queue.queueRef.current.map(item => item.submissionId)).toEqual([attempted.submissionId, waiting.submissionId])
@@ -142,18 +142,20 @@ it('detaches the prior canonical subscription only after the replacement attache
   })
 
   try {
-    lifecycle.resumeById('a')
+    const resumeA = lifecycle.resumeById('a')
     await vi.waitFor(() => expect(pending).toHaveLength(1))
     pending.shift()!.resolve(result('a', 'sub-a'))
-    await vi.waitFor(() => expect(getUiState().sid).toBe('a'))
+    await resumeA
+    expect(getUiState().sid).toBe('a')
 
-    lifecycle.resumeById('b')
+    const resumeB = lifecycle.resumeById('b')
     await vi.waitFor(() => expect(pending).toHaveLength(1))
     expect(pending).toMatchObject([{ method: 'session.resume', params: { session_id: 'b' } }])
     expect(request).not.toHaveBeenCalledWith('session.detach', expect.anything())
 
     pending.shift()!.resolve(result('b', 'sub-b'))
-    await vi.waitFor(() => expect(getUiState().sid).toBe('b'))
+    await resumeB
+    expect(getUiState().sid).toBe('b')
     // A resume switch closes the view it leaves, as main's `session.close` did (`tui_close`).
     expect(request).toHaveBeenCalledWith('session.detach', {
       end_reason: 'tui_close', session_id: 'a', subscription_id: 'sub-a'
@@ -166,17 +168,19 @@ it('detaches the prior canonical subscription only after the replacement attache
 
     // A newer switch may win before an older response arrives. Adopt D first,
     // then release C's stale reply and clean up exactly C's returned token.
-    lifecycle.resumeById('c')
+    const resumeC = lifecycle.resumeById('c')
     await vi.waitFor(() => expect(pending.some(call => call.params.session_id === 'c')).toBe(true))
-    lifecycle.resumeById('d')
+    const resumeD = lifecycle.resumeById('d')
     await vi.waitFor(() => expect(pending.filter(call => call.method === 'session.resume')).toHaveLength(2))
     const cResume = pending.find(call => call.params.session_id === 'c')!
     const dResume = pending.find(call => call.params.session_id === 'd')!
     pending.splice(pending.indexOf(dResume), 1)
     dResume.resolve(result('d', 'sub-d'))
-    await vi.waitFor(() => expect(getUiState().sid).toBe('d'))
+    await resumeD
+    expect(getUiState().sid).toBe('d')
     pending.splice(pending.indexOf(cResume), 1)
     cResume.resolve(result('c', 'sub-c-stale'))
+    await resumeC
     await vi.waitFor(() => expect(request).toHaveBeenCalledWith('session.detach', {
       session_id: 'c', subscription_id: 'sub-c-stale'
     }))
@@ -259,20 +263,21 @@ it('waits for a delayed detach before reattaching the same canonical session', a
     stderr: new PassThrough() as any, patchConsole: false })
 
   try {
-    lifecycle.resumeById('a')
-    await vi.waitFor(() => expect(getUiState().sid).toBe('a'))
-    lifecycle.resumeById('b')
-    await vi.waitFor(() => expect(getUiState().sid).toBe('b'))
+    await lifecycle.resumeById('a')
+    expect(getUiState().sid).toBe('a')
+    await lifecycle.resumeById('b')
+    expect(getUiState().sid).toBe('b')
     await vi.waitFor(() => expect(releaseFirstADetach).toBeTypeOf('function'))
 
-    lifecycle.resumeById('a')
+    const switchBack = lifecycle.resumeById('a')
     await new Promise(resolve => setImmediate(resolve))
     expect(request.mock.calls.filter(
       ([method, params]) => method === 'session.resume' && params.session_id === 'a')).toHaveLength(1)
     releaseFirstADetach!()
-    await vi.waitFor(() => expect(request.mock.calls.filter(
-      ([method, params]) => method === 'session.resume' && params.session_id === 'a')).toHaveLength(2))
-    await vi.waitFor(() => expect(getUiState().sid).toBe('a'))
+    await switchBack
+    expect(request.mock.calls.filter(
+      ([method, params]) => method === 'session.resume' && params.session_id === 'a')).toHaveLength(2)
+    expect(getUiState().sid).toBe('a')
 
     emit('a', 'after switchback')
     expect(subscriptions.has('a')).toBe(true)

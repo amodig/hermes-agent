@@ -79,7 +79,7 @@ function mount(canonical = false, extra: (method: string, params: any) => unknow
     async submit(command: string) {
       composer.actions.setInput(command)
       await flush()
-      submission.submit(command)
+      await submission.submit(command)
       await flush()
     },
     close() {

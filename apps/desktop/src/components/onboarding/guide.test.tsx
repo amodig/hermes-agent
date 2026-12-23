@@ -125,7 +125,7 @@ it('releases the real provider picker for local settings and resumes only on req
   expect(window.location.hash).toBe('#/settings?tab=providers&pview=local')
   expect($desktopOnboarding.get().manual).toBe(false)
   expect(screen.queryByRole('dialog')).toBeNull()
-  expect(document.body.style.pointerEvents).not.toBe('none')
+  expect(globalThis.document.body.style.pointerEvents).not.toBe('none')
   fireEvent.click(screen.getByRole('button', { name: 'Configure local model' }))
   expect(settingsAction).toHaveBeenCalledOnce()
   expect(transport.request.mock.calls.some(([method]) => method === 'onboarding.set_run')).toBe(false)

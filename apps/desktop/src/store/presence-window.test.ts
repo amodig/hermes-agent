@@ -838,7 +838,7 @@ describe('can_alert by notification uses the check that sends the notification',
     const { gateway, socket } = await openGateway()
     $gateway.set(gateway)
     showChat()
-    notifyingHost()
+    await notifyingHost()
 
     stop = startPresenceReporter()
     document.dispatchEvent(new Event('keydown'))

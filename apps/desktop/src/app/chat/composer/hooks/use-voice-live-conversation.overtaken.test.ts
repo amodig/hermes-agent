@@ -104,8 +104,8 @@ describe('Live voice: an answer the user changed is never read out', () => {
     const handlers = transport.handlers.at(-1)!
     const session = transport.sessions.at(-1)!
     const request = { endMs: 1, speaker: 'user' as const, startMs: 0, text: 'warmest of Lisbon, Madrid and Paris' }
-    act(() => {
-      handlers.onDelegation('d1', [request])
+    await act(async () => {
+      await handlers.onDelegation('d1', [request])
     })
     hook.rerender({ busy: true })
     const wait = (ms: number) => act(async () => {
@@ -162,8 +162,8 @@ describe('Live voice: an answer the user changed is never read out', () => {
     turn.reply = voiceReply(false, ['a1', PARIS.text, parisAt])
     hook.rerender({ busy: false })
     await wait(300)
-    act(() => {
-      handlers.onDelegation('d2', [{ endMs: 3, speaker: 'user', startMs: 2, text: 'Actually, swap Paris for Rome.' }])
+    await act(async () => {
+      await handlers.onDelegation('d2', [{ endMs: 3, speaker: 'user', startMs: 2, text: 'Actually, swap Paris for Rome.' }])
     })
     act(() => handlers.onSpeakingChange?.(false))
     hook.rerender({ busy: true })
@@ -188,8 +188,8 @@ describe('Live voice: an answer the user changed is never read out', () => {
     turn.reply = voiceReply(false, ['b1', 'The build passed.', now()])
     hook.rerender({ busy: false })
     await wait(300)
-    act(() => {
-      handlers.onDelegation('d2', [{ endMs: 3, speaker: 'user', startMs: 2, text: 'Rerun it and deploy.' }])
+    await act(async () => {
+      await handlers.onDelegation('d2', [{ endMs: 3, speaker: 'user', startMs: 2, text: 'Rerun it and deploy.' }])
     })
     act(() => handlers.onSpeakingChange?.(false))
     hook.rerender({ busy: true })
@@ -288,8 +288,8 @@ describe('Live voice: a side question while Hermes works', () => {
     const handlers = transport.handlers.at(-1)!
     const session = transport.sessions.at(-1)!
     const request = { endMs: 1, speaker: 'user' as const, startMs: 0, text: "Compare this weekend's highs in Lisbon and Rome" }
-    act(() => {
-      handlers.onDelegation('d1', [request])
+    await act(async () => {
+      await handlers.onDelegation('d1', [request])
     })
     hook.rerender({ busy: true })
     const side = { endMs: 3, speaker: 'user' as const, startMs: 2, text: "What's the capital of Australia?" }

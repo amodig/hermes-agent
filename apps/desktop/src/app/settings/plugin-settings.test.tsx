@@ -63,7 +63,7 @@ function Harness() {
   )
 }
 
-const railItem = (id: string) => document.querySelector<HTMLButtonElement>(`[data-tour="nav-${id}"]`)
+const railItem = (id: string) => globalThis.document.querySelector<HTMLButtonElement>(`[data-tour="nav-${id}"]`)
 
 describe('Settings ▸ Plugins', () => {
   const disposers: Array<() => void> = []

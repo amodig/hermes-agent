@@ -411,7 +411,7 @@ it('preserves saved tabs when page unload closes the browser socket', async () =
   updateTerminalReviveBuffer(id, SAVED_HISTORY)
   render(<Harness id={id} />)
   await waitFor(() => expect(screen.getByText('open')).toBeTruthy())
-  act(() => window.dispatchEvent(new Event('beforeunload')))
+  act(() => void window.dispatchEvent(new Event('beforeunload')))
   expect(Socket.instances[0].readyState).toBe(3)
   expect($terminals.get().find(tab => tab.id === id)?.reviveBuffer).toBe(SAVED_HISTORY)
 })

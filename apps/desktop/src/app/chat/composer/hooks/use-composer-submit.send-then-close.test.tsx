@@ -128,7 +128,7 @@ async function openPage(onSubmit: ChatBarProps['onSubmit'], pending: unknown[] =
 }
 
 function closeWindow() {
-  act(() => window.dispatchEvent(new Event('pagehide')))
+  act(() => void window.dispatchEvent(new Event('pagehide')))
   cleanup()
   vi.resetModules()
 }

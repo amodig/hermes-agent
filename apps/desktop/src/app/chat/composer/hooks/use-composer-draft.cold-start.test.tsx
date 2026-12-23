@@ -94,7 +94,7 @@ describe('useComposerDraft — typing across the cold-start resume remount', () 
     // hook has already painted the adopted draft into a still-detached editor.
     function PortalSurface({ children }: { children: ReactNode }) {
       const anchorRef = useRef<HTMLDivElement>(null)
-      const [host] = useState(() => document.createElement('div'))
+      const [host] = useState(() => globalThis.document.createElement('div'))
 
       useLayoutEffect(() => {
         anchorRef.current?.appendChild(host)
@@ -122,7 +122,7 @@ describe('useComposerDraft — typing across the cold-start resume remount', () 
       </PortalSurface>
     )
 
-    await waitFor(() => expect(document.activeElement).toBe(editor))
+    await waitFor(() => expect(globalThis.document.activeElement).toBe(editor))
 
     const selection = window.getSelection()!
 
@@ -142,7 +142,7 @@ describe('useComposerDraft — typing across the cold-start resume remount', () 
 
     render(<EditableComposer scope="session-created" />)
 
-    await waitFor(() => expect(document.activeElement).toBe(editor))
+    await waitFor(() => expect(globalThis.document.activeElement).toBe(editor))
     expect(composerPlainText(editor!)).toBe('Hello, can you')
     expect(caretOffsetInEditor(editor!)).toBe('Hello, can you'.length)
   })
@@ -161,7 +161,7 @@ describe('useComposerDraft — typing across the cold-start resume remount', () 
     other.unmount()
     render(<EditableComposer scope="session-created" />)
 
-    await waitFor(() => expect(document.activeElement).toBe(editor))
+    await waitFor(() => expect(globalThis.document.activeElement).toBe(editor))
     expect(composerPlainText(editor!)).toBe('Hello, can you')
   })
 

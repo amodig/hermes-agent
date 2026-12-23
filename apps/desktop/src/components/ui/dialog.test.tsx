@@ -35,9 +35,9 @@ it.each([
     const opener = screen.getByRole('button', { name })
     opener.focus()
     fireEvent.click(opener)
-    expect(document.activeElement).toBe(screen.getByRole('textbox'))
-    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
-    await vi.waitFor(() => expect(document.activeElement).toBe(opener))
+    expect(globalThis.document.activeElement).toBe(screen.getByRole('textbox'))
+    fireEvent.keyDown(globalThis.document.activeElement!, { key: 'Escape' })
+    await vi.waitFor(() => expect(globalThis.document.activeElement).toBe(opener))
   }
 })
 
@@ -46,9 +46,9 @@ it('respects a dialog caller that owns close focus', async () => {
   const opener = screen.getByRole('button', { name: 'Edit settings' })
   opener.focus()
   fireEvent.click(opener)
-  fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+  fireEvent.keyDown(globalThis.document.activeElement!, { key: 'Escape' })
   await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-  expect(document.activeElement).not.toBe(opener)
+  expect(globalThis.document.activeElement).not.toBe(opener)
 })
 
 describe('DialogContent close button', () => {

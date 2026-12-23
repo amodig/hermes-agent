@@ -146,7 +146,7 @@ it('two image pastes and attaches in flight together all land, whichever reply c
     // `/image` and `/paste` racing the same way, plus a path paste on top.
     const s = mount()
     await settle()
-    s.composer.actions.attachImagePath('/c.png')
+    const attaching = s.composer.actions.attachImagePath('/c.png')
     s.composer.actions.attachClipboardImage()
     s.paste('/d.png')
     await settle()
@@ -157,6 +157,7 @@ it('two image pastes and attaches in flight together all land, whichever reply c
       await settle()
     }
 
+    await attaching
     expect(s.composer.state.input.match(/\[\[ Image \d \]\]/g)).toHaveLength(3)
     expect(imagePaths(s).sort()).toEqual(['/c.png', '/clip-1.png', '/d.png'])
     expect(new Set(s.composer.refs.tokensRef.current.map(t => t.label)).size).toBe(3)
@@ -211,7 +212,7 @@ it('a slash attach and a path paste replying before a re-render both keep their 
   ]) {
     const h = mount()
     await settle()
-    h.composer.actions.attachImagePath('/c.png')
+    const attaching = h.composer.actions.attachImagePath('/c.png')
     h.paste('/d.png')
     await settle()
     expect(h.held.map(x => x.path)).toEqual(['/c.png', '/d.png'])
@@ -223,6 +224,7 @@ it('a slash attach and a path paste replying before a re-render both keep their 
       await microtasks()
     }
 
+    await attaching
     await settle()
 
     expect(h.composer.state.input).toBe('[[ Image 1 ]] [[ Image 2 ]]')

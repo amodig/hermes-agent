@@ -237,7 +237,7 @@ function RenameSplashCard({ close, unseen }: TrayCardProps) {
         run: () => {
           close()
           reopenRenameSplash()
-          navigate(NEW_CHAT_ROUTE)
+          void navigate(NEW_CHAT_ROUTE)
         }
       }}
       description={copy.description}
@@ -283,7 +283,7 @@ function FirstTimeSplashCard({ close, unseen }: TrayCardProps) {
         run: () => {
           close()
           reopenFirstTimeSplash()
-          navigate(NEW_CHAT_ROUTE)
+          void navigate(NEW_CHAT_ROUTE)
         }
       }}
       description={copy.description}
@@ -306,7 +306,7 @@ function CheckInCard({ close, unseen }: TrayCardProps) {
         run: () => {
           close()
           reopenCheckIn()
-          navigate(NEW_CHAT_ROUTE)
+          void navigate(NEW_CHAT_ROUTE)
         }
       }}
       description={copy.description}
@@ -443,7 +443,7 @@ function RoutineResultCard({ close, unseen }: TrayCardProps) {
         run: () => {
           close()
           selectRoutine(refOf(job))
-          navigate(CRON_ROUTE)
+          void navigate(CRON_ROUTE)
         }
       }}
       description={when ? copy.description(agent, when) : agent}

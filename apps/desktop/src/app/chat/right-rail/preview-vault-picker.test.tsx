@@ -170,7 +170,7 @@ describe('PreviewVaultButton owner routing (#150283 P1-1)', () => {
 
     // The stale login (fetched under owner A) never populates the current list.
     // (Radix portals menu content to document.body, not the render container.)
-    expect(document.body.querySelector('[data-vault-handle="STALE"]')).toBeNull()
+    expect(globalThis.document.body.querySelector('[data-vault-handle="STALE"]')).toBeNull()
   })
 })
 

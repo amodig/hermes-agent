@@ -41,7 +41,7 @@ const CONNECTIONS = connectionsCopy('en').page.title
 
 afterEach(() => {
   cleanup()
-  document.documentElement.removeAttribute('data-renderer-animations-paused')
+  globalThis.document.documentElement.removeAttribute('data-renderer-animations-paused')
   $layoutTree.set(null)
   noteActiveTreeGroup(null)
   $selectedStoredSessionId.set(null)
@@ -180,7 +180,7 @@ it('keeps the Settings rail row a plain navigation control, never a popover (HAD
 })
 
 it('collapses to 80px and expands back to remembered width via `[` shortcut (HADESK-265)', () => {
-  document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+  globalThis.document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
   mount('/')
   const nav = screen.getByRole('navigation')
   expect(nav.getAttribute('data-collapsed')).toBe('false')
@@ -488,7 +488,7 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
   })
 
   it('fades labels out earlier while collapsing than it fades them in while expanding', () => {
-    document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+    globalThis.document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
     mount('/')
     const nav = screen.getByRole('navigation')
 
@@ -528,7 +528,7 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
     expect(globalNavRubberWidth(280)).toBeLessThan(240 + 16)
     expect(globalNavRubberWidth(10_000)).toBeLessThanOrEqual(256)
 
-    document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+    globalThis.document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
     mount('/')
     startDrag()
     moveTo(1200)
@@ -541,7 +541,7 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
   })
 
   it('applies the rubber band once: 280px paints 250px and an endless over-drag asymptotes at 256px', () => {
-    document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+    globalThis.document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
     mount('/')
     const nav = screen.getByRole('navigation')
 
@@ -572,13 +572,13 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
   })
 
   it('does not latch the hint (or focus) to the handle when a drag ends and the pointer leaves', async () => {
-    document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+    globalThis.document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
     mount('/')
     const handle = resizeHandle()
 
     // The reported jank: press inside the hover-open delay so that open fires while the drag owns
     // the pointer, then release with the cursor off the strip.
-    fireEvent.pointerDown(document.body) // pointer modality, as a real click reports
+    fireEvent.pointerDown(globalThis.document.body) // pointer modality, as a real click reports
     fireEvent.pointerEnter(handle)
     fireEvent.pointerMove(handle, { pointerType: 'mouse', clientX: 200 })
 
@@ -595,7 +595,7 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
     fireEvent.pointerUp(window)
     fireEvent.pointerLeave(handle)
     await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull())
-    expect(document.activeElement).not.toBe(handle)
+    expect(globalThis.document.activeElement).not.toBe(handle)
 
     // A stray move inside the strip must not resurrect it: only a fresh enter may.
     fireEvent.pointerMove(handle, { pointerType: 'mouse' })
@@ -609,12 +609,12 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
   })
 
   it('keeps the hint on keyboard focus, resizes from the keys, and dismisses it on Escape or blur', async () => {
-    document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+    globalThis.document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
     mount('/')
     const nav = screen.getByRole('navigation')
     const handle = resizeHandle()
 
-    fireEvent.keyDown(document, { key: 'Tab' })
+    fireEvent.keyDown(globalThis.document, { key: 'Tab' })
     act(() => handle.focus())
     expect((await screen.findByRole('tooltip')).textContent).toContain('Drag to resize · click to collapse')
 
@@ -629,7 +629,7 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
     expect(nav.style.width).toBe('200px')
 
     act(() => handle.blur())
-    expect(document.activeElement).not.toBe(handle)
+    expect(globalThis.document.activeElement).not.toBe(handle)
   })
 
   it('never raises the resize hint while a drag is in progress', async () => {
@@ -664,7 +664,7 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
     ['blur', () => fireEvent.blur(window)],
     ['lostpointercapture', () => fireEvent(resizeHandle(), new Event('lostpointercapture'))]
   ])('ends the drag on %s', (_label, release) => {
-    document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+    globalThis.document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
     mount('/')
     startDrag()
     moveTo(260)
@@ -674,7 +674,7 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
   })
 
   it('ends a drag when a pointermove arrives with no buttons held', () => {
-    document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+    globalThis.document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
     mount('/')
     startDrag()
     moveTo(260)
@@ -696,7 +696,7 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
   })
 
   it('runs the splitter from the keyboard and describes the width on focus and keypress', () => {
-    document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+    globalThis.document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
     mount('/')
     const nav = screen.getByRole('navigation')
     const handle = resizeHandle()
@@ -731,7 +731,7 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
   })
 
   it('snaps instantly under reduced motion', () => {
-    document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+    globalThis.document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
     mount('/')
     const nav = screen.getByRole('navigation')
     const handle = startDrag()

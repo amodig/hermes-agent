@@ -227,7 +227,7 @@ export const [densityCommand, detailsCommand, focusCommand, batteryCommand, indi
           patchUiState({ indicatorStyle: value as IndicatorStyle })
           ctx.transcript.sys(t('slashCmd.session.indicator.switched', r.value))
         })
-      )
+      ).catch(ctx.guardedErr)
     }
   }
 ]

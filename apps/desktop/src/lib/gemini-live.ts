@@ -9,6 +9,7 @@ import {
   type LiveTranscriptFragment,
   progressInstruction,
   transcriptWindow,
+  type VoiceLiveDelegationOptions,
   type VoiceLiveHandlers,
   type VoiceLiveTransport,
   wrapUpInstruction
@@ -977,6 +978,15 @@ export class GeminiLiveSession implements VoiceLiveTransport {
     return `gemini_del_${this.delegationCounter}`
   }
 
+  private delegate(id: string, options: VoiceLiveDelegationOptions): void {
+    // A steer or cancel in the same frame must not wait for the request to settle.
+    this.handlers.onDelegation(id, this.contextWindow(), options)?.catch(error => {
+      if (!this.abandoned) {
+        this.handlers.onError(error instanceof Error ? error.message : String(error), false)
+      }
+    })
+  }
+
   // Hand-off receipts are SILENT: the model already said its short acknowledgement, and the
   // default WHEN_IDLE scheduling makes it take an extra turn on the receipt itself, which it fills
   // with a spoken "<no speech>" token, a repeated waiting line, or an invented answer before
@@ -1001,10 +1011,7 @@ export class GeminiLiveSession implements VoiceLiveTransport {
             functionResponses: [{ id: callId, name: call.name, response: { status: 'working' }, scheduling: 'SILENT' }]
           }
         })
-        this.handlers.onDelegation(callId, this.contextWindow(), {
-          action: 'ask',
-          ...(request ? { request } : {})
-        })
+        this.delegate(callId, { action: 'ask', ...(request ? { request } : {}) })
         continue
       }
 
@@ -1021,10 +1028,7 @@ export class GeminiLiveSession implements VoiceLiveTransport {
             functionResponses: [{ id: callId, name: call.name, response: { status: 'steered' }, scheduling: 'SILENT' }]
           }
         })
-        this.handlers.onDelegation(delegationId, this.contextWindow(), {
-          action: 'steer',
-          ...(message ? { request: message } : {})
-        })
+        this.delegate(delegationId, { action: 'steer', ...(message ? { request: message } : {}) })
         continue
       }
 
@@ -1038,7 +1042,7 @@ export class GeminiLiveSession implements VoiceLiveTransport {
             ]
           }
         })
-        this.handlers.onDelegation(delegationId, this.contextWindow(), { action: 'cancel' })
+        this.delegate(delegationId, { action: 'cancel' })
         continue
       }
 

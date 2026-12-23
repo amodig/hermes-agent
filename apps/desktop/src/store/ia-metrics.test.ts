@@ -104,13 +104,13 @@ it.each([
   // The shared sink protects classic actions and immediate events too.
   recordAction('session.new', 'shortcut')
   recordFeatureUse('projects')
-  recordFriction('error_toast', 'timeout')
+  const friction = recordFriction('error_toast', 'timeout')
   recordOnboarding('guide', 'reached')
   await setMetricsGate(captureDesktopMetricsGate, 'on') // A late consent answer cannot re-open A's gate.
   bindDesktopMetrics(requestA, alphaKey) // Nor can an obsolete binding.
   beforeBind('ia.view.chat')
   tickDesktopMetrics()
-  await settle()
+  await Promise.all([friction, settle()])
   expect(stored()).toBe(alphaState)
   expect(requestA).not.toHaveBeenCalled()
 

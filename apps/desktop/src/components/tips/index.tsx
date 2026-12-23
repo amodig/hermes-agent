@@ -105,7 +105,7 @@ export function TipHost() {
       anchor={anchor}
       keybind={tip.keybind}
       onClose={() => {
-        recordFriction('notice_dismissed', 'tip')
+        void recordFriction('notice_dismissed', 'tip')
         retireActiveTip()
       }}
       side={tip.side}

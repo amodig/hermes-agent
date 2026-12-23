@@ -526,9 +526,16 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
       this.turns.requestResponse()
     }
 
-    this.handlers.onDelegation(delegationId, this.contextWindow(), {
+    const delegation = this.handlers.onDelegation(delegationId, this.contextWindow(), {
       action: tool.action,
       ...(request ? { request } : {})
+    })
+
+    // Release the response turn immediately, even while the hand-off is pending.
+    delegation?.catch(error => {
+      if (!this.finalized) {
+        this.handlers.onError(error instanceof Error ? error.message : String(error), false)
+      }
     })
   }
 

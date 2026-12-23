@@ -91,14 +91,14 @@ describe('"No, and tell Hermes what to do instead" (#25693)', () => {
 
     answerApprovalTell('use INSERT OR REPLACE')
     answerApprovalTell('use INSERT OR REPLACE')
-    answerApproval('once')
+    void answerApproval('once')
 
     expect(rpc).toHaveBeenCalledTimes(1)
     expect(respondWith).not.toHaveBeenCalled()
 
     reply({ status: 'queued' })
     await new Promise(resolve => setImmediate(resolve))
-    answerApproval('once')
+    void answerApproval('once')
 
     expect(respondWith.mock.calls.map(([, result]) => result)).toEqual([{ choice: 'deny' }])
   })

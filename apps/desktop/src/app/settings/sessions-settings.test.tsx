@@ -211,12 +211,12 @@ describe('SessionsSettings archive deep link', () => {
 
 describe('SessionsSettings default directory in a browser tab', () => {
   afterEach(() => {
-    delete document.documentElement.dataset.hermesDesktopHost
+    delete globalThis.document.documentElement.dataset.hermesDesktopHost
     Reflect.deleteProperty(window, 'hermesDesktop')
   })
 
   it('picks through the server folder browser instead of the native dialog', async () => {
-    document.documentElement.dataset.hermesDesktopHost = 'browser'
+    globalThis.document.documentElement.dataset.hermesDesktopHost = 'browser'
 
     const settings = {
       getDefaultProjectDir: vi.fn().mockResolvedValue({ defaultLabel: 'Server workspace', dir: null, resolvedCwd: '' }),

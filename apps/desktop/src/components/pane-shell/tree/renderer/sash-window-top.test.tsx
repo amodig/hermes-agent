@@ -56,7 +56,7 @@ function renderTree() {
     </MemoryRouter>
   )
 
-  const sashes = [...document.querySelectorAll<HTMLElement>('[data-sash-overlap="trailing"]')]
+  const sashes = [...globalThis.document.querySelectorAll<HTMLElement>('[data-sash-overlap="trailing"]')]
   const beside = sashes.find(sash => sash.getAttribute('aria-orientation') === 'vertical')
   const under = sashes.find(sash => sash.getAttribute('aria-orientation') === 'horizontal')
 

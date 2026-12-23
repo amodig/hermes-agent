@@ -473,7 +473,7 @@ function OverviewPaneContent() {
 
   const openRoutine = (job: (typeof routines)[number]) => {
     selectRoutine(refOf({ ...job, profile: job.profile ?? profile ?? 'default' }))
-    navigate(CRON_ROUTE)
+    void navigate(CRON_ROUTE)
   }
 
   /** The Routines page creates on this window's machine. A bot whose owner is another machine

@@ -82,7 +82,7 @@ import {
   knownGroups,
   liveGroupChatNames
 } from './group-membership'
-import { useBots } from './i18n'
+import { botsText, useBots } from './i18n'
 import { botProfileIdentity, displayName } from './labels'
 import { ModelPicker } from './model-picker'
 import type { CapabilityEntry, ProfileConfigurePayload, ProfileDescribeResponse } from './profile-config'
@@ -551,7 +551,7 @@ function saveCreatedAgentAppearance({
         title,
         created: Date.now()
       }
-    )
+    )?.catch(error => host.notifyError(error, botsText().bot.advancedFailed))
 
     return
   }
@@ -992,7 +992,7 @@ export function CreateAgentDialog({ open, onClose, onConfigureModel, roster }: C
         title: shownTitle
       })
 
-      queryClient.invalidateQueries({ queryKey: ROSTER_KEY })
+      void queryClient.invalidateQueries({ queryKey: ROSTER_KEY })
 
       return slug
     })
@@ -1872,7 +1872,7 @@ export function CreateGroupChatDialog({ open, roster, onClose, onCreated, seed }
           <form
             onSubmit={event => {
               event.preventDefault()
-              create()
+              void create()
             }}
           >
             <Input

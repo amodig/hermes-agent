@@ -40,7 +40,7 @@ function mount() {
   return view
 }
 
-const aSecond = () => act(() => vi.advanceTimersByTime(1_000))
+const aSecond = () => act(() => void vi.advanceTimersByTime(1_000))
 
 // A menu, a dialog or a toast over the anchor is not the anchor going away: the tip steps back while
 // it is covered and returns, instead of being spent on a moment the user never saw it in.

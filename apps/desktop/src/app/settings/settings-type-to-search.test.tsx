@@ -52,14 +52,14 @@ describe.each([false, true])('Settings type-to-search, redesign %s', redesign =>
     )
 
     // Radix's Dialog.Content: role="dialog" + aria-labelledby, no aria-modal attribute.
-    const modal = document.createElement('div')
+    const modal = globalThis.document.createElement('div')
     modal.setAttribute('aria-labelledby', 'test-modal-title')
     modal.setAttribute('role', 'dialog')
-    const title = document.createElement('h2')
+    const title = globalThis.document.createElement('h2')
     title.id = 'test-modal-title'
     title.textContent = 'Pick a model'
     modal.append(title)
-    document.body.append(modal)
+    globalThis.document.body.append(modal)
 
     try {
       fireEvent.keyDown(window, { key: 'm' })

@@ -61,7 +61,7 @@ const idleInk = (container: HTMLElement) =>
 
 /** jsdom normalizes whatever color it is handed, so compare against that same form. */
 function painted(color: string) {
-  const probe = document.createElement('span')
+  const probe = globalThis.document.createElement('span')
 
   probe.style.backgroundColor = color
 
@@ -478,14 +478,14 @@ describe('active running indicators (HADESK-284)', () => {
 
       // Plain working chat with 0 subagents never opens a popover.
       fireEvent.mouseEnter(plainRow)
-      act(() => vi.advanceTimersByTime(400))
+      act(() => void vi.advanceTimersByTime(400))
       expect(screen.queryByRole('tooltip')).toBeNull()
 
       // Delegated working chat opens after the ~280ms hover delay in Simple mode.
       fireEvent.mouseEnter(delegatedRow)
-      act(() => vi.advanceTimersByTime(100))
+      act(() => void vi.advanceTimersByTime(100))
       expect(screen.queryByRole('tooltip')).toBeNull()
-      act(() => vi.advanceTimersByTime(220))
+      act(() => void vi.advanceTimersByTime(220))
 
       const popover = screen.getByRole('tooltip')
       expect(popover.textContent).toContain('Writing reply · 1 task running')
@@ -501,7 +501,7 @@ describe('active running indicators (HADESK-284)', () => {
       // Moving the pointer onto the popover keeps it open (WCAG 1.4.13).
       fireEvent.mouseLeave(delegatedRow)
       fireEvent.mouseEnter(popover)
-      act(() => vi.advanceTimersByTime(300))
+      act(() => void vi.advanceTimersByTime(300))
       expect(screen.getByRole('tooltip')).toBeTruthy()
 
       // Escape dismisses immediately.
@@ -623,11 +623,11 @@ describe('active running indicators (HADESK-284)', () => {
 
         fireEvent.mouseEnter(row)
         fireEvent.mouseLeave(row)
-        act(() => vi.advanceTimersByTime(400))
+        act(() => void vi.advanceTimersByTime(400))
         expect(screen.getByRole('tooltip')).toBeTruthy()
 
         act(() => rowButton.blur())
-        act(() => vi.advanceTimersByTime(400))
+        act(() => void vi.advanceTimersByTime(400))
         expect(screen.queryByRole('tooltip')).toBeNull()
       } finally {
         vi.useRealTimers()
@@ -645,11 +645,11 @@ describe('active running indicators (HADESK-284)', () => {
         expect(screen.getByRole('tooltip')).toBeTruthy()
 
         act(() => rowButton.blur())
-        act(() => vi.advanceTimersByTime(400))
+        act(() => void vi.advanceTimersByTime(400))
         expect(screen.getByRole('tooltip')).toBeTruthy()
 
         fireEvent.mouseLeave(row)
-        act(() => vi.advanceTimersByTime(400))
+        act(() => void vi.advanceTimersByTime(400))
         expect(screen.queryByRole('tooltip')).toBeNull()
       } finally {
         vi.useRealTimers()
@@ -667,11 +667,11 @@ describe('active running indicators (HADESK-284)', () => {
         fireEvent.mouseEnter(popover)
 
         act(() => rowButton.blur())
-        act(() => vi.advanceTimersByTime(400))
+        act(() => void vi.advanceTimersByTime(400))
         expect(screen.getByRole('tooltip')).toBeTruthy()
 
         fireEvent.mouseLeave(popover)
-        act(() => vi.advanceTimersByTime(400))
+        act(() => void vi.advanceTimersByTime(400))
         expect(screen.queryByRole('tooltip')).toBeNull()
       } finally {
         vi.useRealTimers()
@@ -689,7 +689,7 @@ describe('active running indicators (HADESK-284)', () => {
 
         fireEvent.mouseEnter(rowOf('hold-b').row)
         act(() => rowOf('hold-a').rowButton.blur())
-        act(() => vi.advanceTimersByTime(400))
+        act(() => void vi.advanceTimersByTime(400))
 
         expect(screen.getByRole('tooltip').textContent).toContain('Audit hold-b')
       } finally {
@@ -704,9 +704,9 @@ describe('active running indicators (HADESK-284)', () => {
         const { row } = mountDelegatedRow()
 
         fireEvent.mouseEnter(row)
-        act(() => vi.advanceTimersByTime(100))
+        act(() => void vi.advanceTimersByTime(100))
         fireEvent.mouseLeave(row)
-        act(() => vi.advanceTimersByTime(400))
+        act(() => void vi.advanceTimersByTime(400))
 
         expect(screen.queryByRole('tooltip')).toBeNull()
       } finally {
@@ -760,7 +760,7 @@ describe('active running indicators (HADESK-284)', () => {
         act(() => rowOf('hold-a').rowButton.focus())
         fireEvent.mouseEnter(rowOf('hold-b').row)
         act(() => $subagentsBySession.set({ ...$subagentsBySession.get(), 'rt-hold-b': [] }))
-        act(() => vi.advanceTimersByTime(400))
+        act(() => void vi.advanceTimersByTime(400))
 
         expect(screen.getByRole('tooltip').textContent).toContain('Audit hold-a')
       } finally {
@@ -775,13 +775,13 @@ describe('active running indicators (HADESK-284)', () => {
         const { rowOf } = mountDelegatedRows(['hold-a', 'hold-b'])
 
         fireEvent.mouseEnter(rowOf('hold-a').row)
-        act(() => vi.advanceTimersByTime(400))
+        act(() => void vi.advanceTimersByTime(400))
         expect(screen.getByRole('tooltip').textContent).toContain('Audit hold-a')
 
         fireEvent.mouseLeave(rowOf('hold-a').row)
         fireEvent.mouseEnter(rowOf('hold-b').row)
         act(() => $subagentsBySession.set({ ...$subagentsBySession.get(), 'rt-hold-b': [] }))
-        act(() => vi.advanceTimersByTime(400))
+        act(() => void vi.advanceTimersByTime(400))
 
         expect(screen.queryByRole('tooltip')).toBeNull()
       } finally {
@@ -798,7 +798,7 @@ describe('active running indicators (HADESK-284)', () => {
         act(() => rowOf('hold-a').rowButton.focus())
         fireEvent.mouseEnter(rowOf('hold-b').row)
         act(() => $subagentsBySession.set({ ...$subagentsBySession.get(), 'rt-hold-a': [] }))
-        act(() => vi.advanceTimersByTime(400))
+        act(() => void vi.advanceTimersByTime(400))
 
         expect(screen.getByRole('tooltip').textContent).toContain('Audit hold-b')
       } finally {
@@ -828,13 +828,13 @@ describe('active running indicators (HADESK-284)', () => {
     expect(transitioning?.querySelectorAll('.portal-type-new .portal-type-ch').length).toBe('Needs you'.length)
 
     // With animations paused / reduced motion, the transition swaps immediately with no letter spans.
-    document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+    globalThis.document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
 
     try {
       act(() => publishSessionState('rt-type-1', { ...createClientSessionState('type-1'), busy: false }))
       expect(container.querySelector('.portal-type-slot.is-transitioning')).toBeNull()
     } finally {
-      document.documentElement.removeAttribute('data-renderer-animations-paused')
+      globalThis.document.documentElement.removeAttribute('data-renderer-animations-paused')
     }
   })
 

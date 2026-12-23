@@ -26,7 +26,7 @@ type ToneVariant = 'default' | 'destructive' | 'warning' | 'success'
 /** A user dismissal (✕, swipe, clear all) is friction, counted by the toast's code-defined id only.
  *  Timers, action buttons and programmatic clears are not dismissals and go straight to the store. */
 function noteUserDismissed(id: string) {
-  recordFriction('notice_dismissed', noticeIdForToast(id))
+  void recordFriction('notice_dismissed', noticeIdForToast(id))
 }
 
 function userDismiss(id: string) {

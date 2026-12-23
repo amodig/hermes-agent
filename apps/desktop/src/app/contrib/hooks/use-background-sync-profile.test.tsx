@@ -328,7 +328,7 @@ describe('useBackgroundSync keeps a quiet working turn live', () => {
   })
 
   it('while the window is not focused', async () => {
-    vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    vi.spyOn(globalThis.document, 'hasFocus').mockReturnValue(false)
     startQuietTurn()
     render('default', 'local', async () => undefined, working)
 
@@ -342,7 +342,7 @@ describe('useBackgroundSync keeps a quiet working turn live', () => {
   })
 
   it('on battery, where the backstop poll is slower than the silence window', async () => {
-    vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+    vi.spyOn(globalThis.document, 'hasFocus').mockReturnValue(true)
     $onBattery.set(true)
     startQuietTurn()
     render('default', 'local', async () => undefined, working)
@@ -356,7 +356,7 @@ describe('useBackgroundSync keeps a quiet working turn live', () => {
   })
 
   it('while the gateway stops answering', async () => {
-    vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    vi.spyOn(globalThis.document, 'hasFocus').mockReturnValue(false)
     startQuietTurn()
     const request = vi.fn(working)
     render('default', 'local', async () => undefined, request as GatewayRequestMock)
@@ -375,7 +375,7 @@ describe('useBackgroundSync keeps a quiet working turn live', () => {
   })
 
   it('and settles it once the backend reports it over', async () => {
-    vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    vi.spyOn(globalThis.document, 'hasFocus').mockReturnValue(false)
     startQuietTurn()
     const request = vi.fn(working)
     render('default', 'local', async () => undefined, request as GatewayRequestMock)

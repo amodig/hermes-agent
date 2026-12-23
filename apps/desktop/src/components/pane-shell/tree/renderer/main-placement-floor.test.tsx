@@ -127,7 +127,7 @@ describe('vertical sash vs leading-pane scrollbar (#99867)', () => {
       </MemoryRouter>
     )
 
-    const sashes = document.querySelectorAll('[data-sash-overlap="trailing"]')
+    const sashes = globalThis.document.querySelectorAll('[data-sash-overlap="trailing"]')
 
     expect(sashes.length).toBeGreaterThan(0)
 

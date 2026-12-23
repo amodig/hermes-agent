@@ -1,6 +1,6 @@
 import * as sdk from '@hermes/plugin-sdk'
 import { atom, Button, host, LruCache, randomUuid, useValue } from '@hermes/plugin-sdk'
-import { type ClipboardEvent, type DragEvent, useEffect, useRef, useState } from 'react'
+import { type ClipboardEvent, type DragEvent, useCallback, useEffect, useEffectEvent, useRef, useState } from 'react'
 
 import { type CanonicalDriverStatus, CanonicalGroupCycle, CanonicalGroupNotices, CanonicalGroupTyping, canonicalMemberName, useCanonicalRoomLive, useSameValue } from './canonical-group-activity'
 import { CanonicalGroupAttachments, type CanonicalGroupUploader } from './canonical-group-attachments'
@@ -271,6 +271,7 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
   const [notice, setNotice] = useState<'' | 'stopped'>('')
   const [sendHint, setSendHint] = useState('')
   const revision = useRef(0)
+  const bumpRevision = useCallback(() => ++revision.current, [])
   // This window's typed draft while it sends the room's one pending intent another window prepared.
   const heldDraft = useRef<HeldDraft | null>(null)
   const [reply, setReply] = useState<RoomReply | null>(null)
@@ -290,8 +291,11 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
   useEffect(() => {
     alive.current = true
 
-    return () => { alive.current = false; revision.current++ }
-  }, [])
+    return () => {
+      alive.current = false
+      bumpRevision()
+    }
+  }, [bumpRevision])
 
   // Send stays locked until the journal is read: a pending intent must never be sent twice. A
   // failed read only reads again; it never writes, so a journal that recovers keeps its intent.
@@ -371,7 +375,7 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
 
   // After a mutation: a read in flight started before it, so its answer is dropped and one more read follows.
   const refreshAfterChange = () => {
-    revision.current++
+    bumpRevision()
 
     return refresh()
   }
@@ -398,7 +402,7 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
   }
 
   const readRoom = async (read: RoomRead) => {
-    const version = ++revision.current
+    const version = bumpRevision()
     const snapshot = await canonicalGroupRequest<RoomState>(binding, 'groups.state', { room_id: binding.roomId })
     read.answered = true
     const { authority_epoch: epoch, latest_seq: latest } = snapshot.room ?? {}
@@ -432,6 +436,13 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
     }
   }
 
+  // Use the latest read logic without restarting the socket lease on each render.
+  const pollRoom = useEffectEvent((isCancelled: () => boolean) => {
+    void refresh().catch(e => {
+      if (!isCancelled()) {setReadError(readFailure(e))}
+    })
+  })
+
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- the shown view's poll timer, socket lease and push listeners
   useEffect(() => {
     if (!visible) {return}
@@ -439,7 +450,7 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
     let timer: ReturnType<typeof setTimeout> | undefined
     let release: (() => void) | null = null
 
-    const poll = () => { void refresh().catch(e => { if (!cancelled) {setReadError(readFailure(e))} }) }
+    const poll = () => pollRoom(() => cancelled)
 
     // A read that ends re-arms the one timer, so a push mid-wait restarts the wait. The slow backstop needs
     // pushes that can arrive: a backend that sends them, and the route's socket held open (the lease, below).
@@ -516,16 +527,14 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
 
     return () => {
       cancelled = true
-      revision.current++
+      bumpRevision()
       clearTimeout(timer)
       pollTimer.current = null
       unsubscribe?.()
       unsubscribeReady?.()
       release?.()
     }
-    // The keyed parent freezes the authority binding for this lifetime.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible])
+  }, [binding, bumpRevision, visible])
 
   const mutate = async (operation: () => Promise<unknown>, after: () => unknown = refreshAfterChange) => {
     if (busyRef.current) {return}

@@ -264,7 +264,7 @@ describe('AppContextMenu', () => {
     const video = target.firstElementChild!
     const event = createEvent.contextMenu(target)
 
-    Object.defineProperty(event, 'composedPath', { value: () => [video, target, host, document.body, document] })
+    Object.defineProperty(event, 'composedPath', { value: () => [video, target, host, globalThis.document.body, globalThis.document] })
     fireEvent(target, event)
 
     expect($contextMenu.get()).toBeNull()

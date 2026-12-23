@@ -181,7 +181,7 @@ it('keeps the switcher step held while another key is released', async () => {
 
   press({ key: ']', code: 'BracketRight', altKey: true, ctrlKey: false })
   release('a', 'KeyA', { altKey: true })
-  act(() => vi.advanceTimersByTime(SWITCHER_REVEAL_MS))
+  act(() => void vi.advanceTimersByTime(SWITCHER_REVEAL_MS))
   expect($switcherOpen.get()).toBe(true)
 
   release(']', 'BracketRight', { altKey: true })
@@ -191,7 +191,7 @@ it('keeps the switcher step held while another key is released', async () => {
   // A quick tap of the step key itself, Alt still down: no HUD.
   press({ key: ']', code: 'BracketRight', altKey: true, ctrlKey: false })
   release(']', 'BracketRight', { altKey: true })
-  act(() => vi.advanceTimersByTime(SWITCHER_REVEAL_MS))
+  act(() => void vi.advanceTimersByTime(SWITCHER_REVEAL_MS))
   expect($switcherOpen.get()).toBe(false)
 })
 

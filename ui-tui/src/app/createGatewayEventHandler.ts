@@ -1313,7 +1313,7 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         // authoritative snapshot + fresh subscription; the draft and pending
         // inputs stay fenced to their captured destination.
         if (sid) {
-          resumeById(sid)
+          void resumeById(sid)
         }
 
         return

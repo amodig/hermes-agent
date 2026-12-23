@@ -151,7 +151,7 @@ it.each([
 
   // The dialog's only free-text-with-input is the Title field (Description is a
   // textarea); it opens with the bot's current title.
-  const title = document.querySelector('input')!
+  const title = globalThis.document.querySelector('input')!
 
   fireEvent.change(title, { target: { value: after } })
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))

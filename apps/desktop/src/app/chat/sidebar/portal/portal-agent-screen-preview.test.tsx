@@ -32,7 +32,7 @@ const OPS: SimplifiedAgent = { connectionId: 'lab', gateway: 'Lab box', id: 'lab
 const row = () =>
   screen.getAllByRole('button', { name: new RegExp(`^${botsText().screen.portalTitle}`) }).find(button => button.closest('.portal-session-row'))!
 
-const preview = () => document.querySelector('.portal-screen-preview')
+const preview = () => globalThis.document.querySelector('.portal-screen-preview')
 const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
 // jsdom never reports :focus-visible, so each test says whether focus arrived by keyboard.
 const focusKind = { keyboard: false }
@@ -55,7 +55,7 @@ beforeEach(() => {
   plugin.open.mockReset()
   vi.spyOn(host, 'profileRoutes').mockResolvedValue([])
   vi.spyOn(Element.prototype, 'matches').mockImplementation(function (this: Element, selector: string) {
-    return selector === ':focus-visible' ? focusKind.keyboard && this === document.activeElement : matches.call(this, selector)
+    return selector === ':focus-visible' ? focusKind.keyboard && this === globalThis.document.activeElement : matches.call(this, selector)
   })
 })
 
@@ -114,7 +114,7 @@ it('opens for keyboard focus without taking it, and Escape or leaving the row cl
   focusRow(true)
   await wait(0)
   expect(preview()).not.toBeNull()
-  expect(document.activeElement).toBe(row())
+  expect(globalThis.document.activeElement).toBe(row())
 
   fireEvent.keyDown(row(), { key: 'Escape' })
   await wait(0)

@@ -96,7 +96,7 @@ vi.mock('react-router', async importOriginal => {
 
       return (...args: Parameters<typeof navigate>) => {
         navigateSpy(...args)
-        navigate(...args)
+        return navigate(...args)
       }
     }
   }
@@ -331,7 +331,7 @@ describe('CapabilitiesView tabs', { timeout: 60_000 }, () => {
     it('a dialog that pins an agent keeps the library and Install from Git', async () => {
       await pinned({})
       // The dialog has the view's own tabs; the settings page pins one.
-      fireEvent.click(document.querySelector<HTMLElement>('[data-tour="tab-plugins"]')!)
+      fireEvent.click(globalThis.document.querySelector<HTMLElement>('[data-tour="tab-plugins"]')!)
 
       expect(await screen.findByText('weather-plugin')).toBeTruthy()
       expect(screen.getByRole('button', { name: git })).toBeTruthy()
@@ -451,7 +451,7 @@ describe('CapabilitiesView tabs', { timeout: 60_000 }, () => {
     })
 
     // Classic's row is plain buttons, named for a tour by tab id.
-    const tabs = [...document.querySelectorAll<HTMLElement>('[data-tour^="tab-"]')]
+    const tabs = [...globalThis.document.querySelectorAll<HTMLElement>('[data-tour^="tab-"]')]
 
     expect(tabs.map(tab => tab.dataset.tour)).toEqual(['tab-plugins', 'tab-skills', 'tab-connectors', 'tab-toolsets'])
     expect(tabs.filter(tab => tab.dataset.active === 'true').map(tab => tab.dataset.tour)).toEqual(['tab-plugins'])
@@ -688,7 +688,7 @@ describe('CapabilitiesView toolset management', { timeout: 60_000 }, () => {
         profile: 'inbox-bot'
       })
     )
-    expect(document.querySelector('iframe')).toBeNull()
+    expect(globalThis.document.querySelector('iframe')).toBeNull()
   })
 
   it('fetches the public catalog once across remounts and keeps one search input', async () => {
@@ -719,7 +719,7 @@ describe('CapabilitiesView toolset management', { timeout: 60_000 }, () => {
       await screen.findByRole('button', { name: 'example' })
       expect(fetch).toHaveBeenCalledTimes(1)
       expect(screen.getAllByRole('textbox', { name: 'Search skills' })).toHaveLength(1)
-      expect(document.querySelector('iframe')).toBeNull()
+      expect(globalThis.document.querySelector('iframe')).toBeNull()
     } finally {
       vi.unstubAllGlobals()
     }
@@ -1187,7 +1187,7 @@ describe('CapabilitiesView plugins and tab counts', { timeout: 60_000 }, () => {
 // HADESK-336: Hermes Market keeps the tab row page-level (tabs + view toggle) and gives each tab
 // its own tools row directly below it.
 describe('Hermes Market two-row header (HADESK-336)', { timeout: 60_000 }, () => {
-  const slot = (name: string) => document.querySelector<HTMLElement>(`[data-slot="${name}"]`)
+  const slot = (name: string) => globalThis.document.querySelector<HTMLElement>(`[data-slot="${name}"]`)
 
   beforeEach(() => {
     // PageTabs scrolls the selected tab into view; jsdom has no layout.
@@ -1387,7 +1387,7 @@ describe('Hermes Market two-row header (HADESK-336)', { timeout: 60_000 }, () =>
     fireEvent.click(within(toolsRow).getByRole('button', { name: 'Filters' }))
 
     const panel = await waitFor(() => {
-      const filters = document.querySelector<HTMLElement>('[data-catalog-expanded-filters]')
+      const filters = globalThis.document.querySelector<HTMLElement>('[data-catalog-expanded-filters]')
       expect(filters).not.toBeNull()
 
       return filters!
@@ -1439,7 +1439,7 @@ describe('Hermes Market two-row header (HADESK-336)', { timeout: 60_000 }, () =>
     for (const path of ['/capabilities?tab=plugins', '/capabilities?tab=skills']) {
       await renderTab(path, CapabilitiesPage)
 
-      expect(document.querySelector('[data-secondary]')).not.toBeNull()
+      expect(globalThis.document.querySelector('[data-secondary]')).not.toBeNull()
       expect(slot('page-sticky-row-secondary')).not.toBeNull()
       cleanup()
     }
@@ -1448,9 +1448,9 @@ describe('Hermes Market two-row header (HADESK-336)', { timeout: 60_000 }, () =>
       await renderTab(path, ConnectionsView)
 
       // Connections owns a one-row toolbar: no second row appears, and the scope stays in row one.
-      expect(document.querySelector('[data-secondary]')).toBeNull()
+      expect(globalThis.document.querySelector('[data-secondary]')).toBeNull()
       expect(slot('page-sticky-row-secondary')).toBeNull()
-      expect(document.querySelector('[data-slot="capability-scope"]')).not.toBeNull()
+      expect(globalThis.document.querySelector('[data-slot="capability-scope"]')).not.toBeNull()
       cleanup()
     }
   })

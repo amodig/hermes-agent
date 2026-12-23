@@ -62,10 +62,10 @@ it('gives focus back to the chat only once the chat itself is uncovered', () => 
   // The overlay gives way to a page: the layout tree uncovers but the chat stays covered, so the
   // focus the tree remembers (the composer) must not be handed back into the still-inert chat.
   act(() => go('/artifacts'))
-  expect(document.activeElement).toBe(document.body)
+  expect(globalThis.document.activeElement).toBe(globalThis.document.body)
 
   act(() => go('/s1'))
-  expect(document.activeElement).toBe(composer())
+  expect(globalThis.document.activeElement).toBe(composer())
 })
 
 it('gives focus back to the chat when an overlay closes straight onto it', () => {
@@ -74,7 +74,7 @@ it('gives focus back to the chat when an overlay closes straight onto it', () =>
 
   leaveChatFor('/settings')
   act(() => go('/s1'))
-  expect(document.activeElement).toBe(composer())
+  expect(globalThis.document.activeElement).toBe(composer())
 })
 
 it('flips usePaneVisible to false while covered by an overlay or workspace page', () => {

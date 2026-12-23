@@ -1854,7 +1854,7 @@ describe('createGatewayEventHandler', () => {
       // Pre-interrupt todos should land in turn state.
       expect(getTurnState().todos).toEqual([{ content: 'pre-interrupt', id: 'todo-1', status: 'pending' }])
 
-      turnController.interruptTurn({
+      void turnController.interruptTurn({
         appendMessage: (msg: Msg) => appended.push(msg),
         gw: ctx.gateway.gw,
         sid: 'sess-1',
@@ -1919,7 +1919,7 @@ describe('createGatewayEventHandler', () => {
       patchUiState({ sid: 'sess-1' })
       onEvent({ payload: {}, type: 'message.start' } as any)
       deltas.forEach(text => onEvent({ payload: { text }, type: 'message.delta' } as any))
-      turnController.interruptTurn({
+      void turnController.interruptTurn({
         appendMessage: (msg: Msg) => history.push(msg),
         gw: ctx.gateway.gw,
         sid: 'sess-1',
@@ -1959,7 +1959,7 @@ describe('createGatewayEventHandler', () => {
     onEvent({ payload: { text: 'thinking…' }, type: 'reasoning.delta' } as any)
     expect(getUiState().busy).toBe(true)
 
-    turnController.interruptTurn(
+    void turnController.interruptTurn(
       { appendMessage: (msg: Msg) => appended.push(msg), gw: ctx.gateway.gw, sid: 'sess-1', sys: ctx.system.sys },
       { keepBusy: true }
     )

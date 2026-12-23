@@ -46,7 +46,7 @@ export function useLearnHandoff(isActive: boolean, scopeKey: string): LearnHando
   useEffect(() => {
     if (!isActive || !hasLearnSeedState(location.state)) return;
     const seed = readLearnSeedFromState(location.state);
-    navigate(`${location.pathname}${location.search}`, {
+    void navigate(`${location.pathname}${location.search}`, {
       replace: true,
       state: stripLearnSeedFromState(location.state),
     });

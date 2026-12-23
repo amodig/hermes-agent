@@ -154,7 +154,7 @@ afterEach(() => {
   ;(globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket
   Reflect.deleteProperty(window, 'hermesDesktop')
   delete (window as WebappWindow).__HERMES_DASHBOARD_PROFILE__
-  document.documentElement.removeAttribute('data-hermes-desktop-host')
+  globalThis.document.documentElement.removeAttribute('data-hermes-desktop-host')
   clearWebappSession()
   window.localStorage.clear()
   window.history.replaceState(null, '', '/#/')

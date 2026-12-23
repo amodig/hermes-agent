@@ -1646,7 +1646,7 @@ export function newBotChat(bot: RosterRow) {
   host.newChat(route, {
     workspaceMode: 'bots',
     workspaceOwnerKey: ownerKey
-  })
+  })?.catch(error => host.notifyError(error, botsText().bot.openChatFailedTitle(bot.name)))
 }
 
 /** Resolve @handles in prose against the Bot Mode roster (local + Connections).

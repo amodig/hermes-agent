@@ -263,10 +263,11 @@ export function ComposerTriggerPopover({
 
   useLayoutEffect(() => {
     const anchor = anchorRef.current
-    const host = anchor ? shellPortalHost(anchor) : null
 
-    setPortalHost(previous => (previous === host ? previous : host))
-  })
+    if (anchor) {
+      setPortalHost(shellPortalHost(anchor))
+    }
+  }, [])
 
   // Only keyboard navigation should move the drawer. A hover echo already points
   // at a visible row and scrolling it can shift another row under the pointer.

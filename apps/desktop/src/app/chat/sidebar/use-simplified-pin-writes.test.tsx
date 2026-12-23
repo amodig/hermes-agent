@@ -81,7 +81,7 @@ it('keeps a rapid unpin from being undone by a late pin page and expires the wri
     await result.current.setPinned(row, false)
   })
   expect(simplifiedPins([{ ...row, pinned: true }], ['chat'], new Set(['chat']), result.current.value)).toEqual([])
-  act(() => vi.advanceTimersByTime(10_000))
+  act(() => void vi.advanceTimersByTime(10_000))
   expect(result.current.value(row)).toBeUndefined()
 })
 
@@ -195,7 +195,7 @@ it('retains a confirmed remote search pin after the guard expires and the sideba
   await act(async () => {
     await first.result.current.setPinned(remote, true)
   })
-  act(() => vi.advanceTimersByTime(10_001))
+  act(() => void vi.advanceTimersByTime(10_001))
   expect(first.result.current.value(remote)).toBeUndefined()
   expect(first.result.current.rows).toContainEqual(
     expect.objectContaining({ connection_id: 'gateway-b', pinned: true })

@@ -38,7 +38,7 @@ function tree(visible: boolean) {
 describe('SessionControlHeartbeatSection hidden-pane clock', () => {
   beforeEach(() => {
     vi.useFakeTimers()
-    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    vi.spyOn(globalThis.document, 'visibilityState', 'get').mockReturnValue('visible')
   })
 
   afterEach(() => {

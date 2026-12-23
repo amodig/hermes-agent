@@ -28,7 +28,7 @@ const assistantRows = () =>
 
 async function mountHidden() {
   vi.useFakeTimers()
-  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  vi.spyOn(globalThis.document, 'visibilityState', 'get').mockReturnValue('hidden')
   stream = renderMessageStream(SID)
   await act(async () => {
     await Promise.resolve()

@@ -44,6 +44,7 @@ const {
   }
 
   class FakeTerminal {
+    static current: FakeTerminal;
     options: Record<string, unknown>;
     rows = 24;
     cols = 80;
@@ -53,6 +54,7 @@ const {
     unicode = { activeVersion: "" };
 
     constructor(options: Record<string, unknown>) {
+      FakeTerminal.current = this;
       this.options = options;
     }
 
@@ -151,8 +153,9 @@ vi.mock("@/contexts/usePageHeader", () => ({
 vi.mock("@/contexts/useProfileScope", () => ({
   useProfileScope: () => ({ profile: "" }),
 }));
+const theme = { terminalBackground: "#000000" };
 vi.mock("@/themes", () => ({
-  useTheme: () => ({ theme: { terminalBackground: "#000000" } }),
+  useTheme: () => ({ theme }),
 }));
 vi.mock("@/i18n", () => ({
   useI18n: () => ({
@@ -237,6 +240,7 @@ async function render(ui: ReactNode) {
 }
 
 beforeEach(() => {
+  theme.terminalBackground = "#000000";
   FakeWebSocket.instances = [];
   webglInstances.length = 0;
   maybeReloadForLoopbackWsAuthFailure.mockClear();
@@ -303,6 +307,21 @@ afterEach(async () => {
 });
 
 describe("ChatPage", () => {
+  it("recolors the live terminal without replacing the PTY connection", async () => {
+    const chat = () => <MemoryRouter><ChatPage isActive /></MemoryRouter>;
+    await render(chat());
+    const terminal = FakeTerminal.current;
+    const socket = FakeWebSocket.instances[0];
+    expect(socket).toBeDefined();
+
+    theme.terminalBackground = "#123456";
+    await act(async () => root.render(chat()));
+
+    expect(terminal.options.theme).toMatchObject({ background: "#123456" });
+    expect(FakeTerminal.current).toBe(terminal);
+    expect(FakeWebSocket.instances).toEqual([socket]);
+  });
+
   it("sends a PTY keepalive frame every 20 seconds while the socket is open", async () => {
     vi.useFakeTimers();
     try {

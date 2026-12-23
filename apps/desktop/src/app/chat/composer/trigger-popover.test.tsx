@@ -40,9 +40,9 @@ function mockRowPosition(row: HTMLElement, top: number, bottom: number) {
 
 afterEach(() => {
   cleanup()
-  Reflect.deleteProperty(document.body, 'scrollTop')
-  Reflect.deleteProperty(document.documentElement, 'clientWidth')
-  Reflect.deleteProperty(document.documentElement, 'clientHeight')
+  Reflect.deleteProperty(globalThis.document.body, 'scrollTop')
+  Reflect.deleteProperty(globalThis.document.documentElement, 'clientWidth')
+  Reflect.deleteProperty(globalThis.document.documentElement, 'clientHeight')
 })
 
 describe('ComposerTriggerPopover keyboard scrolling', () => {
@@ -65,22 +65,22 @@ describe('ComposerTriggerPopover keyboard scrolling', () => {
 
   it('keeps keyboard navigation visible and restores the group header on wrap', () => {
     const { rerender } = render(popover(0))
-    const drawer = document.querySelector('[data-slot="composer-completion-drawer"]') as HTMLElement
+    const drawer = globalThis.document.querySelector('[data-slot="composer-completion-drawer"]') as HTMLElement
     const secondRow = screen.getAllByRole('button')[1]
 
     // The drawer is portalled out of the clipped pane; the page behind it must
     // still never be scrolled by keyboard navigation.
-    Object.defineProperty(document.body, 'scrollTop', { configurable: true, value: 48, writable: true })
+    Object.defineProperty(globalThis.document.body, 'scrollTop', { configurable: true, value: 48, writable: true })
     mockDrawerViewport(drawer)
     mockRowPosition(secondRow, 290, 330)
     drawer.scrollTop = 96
     rerender(popover(1))
 
-    const activeRow = document.querySelector('[data-highlighted]') as HTMLElement
+    const activeRow = globalThis.document.querySelector('[data-highlighted]') as HTMLElement
 
     expect(activeRow.textContent).toContain('/second')
     expect(drawer.scrollTop).toBe(125)
-    expect(document.body.scrollTop).toBe(48)
+    expect(globalThis.document.body.scrollTop).toBe(48)
 
     drawer.scrollTop = 96
     rerender(popover(0))
@@ -90,7 +90,7 @@ describe('ComposerTriggerPopover keyboard scrolling', () => {
 
   it('uses the nearest drawer edge for upward, visible, and oversized rows', () => {
     const { rerender } = render(popover(0))
-    const drawer = document.querySelector('[data-slot="composer-completion-drawer"]') as HTMLElement
+    const drawer = globalThis.document.querySelector('[data-slot="composer-completion-drawer"]') as HTMLElement
     const rows = screen.getAllByRole('button')
 
     mockDrawerViewport(drawer)
@@ -123,7 +123,7 @@ describe('ComposerTriggerPopover keyboard scrolling', () => {
     const onHover = vi.fn()
     const { rerender } = render(popover(0, onHover))
     const rows = screen.getAllByRole('button')
-    const drawer = document.querySelector('[data-slot="composer-completion-drawer"]') as HTMLElement
+    const drawer = globalThis.document.querySelector('[data-slot="composer-completion-drawer"]') as HTMLElement
 
     mockDrawerViewport(drawer)
     mockRowPosition(rows[2], 311, 331)
@@ -138,13 +138,13 @@ describe('ComposerTriggerPopover keyboard scrolling', () => {
     rerender(popover(2, onHover))
 
     expect(drawer.scrollTop).toBe(30)
-    expect((document.querySelector('[data-highlighted]') as HTMLElement).textContent).toContain('/third')
+    expect((globalThis.document.querySelector('[data-highlighted]') as HTMLElement).textContent).toContain('/third')
   })
 
   it('does not leave a stale hover marker when the active row is hovered', () => {
     const onHover = vi.fn()
     const { rerender } = render(popover(1, onHover))
-    const drawer = document.querySelector('[data-slot="composer-completion-drawer"]') as HTMLElement
+    const drawer = globalThis.document.querySelector('[data-slot="composer-completion-drawer"]') as HTMLElement
     const activeRow = screen.getAllByRole('button')[1]
 
     mockDrawerViewport(drawer)
@@ -160,7 +160,7 @@ describe('ComposerTriggerPopover keyboard scrolling', () => {
   it('portals the drawer out of a clipping ancestor and flips below when space above is tight', () => {
     const view = render(<div data-testid="clip">{popover(0)}</div>)
     const clip = view.getByTestId('clip')
-    const drawer = document.querySelector('[data-slot="composer-completion-drawer"]') as HTMLElement
+    const drawer = globalThis.document.querySelector('[data-slot="composer-completion-drawer"]') as HTMLElement
     const anchor = clip.querySelector('span[aria-hidden]') as HTMLElement
 
     // The drawer leaves the clipped composer subtree but stays in the shell root,
@@ -177,8 +177,8 @@ describe('ComposerTriggerPopover keyboard scrolling', () => {
       x: 40
     })
     Object.defineProperty(drawer, 'scrollHeight', { configurable: true, value: 400 })
-    Object.defineProperty(document.documentElement, 'clientWidth', { configurable: true, value: 1024 })
-    Object.defineProperty(document.documentElement, 'clientHeight', { configurable: true, value: 800 })
+    Object.defineProperty(globalThis.document.documentElement, 'clientWidth', { configurable: true, value: 1024 })
+    Object.defineProperty(globalThis.document.documentElement, 'clientHeight', { configurable: true, value: 800 })
 
     view.rerender(<div data-testid="clip">{popover(0)}</div>)
 
@@ -197,7 +197,7 @@ describe('ComposerTriggerPopover keyboard scrolling', () => {
     )
     const hud = view.container.querySelector('[data-hud-shell]') as HTMLElement
     const root = view.container.querySelector('#root') as HTMLElement
-    const drawer = document.querySelector('[data-slot="composer-completion-drawer"]') as HTMLElement
+    const drawer = globalThis.document.querySelector('[data-slot="composer-completion-drawer"]') as HTMLElement
 
     expect(drawer.parentElement).toBe(hud)
     expect(drawer.parentElement).not.toBe(root)

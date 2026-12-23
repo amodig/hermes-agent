@@ -108,7 +108,7 @@ describe('PortalFilterMenu & PortalActiveFilterBar (HADESK-247)', () => {
     expect($sidebarStatusFilter.get()).toEqual(['unread'])
 
     fireEvent.click(await screen.findByRole('menuitemcheckbox', { name: en.sidebar.filter.archived }))
-    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
+    fireEvent.keyDown(globalThis.document.activeElement ?? globalThis.document.body, { key: 'Escape' })
     expect(toggle.getAttribute('data-active')).toBe('true')
     const bar = screen.getByRole('status')
     expect(bar.textContent).toContain(en.sidebar.filter.archived)

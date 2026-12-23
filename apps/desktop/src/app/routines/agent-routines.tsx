@@ -29,11 +29,11 @@ export function useRoutinesPageLinks(owner: AgentSettingsOwner) {
   return {
     create: () => {
       openRoutineSheet({ mode: 'create', profile: owner.profile })
-      navigate(CRON_ROUTE)
+      void navigate(CRON_ROUTE)
     },
     open: (job: CronJob) => {
       selectRoutine(refOf({ ...job, profile: job.profile ?? owner.profile }))
-      navigate(CRON_ROUTE)
+      void navigate(CRON_ROUTE)
     }
   }
 }

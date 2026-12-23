@@ -124,7 +124,7 @@ it('includes schedule runs, scoped schedule failures and offscreen background wo
   expect(result.current.get('gateway-a')?.kind).toBe('running')
   expect(result.current.get('gateway-b')).toMatchObject({ kind: 'running', session: cron })
 
-  act(() =>
+  act(() => {
     commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000research'), [
       {
         id: 'schedule',
@@ -133,10 +133,10 @@ it('includes schedule runs, scoped schedule failures and offscreen background wo
         latest_execution: { id: 'attempt', status: 'failed' }
       }
     ])
-  )
+  })
   expect(result.current.get('gateway-b')).toEqual({ kind: 'failed', since: Date.parse('2026-11-10T09:00:00Z') })
   expect(result.current.get('gateway-a')?.kind).toBe('running')
-  act(() =>
+  act(() => {
     commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000research'), [
       {
         id: 'schedule',
@@ -145,7 +145,7 @@ it('includes schedule runs, scoped schedule failures and offscreen background wo
         latest_execution: { id: 'next-attempt', status: 'success' }
       }
     ])
-  )
+  })
   expect(result.current.get('gateway-b')?.kind).toBe('running')
   act(() => {
     $cronSessions.set([])
@@ -177,19 +177,19 @@ it('attributes aggregate schedules to each profile without crossing explicit mac
 
   const { result } = renderHook(() => useAgentSidebarAttention(roster, []))
 
-  act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [running, failed]))
+  act(() => void commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [running, failed]))
   expect([...result.current.keys()].sort()).toEqual(['gateway-b', 'other'])
   expect(result.current.get('gateway-b')).toEqual({ kind: 'running', since: Date.parse('2026-11-10T09:00:00Z') })
   expect(result.current.get('other')).toEqual({ kind: 'failed' })
 
   // A concrete request remains authoritative even if a row's profile is absent or different.
-  act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000research'), [failed]))
+  act(() => void commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000research'), [failed]))
   expect([...result.current.entries()]).toEqual([['gateway-b', { kind: 'failed' }]])
 
   // An explicit local snapshot must not borrow the currently viewed remote connection.
-  act(() => commitCronJobsRequest(beginCronJobsRequest('\u0000all'), [running]))
+  act(() => void commitCronJobsRequest(beginCronJobsRequest('\u0000all'), [running]))
   expect([...result.current.keys()]).toEqual(['local'])
-  act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...failed, profile: undefined }]))
+  act(() => void commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...failed, profile: undefined }]))
   expect(result.current.size).toBe(0)
   act(() => setCronJobs([failed]))
   expect(result.current.size).toBe(0)
@@ -211,7 +211,7 @@ it('alerts on execution or delivery failure, but lets the current run supersede 
   ]
 
   for (const failure of failures) {
-    act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...job, ...failure }]))
+    act(() => void commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...job, ...failure }]))
     expect([...result.current.entries()]).toEqual([['gateway-b', { kind: 'failed' }]])
   }
 
@@ -227,17 +227,17 @@ it('alerts on execution or delivery failure, but lets the current run supersede 
     { latest_execution: running },
     { latest_execution: { id: 'refused', status: 'failed' }, live_execution: running }
   ]) {
-    act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...job, ...stale, ...execution }]))
+    act(() => void commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...job, ...stale, ...execution }]))
     expect([...result.current.entries()]).toEqual([
       ['gateway-b', { kind: 'running', since: Date.parse(running.claimed_at) }]
     ])
   }
 
-  act(() =>
+  act(() => {
     commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [
       { ...job, ...stale, latest_execution: { ...completed, delivery_outcome: 'delivered' } }
     ])
-  )
+  })
   expect(result.current.size).toBe(0)
 })
 

@@ -29,7 +29,7 @@ function plugin(id: string, items: (context: ComposerContextMenuContext) => Comp
 }
 
 function composer(text: string): HTMLElement {
-  const editor = document.createElement('div')
+  const editor = globalThis.document.createElement('div')
 
   editor.setAttribute('contenteditable', 'true')
   editor.setAttribute('role', 'textbox')
@@ -37,13 +37,13 @@ function composer(text: string): HTMLElement {
   editor.textContent = text
   // jsdom lacks the browser's isContentEditable.
   Object.defineProperty(editor, 'isContentEditable', { configurable: true, value: true })
-  document.body.appendChild(editor)
+  globalThis.document.body.appendChild(editor)
 
   return editor
 }
 
 function select(editor: HTMLElement, start: number, end = start) {
-  const range = document.createRange()
+  const range = globalThis.document.createRange()
 
   range.setStart(editor.firstChild!, start)
   range.setEnd(editor.firstChild!, end)
@@ -76,7 +76,7 @@ function menuLabels(): string[] {
 beforeEach(() => {
   // jsdom has no editing commands; this stands in for Chromium's insertText on
   // the live selection, which is all the app asks of it.
-  document.execCommand = vi.fn((command: string, _ui?: boolean, value?: string) => {
+  globalThis.document.execCommand = vi.fn((command: string, _ui?: boolean, value?: string) => {
     const range = window.getSelection()?.getRangeAt(0)
 
     if (command !== 'insertText' || !range) {
@@ -84,11 +84,11 @@ beforeEach(() => {
     }
 
     range.deleteContents()
-    range.insertNode(document.createTextNode(value ?? ''))
+    range.insertNode(globalThis.document.createTextNode(value ?? ''))
     range.startContainer.parentElement?.normalize()
 
     return true
-  }) as typeof document.execCommand
+  }) as typeof globalThis.document.execCommand
   render(
     <MemoryRouter>
       <AppContextMenu />
@@ -100,7 +100,7 @@ afterEach(() => {
   disposers.splice(0).forEach(dispose => dispose())
   $contextMenu.set(null)
   cleanup()
-  document.body.innerHTML = ''
+  globalThis.document.body.innerHTML = ''
   window.getSelection()?.removeAllRanges()
 })
 
@@ -110,9 +110,9 @@ describe('composer context-menu contribution area', () => {
 
     plugin('alpha', items)
 
-    const settingsField = document.createElement('input')
+    const settingsField = globalThis.document.createElement('input')
 
-    document.body.appendChild(settingsField)
+    globalThis.document.body.appendChild(settingsField)
     fireEvent.contextMenu(settingsField)
 
     expect(await screen.findByText('Paste')).toBeTruthy()
@@ -203,7 +203,7 @@ describe('composer context-menu contribution area', () => {
     expect(editor.childNodes.length).toBeGreaterThan(1)
 
     const pasted = [...editor.childNodes].find(node => node.textContent === 'mse rocks')!
-    const range = document.createRange()
+    const range = globalThis.document.createRange()
 
     range.setStart(pasted, 1)
     range.collapse(true)
@@ -281,7 +281,7 @@ describe('composer context-menu contribution area', () => {
 
     await waitFor(() => expect(action).not.toBeNull())
     expect(menuOpenDuringSelect).toBe(false)
-    expect(document.activeElement).toBe(editor)
+    expect(globalThis.document.activeElement).toBe(editor)
     expect(action!.word).toBe('teh')
 
     expect(action!.replaceWord('the')).toBe(true)

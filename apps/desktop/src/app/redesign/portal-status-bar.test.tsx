@@ -260,7 +260,7 @@ describe('right-clicking the redesign’s status bar', () => {
     expect(screen.queryByText('workspace-cwd')).toBeNull()
 
     // The bar is now only its toggle; right-clicking it still reaches the menu.
-    fireEvent.keyDown(document.body, { key: 'Escape' })
+    fireEvent.keyDown(globalThis.document.body, { key: 'Escape' })
     await waitFor(() => expect(screen.queryByRole('menuitemcheckbox')).toBeNull())
 
     openContextMenu(screen.getByRole('button', { name: 'Collapse status bar' }))
@@ -297,7 +297,7 @@ describe('right-clicking the redesign’s status bar', () => {
     expect($statusbarHiddenIds.get()).toContain('plugin-meter')
 
     // Scoped to the strip: the menu is still open and repeats the label on its row.
-    const strip = document.querySelector('[data-slot="portal-status-bar-items"]') as HTMLElement
+    const strip = globalThis.document.querySelector('[data-slot="portal-status-bar-items"]') as HTMLElement
     expect(within(strip).queryByText('Plugin meter')).toBeNull()
 
     const locked = screen.getByRole('menuitemcheckbox', { name: 'Update pill' })
@@ -328,9 +328,9 @@ describe('Simple mode hides the redesign status bar', () => {
       </MemoryRouter>
     )
 
-    expect(document.querySelector('[data-slot="portal-status-bar"]')).toBeNull()
-    expect(document.querySelector('[data-slot="portal-status-bar-toggle"]')).toBeNull()
-    expect(document.documentElement.hasAttribute('data-portal-status-bar')).toBe(false)
+    expect(globalThis.document.querySelector('[data-slot="portal-status-bar"]')).toBeNull()
+    expect(globalThis.document.querySelector('[data-slot="portal-status-bar-toggle"]')).toBeNull()
+    expect(globalThis.document.documentElement.hasAttribute('data-portal-status-bar')).toBe(false)
   })
 
   it('surfaces bar readouts inside PortalSystemStatus while Simple mode hides the bar', () => {

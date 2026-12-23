@@ -222,7 +222,7 @@ export const coreCommands: SlashCommand[] = [
         ctx.session.newSession(
           isNew ? t('slashCmd.core.clear.newSessionStarted') : undefined,
           requestedTitle || undefined
-        )
+        )?.catch(ctx.guardedErr)
       }
 
       if (NO_CONFIRM_DESTRUCTIVE || !ctx.ui.destructiveSlashConfirm) {

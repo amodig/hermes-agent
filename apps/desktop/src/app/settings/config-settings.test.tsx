@@ -909,7 +909,7 @@ it('shows the whole agent Runtime & Limits page and leaves desktop and tool-key 
   expect(screen.getByDisplayValue('17')).toBeTruthy()
   expect(screen.getByDisplayValue('1234')).toBeTruthy()
   // …while device-level update policy stays in global Settings.
-  expect(document.getElementById('setting-field-updates.non_interactive_local_changes')).toBeNull()
+  expect(globalThis.document.getElementById('setting-field-updates.non_interactive_local_changes')).toBeNull()
 })
 
 describe('Desktop & startup rows that only act in the native app', () => {
@@ -920,7 +920,7 @@ describe('Desktop & startup rows that only act in the native app', () => {
   const nativeBridge = { setDisableF12: () => undefined, setKeepAwake: () => undefined }
 
   afterEach(() => {
-    delete document.documentElement.dataset.hermesDesktopHost
+    delete globalThis.document.documentElement.dataset.hermesDesktopHost
     Reflect.deleteProperty(window, 'hermesDesktop')
   })
 
@@ -932,7 +932,7 @@ describe('Desktop & startup rows that only act in the native app', () => {
 
   it('leaves them out of the redesigned Webapp, where they would change nothing', async () => {
     $shellChoice.set(true)
-    document.documentElement.dataset.hermesDesktopHost = 'browser'
+    globalThis.document.documentElement.dataset.hermesDesktopHost = 'browser'
     Object.assign(window, { hermesDesktop: {} })
     await renderDesktopPage()
 
@@ -949,7 +949,7 @@ describe('Desktop & startup rows that only act in the native app', () => {
 
   it('keeps every row classic has always drawn, in the Webapp too', async () => {
     $shellChoice.set(false)
-    document.documentElement.dataset.hermesDesktopHost = 'browser'
+    globalThis.document.documentElement.dataset.hermesDesktopHost = 'browser'
     Object.assign(window, { hermesDesktop: {} })
     await renderDesktopPage()
 

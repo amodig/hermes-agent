@@ -97,7 +97,7 @@ function useOpenAgent(owner: string | null) {
         params.set('connection', agent.connectionId)
       }
 
-      navigate(`${SETTINGS_ROUTE}?${params}`)
+      await navigate(`${SETTINGS_ROUTE}?${params}`)
     } catch (error) {
       notifyError(error, t.errors.genericFailure)
     } finally {

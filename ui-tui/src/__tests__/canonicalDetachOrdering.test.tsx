@@ -71,10 +71,11 @@ function fixture() {
   return { subscriptions, pending, request,
     attach: (method: AttachmentAction, sid: string) => lifecycle[method](sid),
     async initial() {
-      lifecycle.resumeById('x')
+      const resume = lifecycle.resumeById('x')
       await vi.waitFor(() => expect(pending).toHaveLength(1))
       pending.shift()!.resolve()
-      await vi.waitFor(() => expect(getUiState().sid).toBe('x'))
+      await resume
+      expect(getUiState().sid).toBe('x')
     },
     cleanup() {
       instance.unmount()
@@ -97,9 +98,9 @@ it.each<{ first: AttachmentAction; second: AttachmentAction; staleFirst: boolean
 
     try {
       await f.initial()
-      f.attach(first, 'a')
+      const firstAttach = f.attach(first, 'a')
       await vi.waitFor(() => expect(f.pending).toHaveLength(1))
-      f.attach(second, 'a')
+      const secondAttach = f.attach(second, 'a')
       await vi.waitFor(() => expect(f.pending).toHaveLength(2))
       const [older, newer] = f.pending.splice(0)
       const token = f.subscriptions.get('a')
@@ -109,6 +110,7 @@ it.each<{ first: AttachmentAction; second: AttachmentAction; staleFirst: boolean
         await new Promise(resolve => setImmediate(resolve))
       }
 
+      await Promise.all([firstAttach, secondAttach])
       await vi.waitFor(() => expect(getUiState().sid).toBe('a'))
       expect(f.subscriptions.get('a')).toBe(token)
       expect(f.subscriptions.has('x')).toBe(false)
@@ -128,15 +130,16 @@ it.each<{ method: AttachmentAction; outcome: 'reject' | 'invalid' }>([
 
     try {
       await f.initial()
-      f.attach(method, 'a')
+      const firstAttach = f.attach(method, 'a')
       await vi.waitFor(() => expect(f.pending).toHaveLength(1))
-      f.attach(method, 'a')
+      const secondAttach = f.attach(method, 'a')
       await vi.waitFor(() => expect(f.pending).toHaveLength(2))
       const [older, newer] = f.pending.splice(0)
       older.resolve()
       await new Promise(resolve => setImmediate(resolve))
       expect(f.subscriptions.has('a')).toBe(true)
       newer[outcome]()
+      await Promise.all([firstAttach, secondAttach])
       await vi.waitFor(() => expect(f.subscriptions.has('a')).toBe(false))
       expect(getUiState().sid).toBe('x')
       expect(f.subscriptions.has('x')).toBe(true)

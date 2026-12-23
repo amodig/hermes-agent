@@ -391,7 +391,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
 
     for (const result of stale) {
       if (canonicalSubscriptions.current.get(result.session_id) !== result.subscription_id) {
-        detachCanonical(result.session_id, result.subscription_id)
+        void detachCanonical(result.session_id, result.subscription_id)
       }
     }
   }, [detachCanonical])

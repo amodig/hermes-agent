@@ -145,7 +145,7 @@ function RoutineRow({ job }: { job: CronJob }) {
       meta={describeSchedule(job.schedule, words, job.next_run_at)}
       onOpen={() => {
         selectRoutine({ id: job.id, profile: job.profile ?? '' })
-        navigate(CRON_ROUTE)
+        void navigate(CRON_ROUTE)
       }}
       title={routineTitle(job)}
       trailing={

@@ -446,8 +446,8 @@ describe('ModelSettings', () => {
     // Server-declared label is used for the plugin row only; built-ins keep i18n labels.
     expect(screen.getByText('Vision')).toBeTruthy()
     // Built-ins render first; the plugin row is appended.
-    const vision = document.getElementById('aux-task-vision')
-    const grill = document.getElementById('aux-task-grill_tab')
+    const vision = globalThis.document.getElementById('aux-task-vision')
+    const grill = globalThis.document.getElementById('aux-task-grill_tab')
     expect(vision && grill && vision.compareDocumentPosition(grill) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
@@ -486,7 +486,7 @@ describe('ModelSettings', () => {
     // Only the pinned inheriting row offers the way back to its base.
     const follow = screen.getAllByRole('button', { name: 'Follow Compression' })
     expect(follow).toHaveLength(1)
-    expect(document.getElementById('aux-task-pinned_task')?.contains(follow[0])).toBe(true)
+    expect(globalThis.document.getElementById('aux-task-pinned_task')?.contains(follow[0])).toBe(true)
 
     fireEvent.click(follow[0])
     await waitFor(() =>

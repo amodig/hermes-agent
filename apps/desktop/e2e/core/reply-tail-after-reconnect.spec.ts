@@ -168,11 +168,11 @@ test('a reply that commits between the reconnect replay and the resume renders i
         })
         client.onClose(() => {
           ws.sockets[socket]!.closed = true
-          server.close()
+          return server.close()
         })
         server.onClose(() => {
           ws.sockets[socket]!.closed = true
-          client.close()
+          return client.close()
         })
       })
       await routePrimaryWebSocket(app, backendPort, proxy.port)

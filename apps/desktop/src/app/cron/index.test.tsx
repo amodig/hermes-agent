@@ -249,7 +249,7 @@ describe('CronView queued trigger feedback (#70826)', () => {
     vi.useFakeTimers()
     // Idle cadence: 8s legacy poll (change events unavailable in this test).
     await act(async () => {
-      vi.advanceTimersByTimeAsync(3000)
+      await vi.advanceTimersByTimeAsync(3000)
     })
     expect(getCronJobRuns).not.toHaveBeenCalled()
 
@@ -262,7 +262,7 @@ describe('CronView queued trigger feedback (#70826)', () => {
 
     // Queued cadence: 1s pending poll fires well inside the idle interval.
     await act(async () => {
-      vi.advanceTimersByTimeAsync(1500)
+      await vi.advanceTimersByTimeAsync(1500)
     })
 
     expect(getCronJobRuns.mock.calls.length).toBeGreaterThanOrEqual(1)

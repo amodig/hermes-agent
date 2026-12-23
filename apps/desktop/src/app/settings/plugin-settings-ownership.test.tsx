@@ -178,8 +178,8 @@ describe('Settings ▸ Plugins ownership (review of #133182)', () => {
   // the user switched to while that profile's list was still loading.
   it('drops the old profile’s draft on a profile switch and never saves it into the new profile', async () => {
     renderSettings(pluginSettingsHref())
-    await waitFor(() => expect(document.querySelector('[data-tour$="review-notes"]')).toBeTruthy())
-    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tour$="review-notes"]')!)
+    await waitFor(() => expect(globalThis.document.querySelector('[data-tour$="review-notes"]')).toBeTruthy())
+    fireEvent.click(globalThis.document.querySelector<HTMLButtonElement>('[data-tour$="review-notes"]')!)
 
     const destination = await screen.findByLabelText(/Destination/)
 
@@ -248,8 +248,8 @@ describe('Settings ▸ Plugins ownership (review of #133182)', () => {
   // user can switch back.
   it('keeps the profile selector on the overview when the selected profile lacks the plugin', async () => {
     renderSettings(pluginSettingsHref())
-    await waitFor(() => expect(document.querySelector('[data-tour$="review-notes"]')).toBeTruthy())
-    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tour$="review-notes"]')!)
+    await waitFor(() => expect(globalThis.document.querySelector('[data-tour$="review-notes"]')).toBeTruthy())
+    fireEvent.click(globalThis.document.querySelector<HTMLButtonElement>('[data-tour$="review-notes"]')!)
     await screen.findByLabelText(/Destination/)
 
     fireEvent.click(chip('review-empty')!)
@@ -258,7 +258,7 @@ describe('Settings ▸ Plugins ownership (review of #133182)', () => {
 
     expect(chip('Hermes')).toBeTruthy()
     fireEvent.click(chip('Hermes')!)
-    await waitFor(() => expect(document.querySelector('[data-tour$="review-notes"]')).toBeTruthy())
+    await waitFor(() => expect(globalThis.document.querySelector('[data-tour$="review-notes"]')).toBeTruthy())
   })
 
   // P2: desktop plugin `agent` registering page `notes` must not share an
@@ -282,7 +282,7 @@ describe('Settings ▸ Plugins ownership (review of #133182)', () => {
     renderSettings(pluginSettingsHref())
     await waitFor(() => expect(screen.getAllByRole('button', { name: /notes/ }).length).toBeGreaterThan(1))
 
-    const ids = [...document.querySelectorAll('[data-tour^="nav-plugins:"]')].map(el => el.getAttribute('data-tour'))
+    const ids = [...globalThis.document.querySelectorAll('[data-tour^="nav-plugins:"]')].map(el => el.getAttribute('data-tour'))
 
     expect(new Set(ids).size).toBe(ids.length)
 

@@ -32,7 +32,7 @@ function Surface() {
     <SimplifiedNavigationSurface
       onNavigate={item => {
         if (item.route) {
-          navigate(item.route)
+          void navigate(item.route)
         }
       }}
     />

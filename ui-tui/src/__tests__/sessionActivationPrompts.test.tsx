@@ -81,7 +81,7 @@ it('activating a live session hydrates its pending approval exactly like resume 
 
   try {
     await new Promise(resolve => setImmediate(resolve))
-    h.lifecycle.resumeById('a')
+    await h.lifecycle.resumeById('a')
     await expect.poll(() => $overlayState.get().approval?.sharedControl?.prompt_id).toBe('p-a')
 
     h.lifecycle.activateLiveSession('b')

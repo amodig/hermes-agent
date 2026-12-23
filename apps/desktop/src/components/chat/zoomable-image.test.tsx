@@ -78,7 +78,7 @@ describe('ZoomableImage lightbox', () => {
     await renderImage()
     await openLightbox()
 
-    const overlay = document.querySelector('[data-slot="dialog-overlay"]')
+    const overlay = globalThis.document.querySelector('[data-slot="dialog-overlay"]')
 
     expect(overlay?.classList.contains('media-lightbox-overlay')).toBe(true)
 

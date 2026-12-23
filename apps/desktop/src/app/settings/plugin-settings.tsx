@@ -140,7 +140,7 @@ export function usePluginSettingsRoute(active: boolean) {
     const next = new URLSearchParams(search)
 
     next.delete(PLUGIN_SETTINGS_PROFILE_PARAM)
-    navigate({ hash, pathname, search: `?${next}` }, { replace: true })
+    void navigate({ hash, pathname, search: `?${next}` }, { replace: true })
   }, [handoff, hash, navigate, pathname, search])
 
   const open = useCallback<OpenPluginSettings>(
@@ -163,7 +163,7 @@ export function usePluginSettingsRoute(active: boolean) {
         }
       }
 
-      navigate({ hash, pathname, search: `?${query}` }, { replace: true })
+      void navigate({ hash, pathname, search: `?${query}` }, { replace: true })
     },
     [hash, navigate, pathname, search]
   )

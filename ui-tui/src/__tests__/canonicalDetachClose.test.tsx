@@ -69,10 +69,11 @@ function fixture() {
   return { subscriptions, pending, request, lifecycle: () => lifecycle,
     attach: (method: AttachmentAction, sid: string) => lifecycle[method](sid),
     async initial() {
-      lifecycle.resumeById('x')
+      const resume = lifecycle.resumeById('x')
       await vi.waitFor(() => expect(pending).toHaveLength(1))
       pending.shift()!.resolve()
-      await vi.waitFor(() => expect(getUiState().sid).toBe('x'))
+      await resume
+      expect(getUiState().sid).toBe('x')
     },
     cleanup() {
       instance.unmount()
@@ -90,14 +91,15 @@ it('a resume switch closes the previous view with tui_close; a live switch only 
 
   try {
     await f.initial()
-    f.attach('resumeById', 'a')
+    const resume = f.attach('resumeById', 'a')
     await vi.waitFor(() => expect(f.pending).toHaveLength(1))
     f.pending.shift()!.resolve()
-    await vi.waitFor(() => expect(getUiState().sid).toBe('a'))
+    await resume
+    expect(getUiState().sid).toBe('a')
     await vi.waitFor(() => expect(detaches(f.request)).toHaveLength(1))
     expect(detaches(f.request)[0]).toEqual({ session_id: 'x', subscription_id: 'sub-1', end_reason: 'tui_close' })
 
-    f.attach('activateLiveSession', 'b')
+    void f.attach('activateLiveSession', 'b')
     await vi.waitFor(() => expect(f.pending).toHaveLength(1))
     f.pending.shift()!.resolve()
     await vi.waitFor(() => expect(getUiState().sid).toBe('b'))

@@ -144,7 +144,7 @@ describe('usePromptActions background processes: interrupt vs rewind', () => {
       session_id: RUNTIME_SESSION_ID,
       payload: { text: ' late straggler' }
     })
-    act(() => vi.advanceTimersByTime(400))
+    act(() => void vi.advanceTimersByTime(400))
     expect(handle.state().messages.at(-1)?.parts).toEqual([
       expect.objectContaining({ type: 'text', text: 'received before Stop' })
     ])

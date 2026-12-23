@@ -11,7 +11,7 @@ import { SettingsView } from './index'
 afterEach(() => {
   cleanup()
   $shellChoice.set(null)
-  delete document.documentElement.dataset.hermesDesktopHost
+  delete globalThis.document.documentElement.dataset.hermesDesktopHost
 })
 
 function Location() {
@@ -77,7 +77,7 @@ it('steps back from a detail page to the Settings home', () => {
 
 it('shows the same Back arrow in the redesigned browser host', () => {
   $shellChoice.set(true)
-  document.documentElement.dataset.hermesDesktopHost = 'browser'
+  globalThis.document.documentElement.dataset.hermesDesktopHost = 'browser'
   const close = vi.fn()
   renderSettings(close, '/settings')
 
@@ -88,7 +88,7 @@ it('shows the same Back arrow in the redesigned browser host', () => {
 
 it('keeps classic’s one close button', () => {
   $shellChoice.set(false)
-  document.documentElement.dataset.hermesDesktopHost = 'browser'
+  globalThis.document.documentElement.dataset.hermesDesktopHost = 'browser'
   const close = vi.fn()
   renderSettings(close)
 

@@ -127,7 +127,7 @@ describe('a Webapp tab resuming a row its sidebar listed', () => {
     delete win.__HERMES_DASHBOARD_PROFILE__
     clearWebappSession()
     Reflect.deleteProperty(win, 'hermesDesktop')
-    document.documentElement.removeAttribute('data-hermes-desktop-host')
+    globalThis.document.documentElement.removeAttribute('data-hermes-desktop-host')
     sockets.length = 0
     vi.unstubAllGlobals()
     vi.restoreAllMocks()

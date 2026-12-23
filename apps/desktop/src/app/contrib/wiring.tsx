@@ -227,7 +227,7 @@ function useRouteRequestNavigation(navigate: ReturnType<typeof useNavigate>): vo
     }
 
     routeRequestSeenRef.current = routeRequest.seq
-    navigate(routeRequest.path)
+    void navigate(routeRequest.path)
   }, [navigate, routeRequest])
 }
 
@@ -335,7 +335,7 @@ function useRecoveryRequestToasts(): void {
     billingSettingsSeenRef.current = billingSettingsRequest
 
     if (billingSettingsRequest > 0) {
-      navigate(`${SETTINGS_ROUTE}?tab=billing`)
+      void navigate(`${SETTINGS_ROUTE}?tab=billing`)
     }
   }, [billingSettingsRequest, navigate])
 
@@ -348,7 +348,7 @@ function useRecoveryRequestToasts(): void {
     cronReviewSeenRef.current = cronReviewRequest
 
     if (cronReviewRequest > 0) {
-      navigate(CRON_ROUTE)
+      void navigate(CRON_ROUTE)
     }
   }, [cronReviewRequest, navigate])
 }
@@ -776,7 +776,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
           throw new Error('The onboarding chat could not be opened.')
         }
 
-        navigate(sessionRoute(storedSessionId), { replace: true })
+        await navigate(sessionRoute(storedSessionId), { replace: true })
       } finally {
         window.setTimeout(() => {
           creatingSessionRef.current = false
@@ -1142,7 +1142,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     onRetrySessions: () => refreshSessions().catch(() => undefined),
     onManageCronJob: jobId => {
       setCronFocusJobId(jobId)
-      navigate(CRON_ROUTE)
+      void navigate(CRON_ROUTE)
     },
     onNavigate: item => {
       if (item.action === 'new-session') {
@@ -1381,9 +1381,18 @@ export function ContribWiring({ children }: { children: ReactNode }) {
           <SessionImportView
             key={`${activeConnectionId}:${activeGatewayProfile}`}
             onClose={closeOverlayToPreviousRoute}
-            onOpenSession={sessionId => {
-              closeOverlayToPreviousRoute()
-              openSession(sessionId, navigate, 'stack')
+            onOpenSession={async sessionId => {
+              try {
+                const closing = closeOverlayToPreviousRoute()
+
+                if (closing) {
+                  await closing
+                }
+
+                openSession(sessionId, navigate, 'stack')
+              } catch (err) {
+                notifyError(err, translateNow('desktop.sessionOpenFailed'))
+              }
             }}
             owner={{ connectionId: activeConnectionId || 'local', profile: activeGatewayProfile }}
           />

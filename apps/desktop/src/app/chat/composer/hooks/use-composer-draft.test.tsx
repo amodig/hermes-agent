@@ -606,7 +606,7 @@ describe('useComposerDraft — same-draft scope rekey preserves only the focused
     const editor = view.draft.editorRef.current!
 
     editor.focus()
-    const range = document.createRange()
+    const range = globalThis.document.createRange()
     range.setStart(editor.firstChild!, 6)
     range.collapse(true)
     window.getSelection()?.removeAllRanges()
@@ -618,7 +618,7 @@ describe('useComposerDraft — same-draft scope rekey preserves only the focused
     act(() => view.rerender('runtime-tip'))
 
     expect(view.draft.editorRef.current).toBe(editor)
-    expect(document.activeElement).toBe(editor)
+    expect(globalThis.document.activeElement).toBe(editor)
     expect(composerPlainText(editor)).toBe('alpha beta')
     expect(caretOffsetInEditor(editor)).toBe(6)
   })
@@ -629,7 +629,7 @@ describe('useComposerDraft — same-draft scope rekey preserves only the focused
     const editor = view.draft.editorRef.current!
 
     editor.focus()
-    const range = document.createRange()
+    const range = globalThis.document.createRange()
     range.setStart(editor.firstChild!, 2)
     range.collapse(true)
     window.getSelection()?.removeAllRanges()

@@ -208,7 +208,7 @@ describe('useMicRecorder level meter', () => {
       await result.current.handle.start({ onMeterFailure, onSilence: vi.fn(), silenceLevel: 0.075, silenceMs: 1_250 })
     })
 
-    act(() => FakeAudioContext.instances[0].dispatchEvent(new Event('error')))
+    act(() => void FakeAudioContext.instances[0].dispatchEvent(new Event('error')))
     await flush()
 
     expect(onMeterFailure).toHaveBeenCalledOnce()
@@ -412,7 +412,7 @@ describe('useMicRecorder level meter', () => {
   })
 
   it('keeps functional samples while hidden and refreshes the visual meter when visible again', async () => {
-    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    const visibility = vi.spyOn(globalThis.document, 'visibilityState', 'get').mockReturnValue('hidden')
     const onSilence = vi.fn()
     let renders = 0
 
@@ -439,7 +439,7 @@ describe('useMicRecorder level meter', () => {
     expect(onSilence).toHaveBeenCalledOnce()
   })
   it('publishes the meter level without re-rendering the recorder consumer', async () => {
-    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    const visibility = vi.spyOn(globalThis.document, 'visibilityState', 'get').mockReturnValue('visible')
     let renders = 0
 
     const { result } = renderHook(() => {

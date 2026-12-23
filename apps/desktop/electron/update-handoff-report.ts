@@ -80,7 +80,7 @@ export function reportHandoffResult(host: HandoffReportHost): void {
       // machines with no shim browser and no notifier this dialog is the
       // FIRST time the message is visible — it must not be a log line.
       host.log(`[updates] detached update finished with manual action (branch ${result.branch}): ${result.message}`)
-      host.dialog.showMessageBox({
+      void host.dialog.showMessageBox({
         type: 'warning',
         title: 'Hermes update',
         message: 'The update finished, but needs one more step',

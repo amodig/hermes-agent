@@ -538,7 +538,7 @@ describe('ConnectionSheet', () => {
     )
 
     const drawer = screen.getByRole('dialog', { name: 'Gmail' })
-    const cover = document.querySelector('[data-slot="layout-cover"]') as HTMLElement
+    const cover = globalThis.document.querySelector('[data-slot="layout-cover"]') as HTMLElement
 
     // A body portal: the layout tree's `isolation: isolate` cannot trap the drawer under the
     // root-level, fixed z-70 band, and the band is stood down for the drawer's lifetime
@@ -546,8 +546,8 @@ describe('ConnectionSheet', () => {
     expect(cover.contains(drawer)).toBe(false)
     expect(container.contains(drawer)).toBe(false)
     expect(drawer.closest('[data-slot="layout-cover"]')).toBeNull()
-    expect(document.body.contains(drawer)).toBe(true)
-    expect(document.documentElement.hasAttribute('data-connection-sheet')).toBe(true)
+    expect(globalThis.document.body.contains(drawer)).toBe(true)
+    expect(globalThis.document.documentElement.hasAttribute('data-connection-sheet')).toBe(true)
 
     const header = drawer.querySelector('.conn-sheet-header') as HTMLElement
 
@@ -557,7 +557,7 @@ describe('ConnectionSheet', () => {
     expect(within(drawer).queryByLabelText('Layout editor')).toBeNull()
 
     unmount()
-    expect(document.documentElement.hasAttribute('data-connection-sheet')).toBe(false)
+    expect(globalThis.document.documentElement.hasAttribute('data-connection-sheet')).toBe(false)
   })
 
   it('keeps its modal behaviour portalled: Escape and a backdrop press close it', async () => {
@@ -571,12 +571,12 @@ describe('ConnectionSheet', () => {
     const onClose = vi.fn()
     renderSheet({ onClose })
 
-    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
+    fireEvent.keyDown(globalThis.document.activeElement ?? globalThis.document.body, { key: 'Escape' })
     expect(onClose).toHaveBeenCalledTimes(1)
 
     onClose.mockClear()
     await flushTimers()
-    const overlay = document.querySelector('[data-slot="sheet-overlay"]') as HTMLElement
+    const overlay = globalThis.document.querySelector('[data-slot="sheet-overlay"]') as HTMLElement
     expect(overlay).toBeTruthy()
     fireEvent.pointerDown(overlay, { button: 0 })
     fireEvent.pointerUp(overlay, { button: 0 })

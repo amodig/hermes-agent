@@ -138,7 +138,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
-  document.querySelectorAll('[data-approval-stack]').forEach(node => node.remove())
+  globalThis.document.querySelectorAll('[data-approval-stack]').forEach(node => node.remove())
   $artifactRegistry.set({})
   clearApprovalRequest()
   $clarifyRequests.set({})
@@ -259,21 +259,21 @@ describe('OverviewPane', () => {
       sessionId: 'runtime-active'
     })
 
-    const stack = document.createElement('section')
-    const allow = document.createElement('button')
+    const stack = globalThis.document.createElement('section')
+    const allow = globalThis.document.createElement('button')
     const scroll = vi.fn()
 
     allow.textContent = 'Allow'
     stack.append(allow)
     stack.setAttribute('data-approval-stack', '')
     stack.scrollIntoView = scroll
-    document.body.append(stack)
+    globalThis.document.body.append(stack)
 
     renderPane()
     fireEvent.click(await screen.findByRole('button', { name: 'Review' }))
 
     expect(scroll).toHaveBeenCalledWith({ block: 'nearest' })
-    expect(document.activeElement).toBe(allow)
+    expect(globalThis.document.activeElement).toBe(allow)
   })
 
   it('filters multi-kind items inline inside Overview without opening a separate Items tab', async () => {

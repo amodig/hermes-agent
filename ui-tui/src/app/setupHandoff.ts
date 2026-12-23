@@ -51,5 +51,5 @@ export async function runExternalSetup({ args, ctx, done, launcher, suspend }: R
   }
 
   transcript.sys(done)
-  session.newSession()
+  await session.newSession()
 }

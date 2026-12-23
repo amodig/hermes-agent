@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 
 import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { Button } from '@/components/ui/button'
@@ -24,7 +24,7 @@ export function CatalogFeaturedSlider({ slides }: { slides: ReactNode[] }) {
   const [held, setHeld] = useState(false)
   const count = slides.length
 
-  const go = (next: number) => {
+  const go = useCallback((next: number) => {
     const node = track.current
 
     if (!node) {return}
@@ -32,7 +32,7 @@ export function CatalogFeaturedSlider({ slides }: { slides: ReactNode[] }) {
     const target = (next + count) % count
     node.scrollTo({ left: target * node.clientWidth, behavior: reducedMotion() ? 'auto' : 'smooth' })
     setIndex(target)
-  }
+  }, [count])
 
   // Keep the dots honest when the user swipes or scrolls the track directly.
   const onScroll = () => {
@@ -49,7 +49,7 @@ export function CatalogFeaturedSlider({ slides }: { slides: ReactNode[] }) {
     }, SLIDE_MS)
 
     return () => window.clearInterval(timer)
-  }, [count, held, index, visible])
+  }, [count, go, held, index, visible])
 
   if (count < 2) {return <>{slides[0]}</>}
 

@@ -8,7 +8,7 @@ const shown = new WeakSet<ErrorSurface>()
 export function recordFreePlanLimitShown(surface: ErrorSurface): void {
   if ($desktopMetricsGate.get() === 'on' && !shown.has(surface)) {
     shown.add(surface)
-    recordFriction('limit_card_shown', 'free_plan_limit')
+    void recordFriction('limit_card_shown', 'free_plan_limit')
   }
 }
 

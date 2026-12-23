@@ -385,7 +385,7 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged, statu
       query.set('connection', activeConnectionId)
     }
 
-    navigate(`${SETTINGS_ROUTE}?${query}`)
+    void navigate(`${SETTINGS_ROUTE}?${query}`)
   }
 
   // MCP moved out of Settings into Capabilities. Keep old `/settings?tab=mcp`
@@ -396,7 +396,7 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged, statu
     const redirect = movedSettingsTabRedirect(search)
 
     if (redirect) {
-      navigate(redirect, { replace: true })
+      void navigate(redirect, { replace: true })
     }
   }, [navigate, search])
 
@@ -434,7 +434,7 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged, statu
         next.set('page', destination)
       }
 
-      navigate({ hash, pathname, search: `?${next}` }, { replace: true })
+      void navigate({ hash, pathname, search: `?${next}` }, { replace: true })
     },
     [hash, navigate, pathname, search]
   )
@@ -478,7 +478,7 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged, statu
       }
 
       const qs = params.toString()
-      navigate({ hash, pathname, search: qs ? `?${qs}` : '' }, { replace: true })
+      void navigate({ hash, pathname, search: qs ? `?${qs}` : '' }, { replace: true })
     },
     [hash, navigate, pathname, search]
   )

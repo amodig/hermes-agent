@@ -1080,7 +1080,7 @@ describe('PluginsTab catalog UX', () => {
         agentPage()
       })
 
-      expect(document.querySelector('[data-capability-skeleton]')).not.toBeNull()
+      expect(globalThis.document.querySelector('[data-capability-skeleton]')).not.toBeNull()
       expect(screen.queryByText(TRANSLATIONS.en.catalog.noResults)).toBeNull()
       expect(screen.queryByText(TRANSLATIONS.en.skills.plugins.emptyAll)).toBeNull()
     })
@@ -1093,11 +1093,11 @@ describe('PluginsTab catalog UX', () => {
       await act(async () => {
         agentPage()
       })
-      expect(document.querySelector('[data-capability-skeleton]')).not.toBeNull()
+      expect(globalThis.document.querySelector('[data-capability-skeleton]')).not.toBeNull()
 
       act(() => $agentPluginsStatus.set('error'))
 
-      expect(document.querySelector('[data-capability-skeleton]')).toBeNull()
+      expect(globalThis.document.querySelector('[data-capability-skeleton]')).toBeNull()
     })
 
     it('splits the app’s desktop plugins into Runs in the app, beside the agent’s own plugins', async () => {
@@ -1569,12 +1569,12 @@ describe('PluginsTab on the redesigned page', () => {
     })
 
     expect(screen.getAllByRole('article').length).toBeGreaterThan(0)
-    expect(document.querySelector('[data-catalog-list]')).toBeNull()
+    expect(globalThis.document.querySelector('[data-catalog-list]')).toBeNull()
     expect(screen.queryByRole('button', { name: 'List view' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Card view' })).toBeNull()
 
     // Row 1 carries the tabs only; its controls slot stays empty.
-    const stickyRow = document.querySelector<HTMLElement>('[data-slot="page-sticky-row"]')!
+    const stickyRow = globalThis.document.querySelector<HTMLElement>('[data-slot="page-sticky-row"]')!
     expect(stickyRow.querySelector('.portal-page-sticky-controls')?.textContent).toBe('')
     // The stored classic preference is untouched.
     expect($catalogCardView.get()).toBe(false)

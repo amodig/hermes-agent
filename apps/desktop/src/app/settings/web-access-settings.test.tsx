@@ -80,7 +80,7 @@ afterEach(() => {
   queryClient.clear()
   clearNotifications()
   $shellChoice.set(null)
-  delete document.documentElement.dataset.hermesDesktopHost
+  delete globalThis.document.documentElement.dataset.hermesDesktopHost
   platform.browserHosted = false
   vi.clearAllMocks()
   // A test that queued status/action answers (or never-resolving promises) must not hand them to the next one.
@@ -268,7 +268,7 @@ describe('WebAccessSettings', () => {
   it('shows nothing and asks nothing where the settings nav hides it', async () => {
     // `?tab=web-access` in the Webapp: the nav has no Web Access entry there.
     platform.browserHosted = true
-    document.documentElement.dataset.hermesDesktopHost = 'browser'
+    globalThis.document.documentElement.dataset.hermesDesktopHost = 'browser'
     renderPane(OFF)
 
     await new Promise(resolve => setTimeout(resolve, 50))

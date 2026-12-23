@@ -1693,8 +1693,6 @@ export function usePromptActions({
       busyRef,
       copy.editFailed,
       copy.editTurnUnavailable,
-      resumeStoredSession,
-      selectedStoredSessionIdRef,
       retryStaleEdit,
       rollBackEdit,
       submitRewindPrompt,

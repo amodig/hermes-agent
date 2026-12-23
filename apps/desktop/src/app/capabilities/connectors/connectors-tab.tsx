@@ -232,7 +232,7 @@ export function ConnectorsTab({
       }
 
       const targetPath = pathname === '/connections' ? '/capabilities' : pathname
-      navigate({ pathname: targetPath, search: `?${params.toString()}` })
+      void navigate({ pathname: targetPath, search: `?${params.toString()}` })
     },
     [navigate, pathname, profile, search]
   )
@@ -474,6 +474,6 @@ function useOpenFromRoute(
     params.delete('connection')
 
     const query = params.toString()
-    navigate({ hash, pathname, search: query ? `?${query}` : '' }, { replace: true })
+    void navigate({ hash, pathname, search: query ? `?${query}` : '' }, { replace: true })
   }, [cards, hash, locationKey, navigate, open, pathname, rename, scope, search])
 }

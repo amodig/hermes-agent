@@ -72,7 +72,7 @@ function mount() {
       await vi.waitFor(() => expect(composer.state.completions.length).toBeGreaterThan(0))
     },
     async submit(text: string) {
-      submission.submit(text)
+      await submission.submit(text)
       await flush()
     }
   }

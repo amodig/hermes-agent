@@ -79,7 +79,7 @@ export function goBack(navigate: NavigateFunction): void {
   const fallback = backFallbackRoute()
 
   if (fallback) {
-    navigate(fallback)
+    void navigate(fallback)
   } else {
     historyBack()
   }

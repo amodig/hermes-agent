@@ -213,7 +213,7 @@ describe('top-edge auto Show earlier', () => {
 
     viewport.dataset.timelineJumping = 'true'
     viewport.scrollTop = 0
-    act(() => viewport.dispatchEvent(new Event('scroll')))
+    act(() => void viewport.dispatchEvent(new Event('scroll')))
     await settle(5)
 
     expect(expandWindow).not.toHaveBeenCalled()
@@ -255,9 +255,9 @@ describe('top-edge auto Show earlier', () => {
 
     // Scroll to the bottom of the historical page and wheel down: triggers expandNewerWindow.
     viewport.scrollTop = scrollHeightNow() - CLIENT_H
-    act(() => viewport.dispatchEvent(new Event('scroll')))
+    act(() => void viewport.dispatchEvent(new Event('scroll')))
     await settle(5)
-    act(() => viewport.dispatchEvent(new WheelEvent('wheel', { deltaY: 120 })))
+    act(() => void viewport.dispatchEvent(new WheelEvent('wheel', { deltaY: 120 })))
     await settle(5)
 
     expect(expandNewerWindow).toHaveBeenCalledOnce()
@@ -268,7 +268,7 @@ describe('top-edge auto Show earlier', () => {
     rerender(<HistoricalHarness newerAvailable={false} />)
     await settle(5)
     viewport.scrollTop = scrollHeightNow() - CLIENT_H
-    act(() => viewport.dispatchEvent(new WheelEvent('wheel', { deltaY: 120 })))
+    act(() => void viewport.dispatchEvent(new WheelEvent('wheel', { deltaY: 120 })))
     await settle(5)
 
     expect(returnToLatest).toHaveBeenCalledOnce()
@@ -447,13 +447,13 @@ describe('top-edge auto Show earlier', () => {
     Object.defineProperty(files, 'scrollTop', { configurable: true, value: scrollHeightNow() - CLIENT_H })
     container.querySelector('[data-slot="aui_message-group"]')!.append(files)
 
-    act(() => output.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 120 })))
-    act(() => files.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 120 })))
-    act(() => viewport.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: 120 })))
+    act(() => void output.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 120 })))
+    act(() => void files.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 120 })))
+    act(() => void viewport.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: 120 })))
     await settle(5)
     expect(returnToLatest).not.toHaveBeenCalled()
 
-    act(() => viewport.dispatchEvent(new WheelEvent('wheel', { deltaY: 120 })))
+    act(() => void viewport.dispatchEvent(new WheelEvent('wheel', { deltaY: 120 })))
     await settle(5)
     expect(returnToLatest).toHaveBeenCalledOnce()
   })

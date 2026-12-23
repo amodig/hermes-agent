@@ -125,14 +125,14 @@ describe('narrow overlay in native Desktop', () => {
     asNativeDesktop()
     const { queryByTestId } = render(<NarrowOverlays />)
     revealPane('bots')
-    act(() =>
+    act(() => {
       window.dispatchEvent(new CustomEvent(PANE_TOGGLE_REVEAL_EVENT, { detail: { id: 'chat-sidebar', mode: 'close' } }))
-    )
+    })
     expect(queryByTestId('bots-body')).toBeTruthy()
 
-    act(() =>
+    act(() => {
       window.dispatchEvent(new CustomEvent(PANE_TOGGLE_REVEAL_EVENT, { detail: { id: 'bots', mode: 'close' } }))
-    )
+    })
     expect(queryByTestId('bots-body')).toBeNull()
   })
 })
@@ -210,9 +210,9 @@ describe('narrow overlay of a stacked zone', () => {
     const { queryByTestId } = render(<NarrowOverlays />)
     revealPane('bots')
     expect(queryByTestId('bots-body')).toBeTruthy()
-    act(() =>
+    act(() => {
       window.dispatchEvent(new CustomEvent(PANE_TOGGLE_REVEAL_EVENT, { detail: { id: 'chat-sidebar', mode: 'close' } }))
-    )
+    })
     expect(queryByTestId('bots-body')).toBeNull()
     expect($narrowOverlayPaneIds.get().size).toBe(0)
   })

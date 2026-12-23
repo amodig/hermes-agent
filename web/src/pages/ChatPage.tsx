@@ -26,7 +26,7 @@ import { Button } from "@nous-research/ui/ui/components/button";
 import { Typography } from "@nous-research/ui/ui/components/typography/index";
 import { cn } from "@/lib/utils";
 import { PanelRight, RotateCcw, X } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate, useSearchParams } from "react-router";
 
@@ -323,6 +323,8 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     () => buildTerminalTheme(terminalBg, terminalFg),
     [terminalBg, terminalFg],
   );
+  // Read the latest palette at PTY creation without reconnecting on theme changes.
+  const currentTerminalTheme = useEffectEvent(() => terminalTheme);
   // The dashboard keeps ChatPage mounted persistently so the PTY survives tab
   // switches. That is great for ordinary /chat navigation, but it means query
   // param changes do NOT remount the component. Resume-in-chat from the
@@ -543,7 +545,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       // history in xterm.js so the browser wheel can scroll it directly.
       scrollback: 5000,
       screenReaderMode: true, // AT textarea; composer a11y (#36784)
-      theme: terminalTheme,
+      theme: currentTerminalTheme(),
     });
     termRef.current = term;
 

@@ -727,7 +727,7 @@ export function adoptGoneSessionDraft(): boolean {
 }
 
 export function dismissRestoredDraftNotice(): void {
-  recordFriction('notice_dismissed', 'restored_draft')
+  void recordFriction('notice_dismissed', 'restored_draft')
   $restoredDraftNotice.set(null)
 }
 

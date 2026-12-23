@@ -49,21 +49,20 @@ export function RelayLinkPanel({
   // Accounts linked when the code was minted: only an id not in this set proves a new link.
   const linkedBefore = useRef<Set<string>>(new Set());
 
-  const loadAccounts = useCallback(async () => {
-    try {
-      const res = await api.getRelayLinks();
+  const loadAccounts = useCallback(() => api.getRelayLinks()
+    .then((res) => {
       const row = res.platforms.find((p) => p.platform === platform.id);
       setPortalUrl(res.managed_by === "portal" ? res.portal_url ?? null : null);
       setAccounts(row?.accounts ?? []);
       setBotUrl(row?.bot_url ?? null);
       setError("");
       return row?.accounts ?? [];
-    } catch (loadError) {
+    })
+    .catch((loadError) => {
       setAccounts(null);
       setError(errorMessage(loadError));
       return null;
-    }
-  }, [platform.id]);
+    }), [platform.id]);
 
   useEffect(() => {
     void loadAccounts();

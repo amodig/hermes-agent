@@ -65,7 +65,7 @@ it('offers a persisted mute that silences automatic completion, wake and thinkin
   playCompletionSound()
   playWakeSound()
   startThinkingSound()
-  act(() => vi.advanceTimersByTime(2_000))
+  act(() => void vi.advanceTimersByTime(2_000))
   expect(getAudioContext).not.toHaveBeenCalled()
 
   // An explicit audition remains available without enabling automatic cues.
@@ -93,7 +93,7 @@ it('silences cues in this window when a peer window saves mute', () => {
   playCompletionSound()
   playWakeSound()
   startThinkingSound()
-  act(() => vi.advanceTimersByTime(2_000))
+  act(() => void vi.advanceTimersByTime(2_000))
   expect($hapticsMuted.get()).toBe(true)
   expect(getAudioContext).not.toHaveBeenCalled()
 

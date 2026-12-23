@@ -262,7 +262,7 @@ function seed(props: HarnessProps = {}, initial: 'B' | null = 'B') {
 }
 
 const editorText = () => composerPlainText(handles.draft.editorRef.current!).trim()
-const flushDraft = () => act(() => window.dispatchEvent(new Event('pagehide')))
+const flushDraft = () => act(() => void window.dispatchEvent(new Event('pagehide')))
 
 afterEach(() => {
   cleanup()

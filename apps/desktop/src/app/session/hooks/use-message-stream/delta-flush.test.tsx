@@ -334,7 +334,7 @@ describe('useMessageStream composed with the real useSessionStateCache', () => {
     now = 450
     act(() => appendAssistantDelta!(SID, ' tail'))
     expect(cachedText()).toBe('first second third fourth quiet tail')
-    act(() => vi.advanceTimersByTime(400))
+    act(() => void vi.advanceTimersByTime(400))
     expect(readInFlightTurnJournal(storedId)?.messages.at(-1)?.parts).toEqual([
       expect.objectContaining({ type: 'text', text: 'first second third fourth quiet tail' })
     ])

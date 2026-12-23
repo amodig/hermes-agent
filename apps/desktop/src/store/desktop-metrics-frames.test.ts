@@ -90,14 +90,16 @@ describe('peer frame day settlement', () => {
     second.track(11 * MINUTE)
     second.record(['50ms_to_100ms', '50ms_to_100ms'])
     vi.setSystemTime(MIDNIGHT)
-    second.checkpoint()
-    await second.flush(sink.request, current)
+    await Promise.all([second.checkpoint(), second.flush(sink.request, current)])
     expect(sink.accepted.size).toBe(0)
 
     vi.setSystemTime(MIDNIGHT + MINUTE)
-    first.checkpoint()
-    second.checkpoint()
-    await Promise.all([first.flush(sink.request, current), second.flush(sink.request, current)])
+    await Promise.all([
+      first.checkpoint(),
+      second.checkpoint(),
+      first.flush(sink.request, current),
+      second.flush(sink.request, current)
+    ])
     expect([...sink.accepted.values()]).toEqual([{
       day: '2026-09-27',
       visible_ms: 6 * MINUTE,
@@ -125,10 +127,9 @@ describe('peer frame day settlement', () => {
     survivor.track(11 * MINUTE)
     await survivor.flush(sink.request, current)
     vi.setSystemTime(MIDNIGHT)
-    survivor.checkpoint()
+    const midnight = survivor.checkpoint()
     vi.setSystemTime(MIDNIGHT + 8 * MINUTE)
-    survivor.checkpoint()
-    await survivor.flush(sink.request, current)
+    await Promise.all([midnight, survivor.checkpoint(), survivor.flush(sink.request, current)])
     expect(sink.accepted.size).toBe(0)
     vi.setSystemTime(MIDNIGHT + 8 * MINUTE + 1)
     await survivor.flush(sink.request, current)
@@ -137,8 +138,7 @@ describe('peer frame day settlement', () => {
     })
 
     // A suspended rather than crashed peer follows the same exclusion rule on wake.
-    crashed.checkpoint()
-    await crashed.flush(sink.request, current)
+    await Promise.all([crashed.checkpoint(), crashed.flush(sink.request, current)])
     expect(sink.attempts).toHaveLength(1)
   })
 
@@ -154,7 +154,7 @@ describe('peer frame day settlement', () => {
     reloaded.track(11 * MINUTE)
     vi.setSystemTime(MIDNIGHT - MINUTE)
     vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
-    reloaded.checkpoint()
+    await reloaded.checkpoint()
     vi.setSystemTime(MIDNIGHT)
     await reloaded.flush(sink.request, current)
     expect([...sink.accepted.values()]).toEqual([{ day: '2026-09-27', visible_ms: 3 * MINUTE, frames: [] }])
@@ -201,7 +201,7 @@ describe('peer frame day settlement', () => {
     collector.track(11 * MINUTE)
     collector.record(['gte_5s'])
     vi.setSystemTime(MIDNIGHT)
-    collector.checkpoint()
+    await collector.checkpoint()
     sink.loseNextAck()
     await collector.flush(sink.request, current)
     await collector.flush(sink.request, current)
@@ -220,7 +220,7 @@ describe('peer frame day settlement', () => {
     collector.track(11 * MINUTE)
     sleeping.record(['gte_5s'])
     vi.setSystemTime(MIDNIGHT)
-    collector.checkpoint()
+    await collector.checkpoint()
     const acknowledgement = Promise.withResolvers<{ recorded: boolean }>()
     const request = vi.fn(() => acknowledgement.promise)
     const pending = collector.flush(request as SharedMetricsRequester, current)
@@ -240,9 +240,9 @@ describe('peer frame day settlement', () => {
     await sleeping.flush(sink.request, current)
     expect(sink.attempts).toEqual([])
     vi.setSystemTime(resumedAt + MINUTE)
-    replacement.checkpoint()
+    await replacement.checkpoint()
     vi.setSystemTime(MIDNIGHT + DAY)
-    replacement.checkpoint()
+    await replacement.checkpoint()
     await replacement.flush(sink.request, current)
     expect([...sink.accepted.values()]).toEqual([{
       day: '2026-09-28', visible_ms: MINUTE, frames: [{ bucket: '50ms_to_100ms', count: 1 }]
@@ -260,7 +260,7 @@ describe('peer frame day settlement', () => {
 
     active.track(11 * MINUTE)
     await active.flush(sink.request, current)
-    stale.checkpoint()
+    await stale.checkpoint()
     expect(stale.isCurrent()).toBe(false)
     // An accepted positive consent result creates a replacement rather than reviving this journal.
     const resumed = new DesktopFrameMetrics(KEY)
@@ -269,8 +269,7 @@ describe('peer frame day settlement', () => {
     vi.setSystemTime(MIDNIGHT + 9 * DAY + MINUTE)
     resumed.record(['50ms_to_100ms'])
     vi.setSystemTime(MIDNIGHT + 10 * DAY)
-    active.checkpoint()
-    resumed.checkpoint()
+    await Promise.all([active.checkpoint(), resumed.checkpoint()])
     await active.flush(sink.request, current)
     expect([...sink.accepted.values()]).toEqual([{
       day: '2026-10-07', visible_ms: MINUTE, frames: [{ bucket: '50ms_to_100ms', count: 1 }]
@@ -286,11 +285,11 @@ describe('peer frame day settlement', () => {
 
     collector.track(11 * MINUTE)
     vi.setSystemTime(MIDNIGHT - 2 * MINUTE)
-    collector.checkpoint()
+    await collector.checkpoint()
     vi.setSystemTime(MIDNIGHT - 3 * MINUTE)
-    collector.checkpoint()
+    await collector.checkpoint()
     vi.setSystemTime(MIDNIGHT)
-    collector.checkpoint()
+    await collector.checkpoint()
     await collector.flush(sink.request, current)
     expect([...sink.accepted.values()]).toEqual([{ day: '2026-09-27', visible_ms: 4 * MINUTE, frames: [] }])
   })
@@ -304,8 +303,7 @@ describe('peer frame day settlement', () => {
 
     stale.track(11 * MINUTE)
     vi.setSystemTime(MIDNIGHT)
-    stale.checkpoint()
-    const pending = stale.flush(sink.request, current)
+    const pending = Promise.all([stale.checkpoint(), stale.flush(sink.request, current)])
 
     const revoked = DesktopFrameMetrics.purge(KEY)
     const replacement = new DesktopFrameMetrics(KEY)
@@ -353,13 +351,14 @@ describe('peer frame day settlement', () => {
     expect(old.isCurrent()).toBe(true)
     const getItem = pageStorage().getItem
     let revoke = true
+    let withdrawal: Promise<DesktopFrameRevocation> | undefined
 
     vi.spyOn(pageStorage(), 'getItem').mockImplementation(function (this: Storage, key: string) {
       const value = getItem.call(this, key)
 
       if (key === `${KEY}:frames` && revoke) {
         revoke = false
-        DesktopFrameMetrics.purge(KEY)
+        withdrawal = DesktopFrameMetrics.purge(KEY)
       }
 
       return value
@@ -369,6 +368,7 @@ describe('peer frame day settlement', () => {
 
     expect(old.isCurrent()).toBe(false)
     expect(racing.isCurrent()).toBe(false)
+    await expect(withdrawal).resolves.toMatchObject({ complete: true })
     racing.track(11 * MINUTE)
     racing.record(['gte_5s'])
     vi.setSystemTime(MIDNIGHT)
@@ -385,12 +385,11 @@ describe('peer frame day settlement', () => {
 
     collector.track(11 * MINUTE)
     vi.setSystemTime(MIDNIGHT)
-    collector.checkpoint()
-    collector.checkpoint()
+    const checkpoints = [collector.checkpoint(), collector.checkpoint()]
     collector.stop()
     const reloaded = new DesktopFrameMetrics(KEY)
 
-    await reloaded.flush(sink.request, current)
+    await Promise.all([...checkpoints, reloaded.flush(sink.request, current)])
     expect([...sink.accepted.values()]).toEqual([{ day: '2026-09-27', visible_ms: 4 * MINUTE, frames: [] }])
   })
 
@@ -400,18 +399,18 @@ describe('peer frame day settlement', () => {
 
     collector.track(11 * MINUTE)
     vi.setSystemTime(MIDNIGHT - 2 * MINUTE)
-    collector.checkpoint()
+    await collector.checkpoint()
     vi.setSystemTime(MIDNIGHT - 3 * MINUTE)
 
     if (transition === 'hidden') {
       vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
-      collector.checkpoint()
+      await collector.checkpoint()
     } else {
       collector.track(0)
     }
 
     vi.setSystemTime(MIDNIGHT - MINUTE)
-    collector.checkpoint()
+    await collector.checkpoint()
     vi.setSystemTime(MIDNIGHT)
     await collector.flush(sink.request, current)
     expect([...sink.accepted.values()]).toEqual([{ day: '2026-09-27', visible_ms: 2 * MINUTE, frames: [] }])
@@ -423,15 +422,15 @@ describe('peer frame day settlement', () => {
 
     collector.track(11 * MINUTE)
     vi.setSystemTime(MIDNIGHT - 2 * MINUTE)
-    collector.checkpoint()
+    await collector.checkpoint()
     vi.setSystemTime(MIDNIGHT - 3 * MINUTE)
 
     if (transition === 'hidden') {
       vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
-      collector.checkpoint()
+      await collector.checkpoint()
       vi.setSystemTime(MIDNIGHT - 2.5 * MINUTE)
       vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
-      collector.checkpoint()
+      await collector.checkpoint()
     } else {
       collector.track(0)
       vi.setSystemTime(MIDNIGHT - 2.5 * MINUTE)
@@ -484,7 +483,7 @@ describe('peer frame day settlement', () => {
     vi.setSystemTime(MIDNIGHT - 3 * MINUTE)
     replacement.track(0)
     vi.setSystemTime(MIDNIGHT)
-    stale.checkpoint()
+    await stale.checkpoint()
     await stale.flush(sink.request, current)
     await replacement.flush(sink.request, current)
     expect([...sink.accepted.values()]).toEqual([{
@@ -508,8 +507,7 @@ describe('peer frame day settlement', () => {
     reporter.track(11 * MINUTE)
     await locks.drain()
     vi.setSystemTime(MIDNIGHT)
-    reporter.checkpoint()
-    await locks.drain()
+    await reporter.checkpoint()
     const storage = pageStorage()
     const setItem = storage.setItem
     let finalizing: Promise<void> | undefined
@@ -529,8 +527,7 @@ describe('peer frame day settlement', () => {
       setItem.call(this, key, value)
     })
     vi.setSystemTime(MIDNIGHT + 6 * MINUTE - 1)
-    writer.checkpoint()
-    await locks.drain()
+    await writer.checkpoint()
     await finalizing
     expect(interrupted).toBe(true)
     expect([...sink.accepted.values()]).toEqual([{
@@ -554,16 +551,15 @@ describe('peer frame day settlement', () => {
     reporter.track(11 * MINUTE)
     await locks.drain()
     vi.setSystemTime(MIDNIGHT)
-    reporter.checkpoint()
-    await locks.drain()
+    await reporter.checkpoint()
     const held = Promise.withResolvers<void>()
 
-    void navigator.locks.request('hermes-desktop-metrics-coordination', () => held.promise)
+    const blocker = navigator.locks.request('hermes-desktop-metrics-coordination', () => held.promise)
     vi.setSystemTime(MIDNIGHT + 6 * MINUTE - 1)
-    writer.checkpoint()
+    const checkpoint = writer.checkpoint()
     vi.setSystemTime(MIDNIGHT + 6 * MINUTE + 1)
     held.resolve()
-    await locks.drain()
+    await Promise.all([blocker, checkpoint])
     await reporter.flush(sink.request, current)
     expect([...sink.accepted.values()]).toEqual([{
       day: '2026-09-27', visible_ms: 2 * MINUTE, frames: [{ bucket: '100ms_to_250ms', count: 1 }]
@@ -579,15 +575,15 @@ describe('peer frame day settlement', () => {
     await locks.drain()
     const held = Promise.withResolvers<void>()
 
-    void navigator.locks.request('hermes-desktop-metrics-coordination', () => held.promise)
+    const blocker = navigator.locks.request('hermes-desktop-metrics-coordination', () => held.promise)
     vi.setSystemTime(MIDNIGHT - 3 * MINUTE)
-    collector.checkpoint()
+    const visible = collector.checkpoint()
     vi.setSystemTime(MIDNIGHT - 2 * MINUTE)
     vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
-    collector.checkpoint()
+    const hidden = collector.checkpoint()
     vi.setSystemTime(MIDNIGHT + MINUTE)
     held.resolve()
-    await locks.drain()
+    await Promise.all([blocker, visible, hidden])
     await collector.flush(sink.request, current)
     expect([...sink.accepted.values()]).toEqual([{ day: '2026-09-27', visible_ms: 2 * MINUTE, frames: [] }])
   })
@@ -603,8 +599,7 @@ describe('peer frame day settlement', () => {
     collector.record(['100ms_to_250ms'])
     await collector.flush(sink.request, current)
     vi.setSystemTime(MIDNIGHT)
-    collector.checkpoint()
-    await collector.flush(async () => ({ recorded: false }) as never, current)
+    await Promise.all([collector.checkpoint(), collector.flush(async () => ({ recorded: false }) as never, current)])
     coordination.abortNext()
     await collector.flush(sink.request, current)
     expect(sink.attempts).toEqual([])
@@ -622,14 +617,13 @@ describe('peer frame day settlement', () => {
     collector.track(11 * MINUTE)
     collector.record(['100ms_to_250ms'])
     vi.setSystemTime(MIDNIGHT)
-    collector.checkpoint()
-    await collector.flush(sink.request, current)
+    await Promise.all([collector.checkpoint(), collector.flush(sink.request, current)])
     vi.setSystemTime(MIDNIGHT - MINUTE)
     collector.record(['gte_5s'])
     vi.setSystemTime(MIDNIGHT + MINUTE)
-    collector.checkpoint()
+    const checkpoint = collector.checkpoint()
     collector.track(0)
-    await locks.drain()
+    await Promise.all([checkpoint, locks.drain()])
     vi.setSystemTime(MIDNIGHT + DAY)
     await collector.flush(sink.request, current)
     expect([...sink.accepted.values()]).toEqual([
@@ -649,7 +643,7 @@ describe('peer frame day settlement', () => {
     collector.record(['100ms_to_250ms'])
     await collector.flush(sink.request, current)
     vi.setSystemTime(MIDNIGHT)
-    collector.checkpoint()
+    const checkpoint = collector.checkpoint()
     const acknowledgement = Promise.withResolvers<void>()
 
     const request = vi.fn(async (method: string, params: Record<string, unknown> = {}) => {
@@ -660,7 +654,7 @@ describe('peer frame day settlement', () => {
       return result as never
     })
 
-    const pending = collector.flush(request, current)
+    const pending = Promise.all([checkpoint, collector.flush(request, current)])
 
     await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1))
     vi.setSystemTime(MIDNIGHT + MINUTE)
@@ -673,8 +667,7 @@ describe('peer frame day settlement', () => {
     acknowledgement.resolve()
     await pending
     vi.setSystemTime(MIDNIGHT + DAY)
-    collector.checkpoint()
-    await collector.flush(sink.request, current)
+    await Promise.all([collector.checkpoint(), collector.flush(sink.request, current)])
     expect([...sink.accepted.values()]).toEqual([
       { day: '2026-09-27', visible_ms: 4 * MINUTE, frames: [{ bucket: '100ms_to_250ms', count: 1 }] },
       { day: '2026-09-28', visible_ms: MINUTE, frames: [{ bucket: '50ms_to_100ms', count: 1 }] }
@@ -688,7 +681,7 @@ describe('peer frame day settlement', () => {
     collector.track(11 * MINUTE)
     collector.record(['100ms_to_250ms'])
     vi.setSystemTime(MIDNIGHT)
-    collector.checkpoint()
+    await collector.checkpoint()
     const storage = pageStorage()
     const setItem = storage.setItem
     let full = true
@@ -952,18 +945,17 @@ describe('peer frame day settlement', () => {
     stale.track(0)
     const storage = pageStorage()
     const setItem = storage.setItem
-    let withdrew = false
+    let withdrawal: Promise<DesktopFrameRevocation> | undefined
 
     vi.spyOn(storage, 'setItem').mockImplementation(function (this: Storage, key, value) {
-      if (!withdrew && key === `${phase === 'destination' ? destination : KEY}:frames`) {
-        withdrew = true
-        DesktopFrameMetrics.purge(KEY)
+      if (!withdrawal && key === `${phase === 'destination' ? destination : KEY}:frames`) {
+        withdrawal = DesktopFrameMetrics.purge(KEY)
       }
 
       setItem.call(this, key, value)
     })
     await DesktopFrameMetrics.migrate(KEY, destination)
-    expect(withdrew).toBe(true)
+    await expect(withdrawal).resolves.toMatchObject({ complete: true })
     expect(stale.isCurrent()).toBe(false)
     const authorizedAgain = new DesktopFrameMetrics(destination)
 

@@ -180,7 +180,7 @@ export function NotificationBell() {
                 onClick={() => {
                   handOff()
                   openIntroduction()
-                  navigate(NEW_CHAT_ROUTE)
+                  void navigate(NEW_CHAT_ROUTE)
                 }}
               >
                 {copy.tray.openIntroduction}

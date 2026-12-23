@@ -109,10 +109,10 @@ function exerciseEverything() {
   recordFeatureUse('terminal_pane')
   trackArea('file_pane', true)
   trackArea('file_pane', false)
-  recordFriction('error_toast', 'timeout')
+  const errorToast = recordFriction('error_toast', 'timeout')
   recordFreePlanLimitShown({ code: 'free_plan_limit', layer: 'provider', retryable: true })
   recordFreePlanPlansClick()
-  recordFriction('slow_frame', '250ms_to_1s')
+  const slowFrame = recordFriction('slow_frame', '250ms_to_1s')
   recordOnboarding('provider_setup', 'reached')
   recordAction('composer.send', 'click')
   recordAction('composer.send', 'click')
@@ -131,6 +131,8 @@ function exerciseEverything() {
   trackDesktopVisibleTime(11 * 60_000)
   vi.setSystemTime(Date.now() + 60_000)
   tickDesktopMetrics()
+
+  return Promise.all([errorToast, slowFrame])
 }
 
 describe('consent gate', () => {
@@ -139,7 +141,7 @@ describe('consent gate', () => {
 
     await setMetricsGate(captureDesktopMetricsGate, 'off')
     bindDesktopMetrics(request)
-    exerciseEverything()
+    await exerciseEverything()
     vi.setSystemTime(DAY2)
     tickDesktopMetrics()
     await flush()
@@ -154,7 +156,7 @@ describe('consent gate', () => {
     const { calls, request } = requester()
 
     bindDesktopMetrics(request)
-    exerciseEverything()
+    await exerciseEverything()
     await flush()
 
     expect(calls).toEqual([])
@@ -307,11 +309,9 @@ describe('friction', () => {
     expect(slowFrameBucket(120)).toBe('100ms_to_250ms')
     expect(slowFrameBucket(6000)).toBe('gte_5s')
 
-    for (let i = 0; i < 50; i++) {
-      recordFriction('slow_frame', '1s_to_5s')
-    }
+    const friction = Array.from({ length: 50 }, () => recordFriction('slow_frame', '1s_to_5s'))
 
-    await flush()
+    await Promise.all([...friction, flush()])
     expect(calls.length).toBe(5)
   })
 
@@ -956,14 +956,15 @@ describe('per profile, per window', () => {
     w1.recordFeatureUse('projects')
     w2.recordFeatureUse('projects')
 
+    const friction = []
+
     for (let attempt = 0; attempt < 25; attempt++) {
-      w1.recordFriction('error_toast', 'network')
-      w2.recordFriction('error_toast', 'network')
+      friction.push(w1.recordFriction('error_toast', 'network'), w2.recordFriction('error_toast', 'network'))
     }
 
     w1.recordOnboarding('first_message', 'completed')
     w2.recordOnboarding('first_message', 'completed')
-    await flush()
+    await Promise.all([...friction, flush()])
 
     expect(calls.filter(([method]) => method === 'shared_metrics.desktop_feature_use')).toEqual([
       ['shared_metrics.desktop_feature_use', { area: 'projects' }]

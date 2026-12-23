@@ -88,9 +88,9 @@ it('returns focus to a V2 page action after closing its task dialog', async () =
   const opener = screen.getByRole('button', { name: 'Configure' })
   opener.focus()
   fireEvent.click(opener)
-  expect(document.activeElement).toBe(screen.getByRole('textbox'))
-  fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
-  await waitFor(() => expect(document.activeElement).toBe(opener))
+  expect(globalThis.document.activeElement).toBe(screen.getByRole('textbox'))
+  fireEvent.keyDown(globalThis.document.activeElement!, { key: 'Escape' })
+  await waitFor(() => expect(globalThis.document.activeElement).toBe(opener))
 })
 
 it('scrolls the H1 with the page and pins the tabs and search in one slim bar', () => {

@@ -331,7 +331,7 @@ describe('ClarifyTool live card stays mounted across settle', () => {
 
     expect(screen.getByText('Which region?')).toBeTruthy()
     expect(screen.getByRole('button', { name: /^.*eu/ }).hasAttribute('disabled')).toBe(false)
-    expect(document.querySelector('[data-clarify-settled]')).toBeNull()
+    expect(globalThis.document.querySelector('[data-clarify-settled]')).toBeNull()
   })
 })
 
@@ -356,7 +356,7 @@ describe('ClarifyTool stale rows vs the session current question', () => {
 
     renderClarify(<ClarifyTool {...liveClarifyProps()} toolCallId="clarify-dup" />)
 
-    expect(document.querySelector('[data-clarify-choices]')).toBeNull()
+    expect(globalThis.document.querySelector('[data-clarify-choices]')).toBeNull()
     expect(screen.queryByText('Which region?')).toBeNull()
   })
 
@@ -381,7 +381,7 @@ describe('ClarifyTool stale rows vs the session current question', () => {
       <ClarifyTool {...liveClarifyProps()} args={args} argsText={JSON.stringify(args)} toolCallId="clarify-batch" />
     )
 
-    expect(document.querySelector('[data-clarify-choices]')).toBeTruthy()
+    expect(globalThis.document.querySelector('[data-clarify-choices]')).toBeTruthy()
     expect(screen.getByText('Which region?')).toBeTruthy()
   })
 
@@ -398,7 +398,7 @@ describe('ClarifyTool stale rows vs the session current question', () => {
     })
     const { rerender } = renderClarify(<ClarifyTool {...liveClarifyProps()} toolCallId="clarify-history" />)
 
-    expect(document.querySelector('[data-clarify-choices]')).toBeTruthy()
+    expect(globalThis.document.querySelector('[data-clarify-choices]')).toBeTruthy()
 
     act(() => {
       $settledClarifyResults.set({
@@ -415,8 +415,8 @@ describe('ClarifyTool stale rows vs the session current question', () => {
     })
     rerender(clarifyTree(<ClarifyTool {...liveClarifyProps()} toolCallId="clarify-history" />))
 
-    expect(document.querySelector('[data-clarify-settled]')).toBeTruthy()
-    expect(document.querySelector('[data-clarify-choices]')).toBeNull()
+    expect(globalThis.document.querySelector('[data-clarify-settled]')).toBeTruthy()
+    expect(globalThis.document.querySelector('[data-clarify-choices]')).toBeNull()
   })
 })
 

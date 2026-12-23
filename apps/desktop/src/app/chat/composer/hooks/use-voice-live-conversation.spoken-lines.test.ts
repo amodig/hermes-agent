@@ -128,11 +128,11 @@ describe('live voice spoken lines', () => {
     const { handlers, hook, onSteer, onSubmit, session, turn, wait } = await liveCall(() => show)
 
     // "Which is warmer today, Rome or Lisbon?" → the voice says it is on it while it hands off.
-    act(() => {
+    await act(async () => {
       handlers.onSpeakingChange?.(true)
       handlers.onTranscript?.(said('On it, '))
       handlers.onTranscript?.(said("I'll compare the forecasts."))
-      handlers.onDelegation('d1', REQUEST)
+      await handlers.onDelegation('d1', REQUEST)
     })
     hook.rerender({ busy: true })
     await wait(500)
@@ -194,10 +194,10 @@ describe('live voice spoken lines', () => {
     const { handlers, hook, session, turn, wait } = await liveCall(() => show)
 
     // "On it, I'll check." while it hands off; Hermes answers before that audio has finished.
-    act(() => {
+    await act(async () => {
       handlers.onSpeakingChange?.(true)
       handlers.onTranscript?.(said("On it, I'll check."))
-      handlers.onDelegation('d1', REQUEST)
+      await handlers.onDelegation('d1', REQUEST)
     })
     hook.rerender({ busy: true })
     await wait(1_000)
@@ -227,8 +227,8 @@ describe('live voice spoken lines', () => {
     const show = vi.fn()
     const { handlers, hook, session, turn, wait } = await liveCall(() => show)
 
-    act(() => {
-      void handlers.onDelegation('d1', REQUEST)
+    await act(async () => {
+      await handlers.onDelegation('d1', REQUEST)
     })
     hook.rerender({ busy: true })
     await wait(2_000)
@@ -275,9 +275,9 @@ describe('live voice spoken lines', () => {
     const { handlers, hook, session, turn, wait } = await liveCall(() => show)
     const answer = 'It is done. Sunday looks better: sunny and about 55 degrees.'
 
-    act(() => {
+    await act(async () => {
       handlers.onTranscript?.(said("Sure, I'll check the weather and the trails."))
-      handlers.onDelegation('d1', REQUEST)
+      await handlers.onDelegation('d1', REQUEST)
     })
     hook.rerender({ busy: true })
     await wait(2_000)
@@ -361,8 +361,8 @@ describe('Words filed as "You said" are the voice\'s', () => {
 
     transport.context = [asked, answer, weather]
     act(() => handlers.onTranscript?.(weather))
-    act(() => {
-      handlers.onDelegation('d1', [asked, answer, weather])
+    await act(async () => {
+      await handlers.onDelegation('d1', [asked, answer, weather])
     })
     await wait(3_000)
 
@@ -382,8 +382,8 @@ describe('Words filed as "You said" are the voice\'s', () => {
     await wait(5_000)
     transport.context = [asked, back, day]
     act(() => handlers.onTranscript?.(day))
-    act(() => {
-      handlers.onDelegation('d1', [asked, back, day])
+    await act(async () => {
+      await handlers.onDelegation('d1', [asked, back, day])
     })
     await wait(3_000)
 
@@ -401,8 +401,8 @@ describe('Words filed as "You said" are the voice\'s', () => {
     await wait(5_000)
     transport.context = [hi, hello, ask]
     act(() => handlers.onTranscript?.(ask))
-    act(() => {
-      handlers.onDelegation('d1', [hi, hello, ask])
+    await act(async () => {
+      await handlers.onDelegation('d1', [hi, hello, ask])
     })
     await wait(3_000)
 
@@ -421,8 +421,8 @@ describe('Words filed as "You said" are the voice\'s', () => {
     await wait(1_000)
     transport.context = [first, goOn, rest]
     act(() => handlers.onTranscript?.(rest))
-    act(() => {
-      handlers.onDelegation('d1', [first, goOn, rest])
+    await act(async () => {
+      await handlers.onDelegation('d1', [first, goOn, rest])
     })
     await wait(3_000)
 
@@ -444,8 +444,8 @@ describe('Review: a filed exchange never drops request words', () => {
     act(() => handlers.onTranscript?.(ack))
     // The captions file the exchange (the voice went quiet) before the hand-off lands.
     await wait(5_000)
-    act(() => {
-      handlers.onDelegation('d1', [asked, ack], { request: 'Get the current weather in Tokyo.' })
+    await act(async () => {
+      await handlers.onDelegation('d1', [asked, ack], { request: 'Get the current weather in Tokyo.' })
     })
     await wait(3_000)
 
@@ -464,8 +464,8 @@ describe('Review: a filed exchange never drops request words', () => {
     await wait(5_000)
     transport.context = [asked, answer, more]
     act(() => handlers.onTranscript?.(more))
-    act(() => {
-      handlers.onDelegation('d1', [asked, answer, more])
+    await act(async () => {
+      await handlers.onDelegation('d1', [asked, answer, more])
     })
     await wait(3_000)
 
@@ -484,8 +484,8 @@ describe('Review: a filed exchange never drops request words', () => {
     act(() => handlers.onTranscript?.(ack))
     // The captions file the exchange (the voice went quiet) before the hand-off lands.
     await wait(5_000)
-    act(() => {
-      handlers.onDelegation('d1', [asked, ack])
+    await act(async () => {
+      await handlers.onDelegation('d1', [asked, ack])
     })
     await wait(3_000)
 
@@ -503,8 +503,8 @@ describe('Review: a filed exchange never drops request words', () => {
     await wait(5_000)
     transport.context = [asked, answer, ask]
     act(() => handlers.onTranscript?.(ask))
-    act(() => {
-      handlers.onDelegation('d1', [asked, answer, ask])
+    await act(async () => {
+      await handlers.onDelegation('d1', [asked, answer, ask])
     })
     await wait(3_000)
 

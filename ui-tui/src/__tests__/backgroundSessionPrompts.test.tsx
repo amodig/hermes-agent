@@ -71,8 +71,8 @@ it('keeps the canonical subscription of a session left mid-turn, so its question
   const h = mount({ isCanonical: true, request })
 
   try {
-    h.lifecycle.resumeById('old')
-    await vi.waitFor(() => expect(getUiState().sid).toBe('old'))
+    await h.lifecycle.resumeById('old')
+    expect(getUiState().sid).toBe('old')
     patchUiState({ busy: true })
 
     await h.lifecycle.newLiveSession()

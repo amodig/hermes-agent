@@ -327,7 +327,7 @@ describe('useGatewayBoot tab-wake recovery', () => {
       return originalRequest.call(this, method, params, timeoutMs)
     })
 
-    act(() => window.dispatchEvent(new Event('focus')))
+    act(() => void window.dispatchEvent(new Event('focus')))
     await flushAsync()
     expect(pingCalls).toBe(1)
 
@@ -724,7 +724,7 @@ describe('useGatewayBoot tab-wake recovery', () => {
       return originalRequest.call(this, method, params, timeoutMs)
     })
 
-    act(() => window.dispatchEvent(new Event('focus')))
+    act(() => void window.dispatchEvent(new Event('focus')))
     await flushAsync()
     expect(pingCalls).toBe(1)
 
@@ -750,7 +750,7 @@ describe('useGatewayBoot tab-wake recovery', () => {
     })
 
     FakeWebSocket.pingMode = 'silent'
-    act(() => window.dispatchEvent(new Event('focus')))
+    act(() => void window.dispatchEvent(new Event('focus')))
     await act(async () => {
       await vi.advanceTimersByTimeAsync(LIVENESS_PROBE_TIMEOUT_MS + 100)
     })

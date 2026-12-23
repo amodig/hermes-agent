@@ -12,7 +12,7 @@ import { forgetBotChatUnread, forgetSessionUnread, host, queryClient } from '@he
 
 import { isBackfilledFacePng } from './avatar-image'
 import { $focusedBotOwner, $openBotChat, $selectedBot, clearSelectedRosterBot, focusedRosterOwner } from './bot-state'
-import { ensureBotProfile } from './canonical-chat'
+import { ensureBotProfile, notifyBotOpenFailure } from './canonical-chat'
 import {
   $botMeta,
   BOT_META_V1_KEY,
@@ -635,6 +635,10 @@ export async function deleteBot(bot: RosterRow) {
     : activeOwner?.name === bot.name
 
   if (deletedOwnerIsActive && typeof host.newChat === 'function') {
-    host.newChat('default')
+    try {
+      await host.newChat('default')
+    } catch (error) {
+      notifyBotOpenFailure(error, { name: 'default' }, 'open')
+    }
   }
 }

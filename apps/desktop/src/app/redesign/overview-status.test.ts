@@ -64,7 +64,7 @@ describe('useDebouncedOverviewStatus', () => {
   beforeEach(() => vi.useFakeTimers())
   afterEach(() => vi.useRealTimers())
 
-  it('holds Thinking for at least 400ms so a fast reply never flickers', () => {
+  it('holds Thinking for at least 400ms so a fast reply never flickers', async () => {
     const thinking = { ...quiet, thinking: true }
     const { rerender, result } = renderHook(({ raw }) => useDebouncedOverviewStatus(raw), {
       initialProps: { raw: thinking }
@@ -75,14 +75,14 @@ describe('useDebouncedOverviewStatus', () => {
     rerender({ raw: quiet })
     expect(result.current).toBe('thinking')
 
-    act(() => vi.advanceTimersByTime(350))
+    await act(() => vi.advanceTimersByTimeAsync(350))
     expect(result.current).toBe('thinking')
 
-    act(() => vi.advanceTimersByTime(50))
+    await act(() => vi.advanceTimersByTimeAsync(50))
     expect(result.current).toBe('ready')
   })
 
-  it('does not restart the hold when the incoming status changes again', () => {
+  it('does not restart the hold when the incoming status changes again', async () => {
     const thinking = { ...quiet, thinking: true }
     const working = { ...quiet, working: true }
     const { rerender, result } = renderHook(({ raw }) => useDebouncedOverviewStatus(raw), {
@@ -90,10 +90,10 @@ describe('useDebouncedOverviewStatus', () => {
     })
 
     rerender({ raw: working })
-    act(() => vi.advanceTimersByTime(250))
+    await act(() => vi.advanceTimersByTimeAsync(250))
     rerender({ raw: quiet })
 
-    act(() => vi.advanceTimersByTime(150))
+    await act(() => vi.advanceTimersByTimeAsync(150))
     expect(result.current).toBe('ready')
   })
 

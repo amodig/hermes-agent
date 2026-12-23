@@ -137,7 +137,7 @@ function observeSlowFrames(): () => void {
       const bucket = slowFrameBucket(entry.duration)
 
       if (bucket) {
-        recordFriction('slow_frame', bucket)
+        void recordFriction('slow_frame', bucket)?.catch(() => undefined)
       }
     }
   })

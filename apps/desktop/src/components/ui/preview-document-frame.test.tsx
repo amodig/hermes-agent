@@ -5,12 +5,12 @@ import { PreviewDocumentFrame } from './preview-document-frame'
 
 afterEach(() => {
   cleanup()
-  document.documentElement.removeAttribute('data-hermes-desktop-host')
+  globalThis.document.documentElement.removeAttribute('data-hermes-desktop-host')
   vi.unstubAllGlobals()
 })
 
 it.each(['allow-scripts', ''])('sends browser HTML only to its own isolated frame (%s)', sandbox => {
-  document.documentElement.dataset.hermesDesktopHost = 'browser'
+  globalThis.document.documentElement.dataset.hermesDesktopHost = 'browser'
   vi.stubGlobal('__HERMES_BASE_PATH__', '/hermes')
   vi.stubGlobal('__HERMES_UI_SURFACE__', 'webapp')
   const { container, rerender } = render(<PreviewDocumentFrame sandbox={sandbox} srcDoc="<h1>private</h1>" />)

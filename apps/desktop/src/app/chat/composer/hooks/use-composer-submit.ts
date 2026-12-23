@@ -25,7 +25,7 @@ import { journalOutgoingSend, type OutgoingSend } from '@/store/composer-outbox'
 import { enqueueQueuedPrompt, type QueuedPromptEntry, serverOwnsComposerQueue } from '@/store/composer-queue'
 import { hasConnectionRequest, skipConnectionRequest } from '@/store/connection-request'
 import { mintSubmissionId } from '@/store/fresh-submission-ids'
-import { notify } from '@/store/notifications'
+import { notify, notifyError } from '@/store/notifications'
 import { isOnboardingChat } from '@/store/onboarding-session'
 import { answerParkedCard, skipParkedCards, yieldParkedCardsToMessage } from '@/store/parked-card-answers'
 import { isReplyPaused, useReplyPaused } from '@/store/paused-replies'
@@ -446,13 +446,23 @@ export function useComposerSubmit({
     }
   }
 
+  const tryQueue = async (...args: Parameters<typeof queueCurrentDraft>) => {
+    try {
+      return await queueCurrentDraft(...args)
+    } catch (error) {
+      notifyError(error, t.desktop.promptFailed)
+
+      return false
+    }
+  }
+
   // A restored send retried while the session is busy keeps its identity: it is admitted as the next
   // turn under that submission id (never a steer, which carries none), so the owner deduplicates it
   // against the interrupted original. A refused enqueue leaves the draft, and gives it back its id.
   const queueRetry = (retry: ComposerDraftRetry) => {
     const scope = draftScopeRef.current
 
-    void Promise.resolve(queueCurrentDraft(retry.id)).then(queued => {
+    void tryQueue(retry.id).then(queued => {
       if (!queued) {
         rememberDraftRetry?.(scope, retry)
       }
@@ -553,7 +563,7 @@ export function useComposerSubmit({
       // A quote-reply cannot ride a steer (the gateway has no correction
       // metadata), so a busy send carrying one queues as the next turn.
       if (busyInputMode === 'queue' || replyTargetFor(scope.sessionKey ?? activeQueueSessionKeyRef.current)) {
-        queueCurrentDraft()
+        void tryQueue()
       } else if (busyInputMode !== null) {
         steerDraft(busyInputMode)
       }
@@ -562,11 +572,11 @@ export function useComposerSubmit({
         // A real send owns a journal identity, including across a lost acknowledgement.
         sendDraftNow(text, true)
       } else {
-        void queueCurrentDraft(undefined, undefined, 'interrupt')
+        void tryQueue(undefined, undefined, 'interrupt')
       }
     } else if (payloadPresent) {
       // Don't interrupt a parked tool, compaction or a turn the user asked to leave running.
-      queueCurrentDraft()
+      void tryQueue()
     } else {
       // Stop button (the only way to reach here while busy with an empty
       // composer — empty Enter is short-circuited in the keydown handler).
@@ -674,7 +684,7 @@ export function useComposerSubmit({
     if (retry) {
       queueRetry(retry)
     } else {
-      queueCurrentDraft()
+      void tryQueue()
     }
 
     refocusAfterSend(editorHadFocus)
@@ -804,7 +814,7 @@ export function useComposerSubmit({
     }
 
     if (busy || replyPaused) {
-      void queueCurrentDraft(undefined, prompt)
+      void tryQueue(undefined, prompt)
     } else {
       sendDraftNow(prompt)
     }
@@ -836,7 +846,7 @@ export function useComposerSubmit({
     // left behind (and could then attach to the next message). Apply the busy Send policy here too —
     // the draft queues as the next turn WITH its target — so every Steer entry point behaves alike.
     if (replyTargetFor(scope.sessionKey ?? activeQueueSessionKeyRef.current)) {
-      void queueCurrentDraft()
+      void tryQueue()
 
       return
     }
@@ -923,7 +933,7 @@ export function useComposerSubmit({
     if (retry) {
       queueRetry(retry)
     } else {
-      queueCurrentDraft()
+      void tryQueue()
     }
 
     refocusAfterSend(editorHadFocus)

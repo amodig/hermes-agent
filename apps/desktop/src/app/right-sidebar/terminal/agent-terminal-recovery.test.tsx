@@ -82,12 +82,12 @@ afterEach(() => {
   $activeTerminalId.set(null)
   $backgroundStatusBySession.set({})
   screens.clear()
-  Reflect.deleteProperty(document, 'fonts')
+  Reflect.deleteProperty(globalThis.document, 'fonts')
 })
 
 describe('quiet agent terminal recovery', () => {
   it('reopens an evicted tab from an unchanged registry exactly once while other writers remain mounted', async () => {
-    Object.defineProperty(document, 'fonts', {
+    Object.defineProperty(globalThis.document, 'fonts', {
       configurable: true,
       value: { load: vi.fn().mockResolvedValue([]) }
     })

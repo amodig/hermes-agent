@@ -84,7 +84,7 @@ describe('double-click to heart an assistant message', () => {
     $reactionsEnabled.set(true)
     render(<Harness />)
     const text = await screen.findByText('done')
-    const range = document.createRange()
+    const range = globalThis.document.createRange()
     range.selectNodeContents(text)
     window.getSelection()!.addRange(range)
     fireEvent.doubleClick(text, { detail: 2 })

@@ -123,7 +123,7 @@ describe('createGatewayEventHandler', () => {
         } as any)
         expect(getUiState().notice).toBeNull()
 
-        turnController.interruptTurn({
+        void turnController.interruptTurn({
           appendMessage: vi.fn(),
           gw: ctx.gateway.gw,
           sid: 'sess-1',

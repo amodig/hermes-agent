@@ -114,7 +114,7 @@ it('steps through an image preview with the arrows, enlarges it, and Escape clos
 
   fireEvent.keyDown(dialog, { key: 'Escape' })
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Open full size' })))
+  await waitFor(() => expect(globalThis.document.activeElement).toBe(screen.getByRole('button', { name: 'Open full size' })))
 
   fireEvent.keyDown(screen.getByRole('button', { name: 'Open full size' }), { key: 'Escape' })
   expect(screen.queryByText(/of 30$/)).toBeNull()

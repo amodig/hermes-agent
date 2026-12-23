@@ -1273,7 +1273,7 @@ test('a bounded managed-operation join answers at its deadline without dropping 
   })
 
   operations.add(first)
-  first.finally(() => operations.delete(first))
+  const firstSettled = first.finally(() => operations.delete(first))
 
   const outcome = await Promise.race([
     waitForManagedUpdateOperations(() => operations, { timeoutMs: 50 }),
@@ -1281,11 +1281,10 @@ test('a bounded managed-operation join answers at its deadline without dropping 
   ])
 
   assert.equal(outcome, false)
+  await firstSettled
   assert.equal(operations.has(late), true, 'the pending operation keeps its registration')
   releaseLate()
-  late.finally(() => operations.delete(late))
-  await late
-  await Promise.resolve()
+  await late.finally(() => operations.delete(late))
   assert.equal(await waitForManagedUpdateOperations(() => operations, { timeoutMs: 50 }), true)
 })
 

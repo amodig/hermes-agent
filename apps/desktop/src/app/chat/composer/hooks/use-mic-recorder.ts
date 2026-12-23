@@ -1,5 +1,5 @@
 import { atom, type WritableAtom } from 'nanostores'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { hostHas } from '@/lib/host-capabilities'
 import { closeMeterContext, meterContextsClosed } from '@/lib/mic-meter-context'
@@ -228,7 +228,6 @@ export function useMicRecorder(copy: MicRecorderErrorCopy): {
   levelStoreRef.current ??= atom(0)
 
   const levelStore = levelStoreRef.current
-  const setLevel = levelStore.set
   const [recording, setRecording] = useState(false)
 
   const recorderRef = useRef<MediaRecorder | null>(null)
@@ -254,7 +253,7 @@ export function useMicRecorder(copy: MicRecorderErrorCopy): {
   const captureStoppingRef = useRef(false)
   const offCaptureEndRef = useRef<(() => void) | null>(null)
 
-  const cleanup = () => {
+  const cleanup = useCallback(() => {
     generationRef.current += 1
     stopMeterRef.current?.()
     stopMeterRef.current = null
@@ -278,12 +277,12 @@ export function useMicRecorder(copy: MicRecorderErrorCopy): {
 
     streamRef.current = null
     recorderRef.current = null
-    setLevel(0)
+    levelStore.set(0)
     setRecording(false)
     silenceTriggeredRef.current = false
-  }
+  }, [levelStore])
 
-  useEffect(() => () => cleanup(), [])
+  useEffect(() => cleanup, [cleanup])
 
   /** Speech/silence tracking for one take's level frames. `isLive` fences a
    *  replaced meter; `meterStartedAt` anchors the idle (no speech) timer. */
@@ -295,7 +294,7 @@ export function useMicRecorder(copy: MicRecorderErrorCopy): {
       }
 
       if (document.visibilityState === 'visible') {
-        setLevel(normalized)
+        levelStore.set(normalized)
       }
 
       options.onLevel?.(normalized)
@@ -346,7 +345,7 @@ export function useMicRecorder(copy: MicRecorderErrorCopy): {
       stopMeterRef.current?.()
       stopMeterRef.current = null
 
-      setLevel(0)
+      levelStore.set(0)
       // Deferred: a meter that fails while start() is still running must not
       // re-enter the caller before start() has resolved.
       window.setTimeout(() => {

@@ -32,12 +32,12 @@ describe('ChatSwitchIndicator', () => {
     expect(indicator().getAttribute('data-switch-state')).toBe('pending')
     expect(screen.queryByText(/turqoise/)).toBeNull()
 
-    act(() => vi.advanceTimersByTime(SWITCH_SLOW_MS))
+    act(() => void vi.advanceTimersByTime(SWITCH_SLOW_MS))
     expect(indicator().getAttribute('data-switch-state')).toBe('slow')
     expect(screen.getByText('Switching to turqoise…')).toBeTruthy()
     expect(screen.queryByText(/will wait/)).toBeNull()
 
-    act(() => vi.advanceTimersByTime(SWITCH_STALLED_MS - SWITCH_SLOW_MS))
+    act(() => void vi.advanceTimersByTime(SWITCH_STALLED_MS - SWITCH_SLOW_MS))
     expect(indicator().getAttribute('data-switch-state')).toBe('stalled')
     expect(screen.getByText(/will wait and go to this agent/)).toBeTruthy()
   })
@@ -47,7 +47,7 @@ describe('ChatSwitchIndicator', () => {
     root = rendered.container
     const { rerender } = rendered
 
-    act(() => vi.advanceTimersByTime(SWITCH_STALLED_MS))
+    act(() => void vi.advanceTimersByTime(SWITCH_STALLED_MS))
     rerender(<ChatSwitchIndicator failure={null} syncing={null} target="amber" />)
     expect(indicator().getAttribute('data-switch-state')).toBe('pending')
     expect(screen.queryByText(/amber|turqoise/)).toBeNull()
@@ -59,7 +59,7 @@ describe('ChatSwitchIndicator', () => {
   it('restarts the grace period when retrying the same failed target', () => {
     const rendered = render(<ChatSwitchIndicator failure={null} syncing={null} target="research" />)
     root = rendered.container
-    act(() => vi.advanceTimersByTime(SWITCH_STALLED_MS))
+    act(() => void vi.advanceTimersByTime(SWITCH_STALLED_MS))
 
     rendered.rerender(
       <ChatSwitchIndicator failure={{ profile: 'research', retry: () => {} }} syncing={null} target={null} />
@@ -68,7 +68,7 @@ describe('ChatSwitchIndicator', () => {
 
     expect(indicator().getAttribute('data-switch-state')).toBe('pending')
     expect(screen.queryByText(/Switching to research|will wait/)).toBeNull()
-    act(() => vi.advanceTimersByTime(SWITCH_SLOW_MS))
+    act(() => void vi.advanceTimersByTime(SWITCH_SLOW_MS))
     expect(indicator().getAttribute('data-switch-state')).toBe('slow')
     expect(screen.queryByText(/will wait/)).toBeNull()
   })
@@ -82,7 +82,7 @@ describe('ChatSwitchIndicator', () => {
 
   it('is a polite live region that never covers the conversation', () => {
     root = render(<ChatSwitchIndicator failure={null} syncing={null} target="turqoise" />).container
-    act(() => vi.advanceTimersByTime(SWITCH_STALLED_MS))
+    act(() => void vi.advanceTimersByTime(SWITCH_STALLED_MS))
 
     const region = indicator()
 
@@ -105,7 +105,7 @@ describe('ChatSwitchIndicator', () => {
     expect(indicator().getAttribute('data-switch-state')).toBe('failed')
     expect(screen.getByText('Couldn’t switch to turqoise')).toBeTruthy()
     // Terminal: no spinner keeps going, however long it stays up.
-    act(() => vi.advanceTimersByTime(SWITCH_STALLED_MS * 3))
+    act(() => void vi.advanceTimersByTime(SWITCH_STALLED_MS * 3))
     expect(screen.queryByRole('status')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))

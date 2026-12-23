@@ -85,7 +85,7 @@ export function ToolsetDetail({
                   }
                 }
 
-                navigate(`${SETTINGS_ROUTE}?${query}`)
+                void navigate(`${SETTINGS_ROUTE}?${query}`)
               }}
               size="xs"
               variant="textStrong"

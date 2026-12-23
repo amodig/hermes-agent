@@ -79,7 +79,7 @@ it('a completion that beats the resume reply is replayed after the snapshot, cov
     reply('runtime.describe', { session_create: { sources: ['tui'], parameters: [] } })
     await vi.advanceTimersByTimeAsync(0)
 
-    lifecycle.resumeById('s')
+    const resume = lifecycle.resumeById('s')
     await vi.advanceTimersByTimeAsync(0)
 
     const fanout = (type: string, seq: number, payload: Record<string, unknown>) => socket.message(JSON.stringify({ jsonrpc: '2.0', method: 'event',
@@ -93,6 +93,7 @@ it('a completion that beats the resume reply is replayed after the snapshot, cov
     reply('session.resume', { session_id: 's', stored_session_id: 's', running: true, authority_epoch: 1, execution_generation: 2,
       replay_epoch: 'r1', last_sequence: 5, messages: [], prompts: [], info: {} })
     await vi.advanceTimersByTimeAsync(0)
+    await resume
     expect(getUiState().sid).toBe('s')
     expect(events.filter(event => event.session_id === 's').map(event => [event.type, event.seq])).toEqual([['message.complete', 6]])
   } finally { instance.unmount(); gw.kill() }

@@ -393,7 +393,7 @@ export const sessionCommands: SlashCommand[] = [
 
           // Resume hydrates destination authority/history before closing the
           // source; changing only sid would inherit the source owner's epoch.
-          ctx.session.resumeById(r.session_id)
+          ctx.session.resumeById(r.session_id)?.catch(ctx.guardedErr)
           ctx.transcript.sys(t('slashCmd.session.branch.branched', r.title ?? ''))
         })
       )
@@ -608,7 +608,7 @@ export const sessionCommands: SlashCommand[] = [
 
           ctx.transcript.sys(t('slashCmd.session.reasoning.current', r.value))
         })
-      )
+      ).catch(ctx.guardedErr)
     }
   },
 

@@ -333,7 +333,7 @@ describe('RootErrorFallback classic recovery', () => {
     resetChoice = undefined
     cleanup()
     vi.restoreAllMocks()
-    document.documentElement.removeAttribute('data-shell')
+    globalThis.document.documentElement.removeAttribute('data-shell')
     window.localStorage.clear()
     window.sessionStorage.clear()
   })
@@ -357,7 +357,7 @@ describe('RootErrorFallback classic recovery', () => {
     const SWITCH = { name: 'Switch back to classic', role: 'button' } as const
 
     try {
-      document.documentElement.setAttribute('data-shell', 'portal')
+      globalThis.document.documentElement.setAttribute('data-shell', 'portal')
       const Bomb = makeBomb({ error: new Error('an unrelated application error') })
 
       render(
@@ -370,7 +370,7 @@ describe('RootErrorFallback classic recovery', () => {
 
       expect(window.localStorage.getItem(SHELL_KEY)).toBe('false')
       expect(readOutbox().values.get(SHELL_KEY)).toBe('false')
-      expect(document.documentElement.getAttribute('data-shell')).toBeNull()
+      expect(globalThis.document.documentElement.getAttribute('data-shell')).toBeNull()
       expect(reload).toHaveBeenCalledTimes(1)
 
       // The next native boot still carries the redesign in its machine snapshot. The user's
@@ -401,7 +401,7 @@ describe('RootErrorFallback classic recovery', () => {
     expect(screen.queryByRole(SWITCH.role, { name: SWITCH.name })).toBeNull()
     classic.unmount()
 
-    document.documentElement.setAttribute('data-shell', 'portal')
+    globalThis.document.documentElement.setAttribute('data-shell', 'portal')
     render(
       <RootErrorBoundary>
         <Bomb />

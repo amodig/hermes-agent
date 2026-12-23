@@ -160,12 +160,13 @@ it('a reconnect keeps an open clarify batch on screen with its locked answer; a 
 
     // Another viewer settles it after the owner read the snapshot: its request.cancel (past the
     // snapshot's fence) beats the resume reply, is held, and must still close the restored form.
-    lifecycle.resumeById('a')
+    const resume = lifecycle.resumeById('a')
     await vi.advanceTimersByTimeAsync(0)
     FakeWebSocket.instances.at(-1)!.message(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type: 'request.cancel',
       session_id: 'a', replay_epoch: 'r1', seq: 11, authority_epoch: 1, execution_generation: 4,
       payload: { id: 'srq-batch1', method: 'clarify', reason: 'resolved' } } }))
     await ticks()
+    await resume
     expect($overlayState.get().clarify).toBeNull()
     expect(hasOpenServerRequest('srq-batch1')).toBe(false)
   } finally { instance.unmount(); gw.kill() }

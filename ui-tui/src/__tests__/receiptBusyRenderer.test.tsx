@@ -5,12 +5,13 @@ import { PassThrough } from 'node:stream'
 
 import { renderSync, Text } from '@hermes/ink'
 import { useStore } from '@nanostores/react'
-import React, { useEffect } from 'react'
+import React from 'react'
 import { expect, it, vi } from 'vitest'
 
 import { createGatewayEventHandler } from '../app/createGatewayEventHandler.js'
 import { turnController } from '../app/turnController.js'
 import { $uiState, getUiState, patchUiState, resetUiState } from '../app/uiStore.js'
+import { useDrainQueueOnSettle } from '../app/useDrainQueueOnSettle.js'
 import { useSubmission } from '../app/useSubmission.js'
 import { useQueue } from '../hooks/useQueue.js'
 
@@ -67,20 +68,17 @@ function mount() {
   function Harness() {
     const ui = useStore($uiState)
     queue = useQueue()
-    submission = useSubmission({
+    const options = {
       appendMessage: noop,
       composerActions: { ...queue, prependQueue: queue.prependQ, takeQueue: queue.takeQ } as any,
       composerRefs: { queueRef: queue.queueRef, queueEditRef: queue.queueEditRef, tokensRef: { current: [] } } as any,
       composerState: { input: '', inputBuf: [], completions: [] } as any,
       gw: { request } as any, setLastUserMsg: noop, slashRef: { current: () => true },
       submitRef: { current: noop }, sys: noop
-    })
-    useEffect(() => {
-      if (!ui.sid || ui.busy || queue.queueEditRef.current !== null || !queue.queueRef.current.length) { return }
-      const next = queue.dequeue()
+    }
 
-      if (next) { submission.sendQueued(next) }
-    }, [ui.sid, ui.busy, queue, submission])
+    submission = useSubmission(options)
+    useDrainQueueOnSettle(ui, options.composerActions, options.composerRefs, submission.sendQueued)
 
     return <Text>{ui.status} {queue.queuedDisplay.join('|')}</Text>
   }

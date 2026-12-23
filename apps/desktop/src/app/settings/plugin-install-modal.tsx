@@ -240,7 +240,7 @@ export function PluginInstallModal() {
   // A hidden install never sends the user off Settings; a pick made there does, to show its dialog.
   useEffect(() => {
     if (request && onSettings && !hidden) {
-      navigate(NEW_CHAT_ROUTE)
+      void navigate(NEW_CHAT_ROUTE)
     }
   }, [request, onSettings, hidden, navigate])
 

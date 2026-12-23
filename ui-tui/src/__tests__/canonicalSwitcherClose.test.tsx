@@ -75,10 +75,11 @@ function detachFixture() {
 
   return { request, lifecycle: () => lifecycle,
     async attach(sid: string) {
-      lifecycle.resumeById(sid)
+      const resume = lifecycle.resumeById(sid)
       await vi.waitFor(() => expect(pending.length).toBeGreaterThan(0), WAIT)
       pending.shift()!.resolve()
-      await vi.waitFor(() => expect(getUiState().sid).toBe(sid), WAIT)
+      await resume
+      expect(getUiState().sid).toBe(sid)
     },
     cleanup() {
       instance.unmount()

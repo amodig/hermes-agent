@@ -1173,7 +1173,7 @@ export function noteBackendDrop(reason: 'timeout' | null, now = Date.now()): voi
       pendingDrop = null
 
       if (settled) {
-        recordFriction('backend_disconnect', settled.detail)
+        void recordFriction('backend_disconnect', settled.detail)?.catch(() => undefined)
       }
     }, DROP_SETTLE_MS)
   }

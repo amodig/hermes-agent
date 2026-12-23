@@ -16824,7 +16824,7 @@ app.on('open-url', (event, url) => {
   handleDeepLink(url)
 })
 
-app.whenReady().then(async () => {
+void app.whenReady().then(async () => {
   if (secondaryBundleHandoff) {
     await runSecondaryBundleHandoff({
       app,

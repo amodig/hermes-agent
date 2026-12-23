@@ -104,7 +104,7 @@ it('a hydrated plugin card plus its replayed plugin.card event prints once', asy
     reply('runtime.describe', { session_create: { sources: ['tui'], parameters: [] } })
     await vi.advanceTimersByTimeAsync(0)
 
-    lifecycle.resumeById('s')
+    const resume = lifecycle.resumeById('s')
     await vi.advanceTimersByTimeAsync(0)
 
     const fanout = (seq: number, payload: Record<string, unknown>) => socket.message(JSON.stringify({ jsonrpc: '2.0', method: 'event',
@@ -125,6 +125,7 @@ it('a hydrated plugin card plus its replayed plugin.card event prints once', asy
           display_metadata: { display_text: STORED, plugin_card: { plugin_id: 'cwplug', card_id: 'share-1' } } }
       ] })
     await vi.advanceTimersByTimeAsync(0)
+    await resume
     expect(getUiState().sid).toBe('s')
 
     // Hydration printed the stored card once, as its own text, never the model's line.

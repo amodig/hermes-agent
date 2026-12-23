@@ -589,7 +589,7 @@ describe('PortalAgentProjects reordering', () => {
   }
 
   function projectNames(): (string | null)[] {
-    return Array.from(document.querySelectorAll('[data-slot="portal-project-item"] .portal-project-name')).map(
+    return Array.from(globalThis.document.querySelectorAll('[data-slot="portal-project-item"] .portal-project-name')).map(
       node => node.textContent
     )
   }
@@ -724,7 +724,7 @@ describe('PortalAgentProjects reordering', () => {
     // A project drag stops at its row, so an enclosing agent/machine handler never sees it.
     const parentDragStart = vi.fn()
 
-    document.body.addEventListener('dragstart', parentDragStart)
+    globalThis.document.body.addEventListener('dragstart', parentDragStart)
 
     try {
       fireEvent.dragStart(item('Alpha'), { dataTransfer })
@@ -732,7 +732,7 @@ describe('PortalAgentProjects reordering', () => {
       expect(dataTransfer.setData).toHaveBeenCalledWith(PROJECT_DRAG_TYPE, alphaId)
       expect(parentDragStart).not.toHaveBeenCalled()
     } finally {
-      document.body.removeEventListener('dragstart', parentDragStart)
+      globalThis.document.body.removeEventListener('dragstart', parentDragStart)
     }
 
     expect(rendered.container.querySelectorAll('[data-slot="portal-project-item"]')).toHaveLength(2)

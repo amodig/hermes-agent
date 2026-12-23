@@ -576,7 +576,7 @@ describe('folder and site approval cards', () => {
     fireEvent.click(screen.getByRole('button', { name: /^Deny$/ }))
     expect(respond).not.toHaveBeenCalled()
     const field = reasonField()
-    expect(document.activeElement).toBe(field)
+    expect(globalThis.document.activeElement).toBe(field)
     expect(field.placeholder).toBe('Tell Hermes why (optional)')
     expect(field.maxLength).toBe(500)
     // While the field is open the card offers Cancel and Deny only.
@@ -616,7 +616,7 @@ describe('folder and site approval cards', () => {
 
     expect(screen.queryByRole('textbox')).toBeNull()
     expect(screen.getByRole('button', { name: /^Allow/ })).toBeTruthy()
-    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: /^Deny$/ })))
+    await waitFor(() => expect(globalThis.document.activeElement).toBe(screen.getByRole('button', { name: /^Deny$/ })))
     expect(respond).not.toHaveBeenCalled()
     expect(sessionApprovalRequests('sess-1').get()).toHaveLength(1)
   })

@@ -857,12 +857,13 @@ export function WaitingCard({
 }) {
   const copy = useConnectionsCopy()
   const link = operation?.targets.find(target => target.connectUrl)?.connectUrl ?? null
+  const pendingOpId = operation && link === null && !operation.settled ? operation.opId : null
 
   useEffect(() => {
-    if (operation && link === null && !operation.settled) {
-      void syncAccountOperation(operation.opId)
+    if (pendingOpId !== null) {
+      void syncAccountOperation(pendingOpId)
     }
-  }, [link, operation?.opId, operation?.settled])
+  }, [pendingOpId])
 
   const reopen = () => {
     if (link) {

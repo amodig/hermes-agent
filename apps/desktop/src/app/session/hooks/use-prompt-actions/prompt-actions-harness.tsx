@@ -117,7 +117,16 @@ export function Harness({
     interimBoundaryPending: false
   } as never)
 
-  const actions = usePromptActions({
+  const {
+    cancelRun,
+    editMessage,
+    reloadFromMessage,
+    restoreToMessage,
+    redirectPrompt,
+    steerPrompt,
+    submitText,
+    transcribeVoiceAudio
+  } = usePromptActions({
     activeSessionId: activeSessionId === undefined ? RUNTIME_SESSION_ID : activeSessionId,
     activeSessionIdRef,
     branchCurrentSession: async () => true,
@@ -153,33 +162,26 @@ export function Harness({
   useEffect(() => {
     onReady({
       activeSessionIdRef,
-      cancelRun: (...args: Parameters<typeof actions.cancelRun>) =>
-        act(async () => actions.cancelRun(...args)) as Promise<void>,
-      editMessage: (...args: Parameters<typeof actions.editMessage>) =>
-        act(async () => actions.editMessage(...args)) as Promise<void>,
-      reloadFromMessage: (...args: Parameters<typeof actions.reloadFromMessage>) =>
-        act(async () => actions.reloadFromMessage(...args)) as Promise<void>,
-      restoreToMessage: (...args: Parameters<typeof actions.restoreToMessage>) =>
-        act(async () => actions.restoreToMessage(...args)) as Promise<void>,
-      redirectPrompt: (...args: Parameters<typeof actions.redirectPrompt>) =>
-        act(async () => actions.redirectPrompt(...args)) as Promise<boolean>,
+      cancelRun: (...args) => act(async () => cancelRun(...args)) as Promise<void>,
+      editMessage: (...args) => act(async () => editMessage(...args)) as Promise<void>,
+      reloadFromMessage: (...args) => act(async () => reloadFromMessage(...args)) as Promise<void>,
+      restoreToMessage: (...args) => act(async () => restoreToMessage(...args)) as Promise<void>,
+      redirectPrompt: (...args) => act(async () => redirectPrompt(...args)) as Promise<boolean>,
       replaceSessionMessages,
-      steerPrompt: (...args: Parameters<typeof actions.steerPrompt>) =>
-        act(async () => actions.steerPrompt(...args)) as Promise<boolean>,
-      submitTextRaw: actions.submitText,
-      submitText: (...args: Parameters<typeof actions.submitText>) =>
-        act(async () => actions.submitText(...args)) as Promise<boolean>,
-      transcribeVoiceAudio: actions.transcribeVoiceAudio
+      steerPrompt: (...args) => act(async () => steerPrompt(...args)) as Promise<boolean>,
+      submitTextRaw: submitText,
+      submitText: (...args) => act(async () => submitText(...args)) as Promise<boolean>,
+      transcribeVoiceAudio
     })
   }, [
-    actions.cancelRun,
-    actions.editMessage,
-    actions.reloadFromMessage,
-    actions.restoreToMessage,
-    actions.redirectPrompt,
-    actions.steerPrompt,
-    actions.submitText,
-    actions.transcribeVoiceAudio,
+    cancelRun,
+    editMessage,
+    reloadFromMessage,
+    restoreToMessage,
+    redirectPrompt,
+    steerPrompt,
+    submitText,
+    transcribeVoiceAudio,
     activeSessionIdRef,
     onReady,
     replaceSessionMessages

@@ -54,8 +54,8 @@ async function coldResume(legacy: boolean) {
     stderr: new PassThrough() as any, patchConsole: false })
 
   try {
-    lifecycle.resumeById('S')
-    await vi.waitFor(() => expect(getUiState().sid).toBe('R2'))
+    await lifecycle.resumeById('S')
+    expect(getUiState().sid).toBe('R2')
     expect(queue.queueRef.current.map(item => item.text)).toEqual(['ambiguous', 'waiting'])
     expect(queue.dequeue()).toBeUndefined()
     const attempted = queue.queueRef.current[0]!

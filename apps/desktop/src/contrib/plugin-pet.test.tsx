@@ -53,7 +53,7 @@ function mountPet() {
   )
 }
 
-const bubble = () => document.querySelector('[data-slot="pet-plugin-bubble"]')
+const bubble = () => globalThis.document.querySelector('[data-slot="pet-plugin-bubble"]')
 
 describe('ctx.pet — plugin lines in the core pet bubble', () => {
   beforeEach(() => {
@@ -245,7 +245,7 @@ describe('PetBubble — core status keeps priority', () => {
 
     // In-window (showStatus=false) a busy turn says nothing on its own…
     act(() => $petActivity.set({ busy: true }))
-    expect(document.body.textContent).toBe('')
+    expect(globalThis.document.body.textContent).toBe('')
 
     // …but a plugin line still shows, with its tone glyph.
     act(() => void ctx.pet.say('quota low', { tone: 'wait' }))
