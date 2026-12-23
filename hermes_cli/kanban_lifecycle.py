@@ -323,7 +323,7 @@ class _ProjectionCache:
                 self.runs_by_task.setdefault(row["task_id"], []).append(row)
             for row in conn.execute(
                 f"SELECT id, task_id, kind, payload FROM task_events "
-                f"WHERE task_id IN ({placeholders}) ORDER BY id DESC",
+                f"WHERE task_id IN ({placeholders}) AND kind != 'heartbeat' ORDER BY task_id DESC, id DESC",
                 batch,
             ).fetchall():
                 self.events_by_task.setdefault(row["task_id"], []).append(row)

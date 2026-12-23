@@ -12,7 +12,7 @@ import re
 import shlex
 import threading
 from difflib import SequenceMatcher
-from itertools import accumulate
+from itertools import accumulate, chain
 from urllib.parse import unquote_plus
 
 # Shared with agent/file_safety's read-block list so the two defenses can't
@@ -1654,12 +1654,11 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
 def _slice_scalar_spans(text: str):
     """Keep the fork's scalar cursor boundaries, using the current profile and live matchers."""
     from agent import redact_control_split as split, redact_headers as headers, redact_vault_values as vault
-    from agent.redact_secret_sources import _registered
+    from agent.redact_secret_sources import secret_source_values
     from hermes_constants import hermes_home_key
 
-    with vault._VAULT_REDACTION_LOCK:
-        values = tuple(vault._VAULT_REDACTION_VALUES.get(vault._vault_scope(), ()))
-    for value in (*values, *_registered(hermes_home_key())):
+    values = vault.vault_values(vault.vault_scope())
+    for value in chain(values, secret_source_values(hermes_home_key())):
         at = text.find(value)
         while at >= 0:
             yield at, at + len(value)
@@ -1683,7 +1682,8 @@ def _slice_scalar_spans(text: str):
         ("=" in text and "://" not in text, (_ENV_ASSIGN_LOWER_RE,)),
         ("=" in text and "://" not in text and _CFG_SECRET_WORD_RE.search(text), (_CFG_DOTTED_RE, _CFG_ANCHORED_RE)),
         (":" in text and "://" not in text, (_YAML_ASSIGN_RE,)),
-        (":" in text, (_JSON_FIELD_RE, _PYTHON_REPR_FIELD_RE, _AUTH_HEADER_RE, headers._SECRET_HEADER_INLINE_RE, _TELEGRAM_RE)),
+        (":" in text, (_JSON_FIELD_RE, _PYTHON_REPR_FIELD_RE, headers._AUTH_HEADER_RE,
+                       headers._SECRET_HEADER_INLINE_RE, _TELEGRAM_RE)),
         ("-----END" in text, (_PRIVATE_KEY_RE,)),
         ("://" in text, (_DB_CONNSTR_RE,)), ("eyJ" in text, (_JWT_RE,)),
         ("+" in text, (_SIGNAL_PHONE_RE,)), ("." in text, (_ZHIPU_API_KEY_RE,)),

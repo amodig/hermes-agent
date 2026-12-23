@@ -293,7 +293,7 @@ def _active_lifecycle_phases(
         "SELECT task_id, run_id, payload FROM task_events "
         f"WHERE task_id IN ({_placeholders(ids)}) "
         f"AND run_id IN ({_placeholders(run_ids)}) "
-        "AND kind = 'claimed' ORDER BY id DESC",
+        "AND kind != 'heartbeat' AND kind = 'claimed' ORDER BY task_id DESC, id DESC",
         (*ids, *run_ids),
     ).fetchall()
     for row in rows:

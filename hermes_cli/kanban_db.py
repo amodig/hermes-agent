@@ -2353,7 +2353,7 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     """
     row = conn.execute(
         "SELECT payload FROM task_events "
-        "WHERE task_id = ?1 AND (kind IN ("
+        "WHERE task_id = ?1 AND kind != 'heartbeat' AND (kind IN ("
         "'blocked', 'block_loop_detected', 'dependency_wait', 'gave_up', "
         "'unblocked', 'changes_requested', 'review_reopened', 'status', 'reclaimed', "
         "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited', 'goal_revised'"

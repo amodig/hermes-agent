@@ -581,8 +581,11 @@ def test_import_refuses_a_worker_pin_before_creating_the_board(kanban_root, tmp_
 def test_archive_schema_objects_do_not_reach_the_imported_board(kanban_root, tmp_path):
     ids = _seed_board()
     schema = "SELECT type, name, sql FROM sqlite_master WHERE type IN ('trigger', 'view') ORDER BY type, name"
+    comments = "SELECT * FROM task_comments ORDER BY id"
     with kbc.connect_closing(board="alpha") as conn:
         trusted_schema = conn.execute(schema).fetchall()
+        # Linking the tasks also records a dependency invalidation on the worktree task.
+        source_comments = conn.execute(comments).fetchall()
     archive = Path(kt.export_board("alpha", str(tmp_path / "alpha"))["archive"])
 
     # An archive's kanban.db is a whole SQLite file, schema included. A
@@ -611,6 +614,7 @@ def test_archive_schema_objects_do_not_reach_the_imported_board(kanban_root, tmp
         assert conn.execute("SELECT COUNT(*) FROM kanban_notify_subs").fetchone()[0] == 0
         # Preserve local lifecycle fences, never a trigger or view from the archive.
         assert conn.execute(schema).fetchall() == trusted_schema
+        assert conn.execute(comments).fetchall() == source_comments
         # Later writes on the live board must not fire anything either.
         kb.add_comment(conn, ids["scratch"], "brooklyn", "after import")
         assert conn.execute("SELECT COUNT(*) FROM kanban_notify_subs").fetchone()[0] == 0
@@ -618,7 +622,7 @@ def test_archive_schema_objects_do_not_reach_the_imported_board(kanban_root, tmp
     assert tasks["worktree task"]["status"] == "triage"
     assert tasks["worktree task"]["workspace_path"] is None
     assert result["counts"]["tasks"] == 2
-    assert result["counts"]["task_comments"] == 1
+    assert result["counts"]["task_comments"] == len(source_comments)
 
 
 def test_an_older_archive_schema_is_still_migrated_on_import(kanban_root, tmp_path):

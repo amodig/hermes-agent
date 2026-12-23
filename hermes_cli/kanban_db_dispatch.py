@@ -1786,13 +1786,15 @@ def _guard_state(
             row["error"] is not None or row["outcome"] not in {"spawn_failed", "timed_out", "gave_up"}
         ):
             entry["blocker_error"] = row["error"]
+    # SQLite cannot infer idx_events_non_heartbeat's predicate from the narrower kind filters.
+    event_filter = f"task_id IN ({marks}) AND kind != 'heartbeat'"
     # Native workers are prepared before claim: a refused launch has no run,
     # but must observe the same infrastructure cooldown as a post-claim refusal.
     for row in conn.execute(
         "SELECT task_id, kind, created_at, payload FROM ("
         "  SELECT task_id, kind, created_at, payload, ROW_NUMBER() OVER ("
         "    PARTITION BY task_id ORDER BY id DESC) AS position"
-        f"  FROM task_events WHERE task_id IN ({marks}) AND kind IN ('spawn_refused', 'claimed')"
+        f"  FROM task_events WHERE {event_filter} AND kind IN ('spawn_refused', 'claimed')"
         ") WHERE position = 1 AND kind = 'spawn_refused'",
         tuple(ids),
     ).fetchall():
@@ -1818,7 +1820,7 @@ def _guard_state(
         state[row["task_id"]]["max_completed_run_id"] = _kb._opt_int(row["last_id"])
     requeue_kinds = ("status", "promoted", "promoted_manual", "unblocked", "reclaimed")
     for row in conn.execute(
-        f"SELECT task_id, created_at FROM task_events WHERE task_id IN ({marks}) "
+        f"SELECT task_id, created_at FROM task_events WHERE {event_filter} "
         f"AND kind IN ({','.join('?' * len(requeue_kinds))}) AND created_at >= ?",
         (*ids, *requeue_kinds, cutoff),
     ):
@@ -1830,7 +1832,7 @@ def _guard_state(
         "SELECT task_id, id, payload FROM ("
         "  SELECT task_id, id, payload, ROW_NUMBER() OVER ("
         "    PARTITION BY task_id ORDER BY id DESC) AS position"
-        f"  FROM task_events WHERE task_id IN ({marks}) AND kind = ?"
+        f"  FROM task_events WHERE {event_filter} AND kind = ?"
         ") WHERE position = 1",
         (*ids, PR_CONTINUATION_EVENT),
     ).fetchall():

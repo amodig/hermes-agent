@@ -35,7 +35,7 @@ def _install_profile_readers(source):
     for relative in (
         "providers/__init__.py", "providers/base.py", "providers/model.py",
         "providers/plugin_reload.py", "agent/safe_worker_policy.py", "hermes_scope.py",
-        "hermes_constants.py", "hermes_dir_acl.py",
+        "hermes_constants.py", "hermes_dir_acl.py", "hermes_yaml.py",
         "hermes_cli/plugin_identity.py", "hermes_cli/home_data_layout.py", "pm/filesystem.py",
         "registration_lifecycle.py", "hermes_cli/plugins_loader.py",
         "hermes_cli/plugins_discovery.py", "hermes_cli/plugins_manifest.py",
@@ -47,6 +47,11 @@ def _install_profile_readers(source):
         shutil.copy2(REPOSITORY / relative, destination)
     shutil.copytree(REPOSITORY / "utils", source / "utils",
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    for name in ("ruamel.yaml", "dotenv"):
+        spec = importlib.util.find_spec(name)
+        destination = source.parent / "site-packages" / name.replace(".", "/")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(Path(spec.origin).parent, destination, dirs_exist_ok=True)
     # The synthetic provider is enabled and not recalled; discovery and snapshot loading stay real.
     _write(source / "hermes_cli" / "plugins.py", "def _get_disabled_plugins(): return set()\n")
     _write(source / "hermes_cli" / "plugins_cmd_catalog.py",
@@ -67,7 +72,7 @@ def _install_memory_loaders(source):
         "hermes_cli/_startup_fast.py", "hermes_cli/platforms.py",
         "hermes_cli/managed_scope.py", "hermes_cli/stale_modules.py",
         "pm/plugins_state.py", "pm/plugin_declarations.py",
-        "pm/environments.py", "hermes_yaml.py",
+        "pm/environments.py",
     ):
         destination = source / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -88,11 +93,6 @@ load_config_readonly = load_config
 def cfg_get(config, section, key):
     return config.get(section, {}).get(key)
 """)
-    for name in ("ruamel.yaml", "dotenv"):
-        spec = importlib.util.find_spec(name)
-        destination = source.parent / "site-packages" / name.replace(".", "/")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(Path(spec.origin).parent, destination, dirs_exist_ok=True)
 
 
 def _write_memory_provider(plugin, label):

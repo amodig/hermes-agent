@@ -1340,10 +1340,7 @@ def _drive_gateway_ticks(
     # guard-only stall carries no unexplained work.
     default_pending = [f"default/{tid}" for tid, _reason in (results[0].respawn_guarded or [])]
 
-    class _FakeDispatcher:
-        def __init__(self, kb, settings, should_stop=None, grant_guard=None, handoff=None):  # noqa: D107 - test double
-            pass
-
+    class _FakeDispatcher(_kw._KanbanDispatcher):
         def tick_once(self):
             res = results[min(state["i"], len(results) - 1)]
             state["i"] += 1
@@ -1359,6 +1356,8 @@ def _drive_gateway_ticks(
         return fn(*args, **kwargs)
 
     async def _sleep(_interval):
+        # A swallowed watcher error must not spin forever without yielding to wait_for.
+        await asyncio.sleep(0)
         if after_tick is not None:
             after_tick(state["i"])
         if state["i"] >= ticks:

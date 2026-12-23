@@ -684,7 +684,7 @@ def test_tool_reaches_windows_pipe_without_unix_socket(tmp_path, monkeypatch):
             "untrusted": True, "entries": []}}).encode()
 
     monkeypatch.setattr(control_socket, "resolve_client_socket_path", no_unix_socket)
-    monkeypatch.setattr(control_socket, "_query_windows_pipe", pipe_query)
+    monkeypatch.setattr("gateway.runtime_bootstrap_windows.query_runtime_control", pipe_query)
     assert json.loads(tools.irc_read({"limit": 2})) == {"untrusted": True, "entries": []}
     assert len(calls) == 1 and calls[0][0] == tmp_path and calls[0][2] == 15
     assert calls[0][1]["verb"] == "irc-read"
