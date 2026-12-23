@@ -707,7 +707,7 @@ def test_a_hosted_model_provider_whose_install_link_was_removed_stays_removed_af
         (home / "plugins" / "model-providers" / "hostmodel").unlink()
         os.kill(first, signal.SIGKILL)
         wait_until(lambda: not killed.alive, timeout=15, what="the killed host to be noticed")
-        with pytest.raises(Exception, match="__init__.py"):
+        with pytest.raises(RuntimeError, match="generation is stale"):
             profile.build_extra_body(session_id="s1")
     finally:
         host = getattr(plugins_mod.get_plugin_manager(), "_plugin_host_instance", None)

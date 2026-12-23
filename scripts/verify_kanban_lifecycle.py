@@ -442,7 +442,8 @@ def _dispatcher_materialization_check(
         command = [python, str(runtime_root / "tests/gateway/fixtures/kanban_owner_probe.py")]
         env = {k: os.environ[k] for k in ("PATH", "LANG", "TZ") if k in os.environ}
         env["KANBAN_PROBE_MODE"] = "pregrant-stop"
-        env.update(HERMES_HOME=str(profile), PYTHONPATH=str(runtime_root), PYTHONDONTWRITEBYTECODE="1",
+        env.update(HERMES_HOME=str(profile), HERMES_DISABLE_LAZY_INSTALLS="1",
+                   PYTHONPATH=str(runtime_root), PYTHONDONTWRITEBYTECODE="1",
                    HOME=str(private_home), USERPROFILE=str(private_home), XDG_RUNTIME_DIR=str(private_runtime),
                    DBUS_SESSION_BUS_ADDRESS=f"unix:path={private_runtime}/bus",
                    DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={private_runtime}/system-bus")

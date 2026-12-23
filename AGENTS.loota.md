@@ -49,7 +49,7 @@ scripts/check_known_failures.py <pytest-output-or-junit.xml>
 
 It prints which failures are known and which are `UNEXPECTED` (exit 1). Before
 claiming a branch broke something, run the same file against a base worktree —
-`git worktree add --detach /tmp/base origin/loota-main` — because "fails here"
+`git worktree add --detach "$(mktemp -d)" origin/loota-main` — because "fails here"
 and "fails on base" are different claims and only the second one exonerates.
 
 ## Deploy-adjacent changes

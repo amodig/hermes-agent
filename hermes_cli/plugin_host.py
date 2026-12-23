@@ -286,8 +286,15 @@ class PluginHost:
         logger.warning("Plugin host for %s exited (%s)%s", self._home, self._exit_reason(),
                        f" while loading plugin '{culprit}'" if culprit else "")
         if contexts:
-            threading.Thread(target=self._profile_context().run,
-                             args=(self._restart, contexts, shutdown_epoch), daemon=True,
+            try:
+                context = self._profile_context()
+                moved = None
+            except PluginHomeMoved as exc:
+                # Lost owners still need ledger cleanup, never a reload under the caller's profile.
+                context = contextvars.Context()
+                moved = str(exc)
+            threading.Thread(target=context.run,
+                             args=(self._restart, contexts, shutdown_epoch, moved), daemon=True,
                              name="plugin-host-restart").start()
 
     def _restart_refused(self, what: str) -> bool:
@@ -297,7 +304,7 @@ class PluginHost:
                      self._home, len(self._deaths), _RESTART_WINDOW_SECS, what)
         return True
 
-    def _restart(self, contexts: dict[str, Any], shutdown_epoch: int) -> None:
+    def _restart(self, contexts: dict[str, Any], shutdown_epoch: int, moved: Optional[str]) -> None:
         from hermes_cli.plugins import LoadedPlugin
         if len(self._deaths) <= _RESTART_BUDGET:
             time.sleep(0.5 * len(self._deaths))
@@ -315,6 +322,9 @@ class PluginHost:
                 manager.unload(key)
                 if self._stopping or shutdown_epoch != self._shutdown_epoch:
                     return
+                if moved is not None:
+                    logger.error("Not reloading plugin '%s' after its host exited: %s", key, moved)
+                    continue
                 if refused:
                     manager._plugins[key] = LoadedPlugin(
                         manifest=loaded.manifest, error="plugin host restart budget exhausted")

@@ -87,7 +87,9 @@ test('lineage: a branch child is its own titled row and switching never leaks tu
   const ws = recordWebSockets(page)
   const rpcFrames: { direction: string; payload: string }[] = []
   page.on('websocket', socket => {
-    if (!socket.url().includes('/api/ws')) return
+    if (!socket.url().includes('/api/ws')) {
+      return
+    }
     socket.on('framesent', frame => rpcFrames.push({ direction: 'sent', payload: String(frame.payload) }))
     socket.on('framereceived', frame => rpcFrames.push({ direction: 'received', payload: String(frame.payload) }))
   })
