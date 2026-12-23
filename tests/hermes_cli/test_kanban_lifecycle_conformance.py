@@ -3295,7 +3295,7 @@ class KanbanPhaseAwareHandoff(MODULE.KanbanConformanceFixture):
         """Patch the auxiliary model reply, keeping the real prompt builder."""
         judge = _PhaseJudge(*pairs)
         return judge, patch.multiple(
-            "hermes_cli.goals",
+            "hermes_cli.goals.manager",
             _call_goal_judge_llm=judge,
         )
 
@@ -3503,7 +3503,7 @@ class KanbanPhaseAwareHandoff(MODULE.KanbanConformanceFixture):
         loop_judge = _PhaseJudge(("implementation", "done"))
         statuses = iter(["running", "review"])
         prompts: list[str] = []
-        with patch.multiple("hermes_cli.goals", _call_goal_judge_llm=loop_judge):
+        with patch.multiple("hermes_cli.goals.manager", _call_goal_judge_llm=loop_judge):
             looped = goals.run_kanban_goal_loop(
                 task_id="t_phase",
                 goal_text=self.GOAL,
@@ -3524,7 +3524,7 @@ class KanbanPhaseAwareHandoff(MODULE.KanbanConformanceFixture):
         review_judge = _PhaseJudge(("review", "done"))
         review_statuses = iter(["running", "changes_requested"])
         review_prompts: list[str] = []
-        with patch.multiple("hermes_cli.goals", _call_goal_judge_llm=review_judge):
+        with patch.multiple("hermes_cli.goals.manager", _call_goal_judge_llm=review_judge):
             reviewed = goals.run_kanban_goal_loop(
                 task_id="t_review",
                 goal_text=self.GOAL,
@@ -3541,7 +3541,7 @@ class KanbanPhaseAwareHandoff(MODULE.KanbanConformanceFixture):
         with self.subTest(surface="phase_less_loop"):
             generic_judge = _PhaseJudge((None, "continue"))
             generic_prompts: list[str] = []
-            with patch.multiple("hermes_cli.goals", _call_goal_judge_llm=generic_judge):
+            with patch.multiple("hermes_cli.goals.manager", _call_goal_judge_llm=generic_judge):
                 stopped = goals.run_kanban_goal_loop(
                     task_id="t_generic",
                     goal_text="original goal",

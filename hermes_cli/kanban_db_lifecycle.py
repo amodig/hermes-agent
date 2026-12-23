@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_db_lazy import _kb
+from hermes_cli.kanban_db_project_link import board_project_link
 from hermes_cli.kanban_lifecycle import (
     LifecycleContractError,
     LifecycleEvidenceError,
@@ -70,7 +71,7 @@ def _validate_lifecycle_role_identity(
         task_row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
         task_status = _kb._row_get(task_row, "status")
     review_phase = task_status in {"review", "done"} or (
-        task_status == "blocked"
+        task_status in {"blocked", "scheduled"}
         and task_id is not None
         and _kb._resume_status_from_events(conn, task_id) == "review"
     )
@@ -187,6 +188,7 @@ def create_task(
 
     New tasks always carry an explicit general contract when no contract is
     supplied.  Historical rows with NULL contracts are never backfilled.
+    Unless explicitly opted out, inherit the board's project from its owning profile.
     """
     from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin
     from hermes_cli.kanban_pr_acceptance import validate_contract
@@ -217,11 +219,9 @@ def create_task(
     if initial_status not in _kb.VALID_INITIAL_STATUSES:
         raise ValueError(f"initial_status must be one of {sorted(_kb.VALID_INITIAL_STATUSES)}")
     # Explicit scratch/project opt-outs must not inherit a board's repository.
+    board_project_id, project_owner = board_project_link(_kb._board_meta_for, board)
     if project_id is None and workspace_kind != "scratch":
-        try:
-            project_id = (_kb._board_meta_for(board).get("project_id") or "").strip() or None
-        except Exception:
-            pass
+        project_id = board_project_id
     if workspace_kind is None:
         workspace_kind = "scratch"
     if workspace_kind not in _kb.VALID_WORKSPACE_KINDS:
@@ -235,7 +235,8 @@ def create_task(
         raise ValueError("branch_name is only valid for worktree workspaces")
 
     project_id, project_obj, project_repo, workspace_kind = _kb._resolve_project_link(
-        conn, project_id, project_source_task_id, workspace_kind, workspace_path
+        conn, project_id, project_source_task_id, workspace_kind, workspace_path,
+        owner=project_owner if project_id and project_id == board_project_id else None,
     )
     parents = tuple(p for p in parents if p)
     role_missing_candidate_edge = False
@@ -388,6 +389,8 @@ def create_task(
                         "tenant": tenant,
                         "workspace_kind": workspace_kind,
                         "workspace_path": workspace_path,
+                        "branch_name": branch_name,
+                        "project_id": project_id,
                         "lifecycle_contract": normalized_lifecycle,
                         "skills": list(skills_list) if skills_list else None,
                         "goal_mode": bool(goal_mode) or None,
@@ -594,9 +597,9 @@ def link_tasks(
         _kb._terminate_reclaimed_worker(pid, claim_lock, started_at=started_at)
     return gated
 
-def recompute_ready(conn: sqlite3.Connection, failure_limit: int = None) -> int:
-    """Promote ``todo``/``blocked`` tasks whose parents are all done/archived;
-    returns the count. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
+def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
+    """Wake due parks, then promote ``todo``/``blocked`` tasks with satisfied
+    lifecycle dependencies. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
 
     ``blocked`` is skipped when sticky (explicit ``kanban_block``) or when
     ``consecutive_failures`` reached the limit (else the breaker could never
@@ -608,8 +611,8 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int = None) -> int:
     """
     if failure_limit is None:
         failure_limit = _kb.DEFAULT_FAILURE_LIMIT
-    promoted = 0
     with _kb.write_txn(conn):
+        promoted = _kb.wake_due_scheduled(conn, int(time.time()))
         todo_rows = conn.execute(
             "SELECT id, status, consecutive_failures, max_retries "
             "FROM tasks WHERE status IN ('todo', 'blocked')"
@@ -737,48 +740,8 @@ def unblock_task(
             if any(_kb._row_get(row, field) for field in
                    ("claim_lock", "current_run_id", "worker_pid")):
                 return False
-        resume_status = (
-            _kb._resume_status_from_events(conn, task_id)
-            if _kb._task_status(conn, task_id) == "blocked"
-            else "ready"
-        )
-        _kb._reclaim_dangling_run(
-            conn, task_id, statuses=("blocked", "scheduled"), now=now,
-            note="invariant recovery on unblock",
-        )
-        # Re-gate on parent completion before restoring the source phase.
-        landing_status = _landing_status_after_parents(conn, task_id)
-        new_status = (
-            "review"
-            if landing_status == "ready" and resume_status == "review"
-            else landing_status
-        )
-        # ``block_kind``/``block_recurrences`` deliberately survive the unblock:
-        # resetting them is the amnesia that let cron-unblock <-> re-block loop
-        # unbounded; only complete_task clears them. ``consecutive_failures``
-        # (the dispatcher's spawn/crash counter) IS reset — a deliberate unblock
-        # is a fresh start for the retry budget.
-        statement = (
-            "UPDATE tasks SET status = ?, current_run_id = NULL, "
-            "consecutive_failures = 0, last_failure_error = NULL, version = version + 1"
-        )
-        params: list[Any] = [new_status]
-        statement += " WHERE id = ? AND status IN ('blocked', 'scheduled')"
-        params.append(task_id)
-        if expected_version is not None:
-            statement += " AND version = ?"
-            params.append(expected_version)
-        cur = conn.execute(statement, params)
-        if cur.rowcount != 1:
+        if not _unblock_park(conn, task_id, now=now, expected_version=expected_version):
             return False
-        _kb._append_event(
-            conn, task_id, "unblocked",
-            (
-                {"status": new_status, "resume_status": resume_status}
-                if new_status != "ready" or resume_status != "ready"
-                else None
-            ),
-        )
         if expected_version is not None and (reason or "").strip():
             # Nested transaction (allow_nested) so the comment lands with the
             # transition it justifies, never before it.
@@ -787,6 +750,40 @@ def unblock_task(
                 f"UNBLOCK: {reason.strip()}",
             )
         return True
+
+
+def _unblock_park(
+    conn: sqlite3.Connection, task_id: str, *, now: int,
+    expected_version: Optional[int] = None, deadline: Optional[int] = None,
+) -> bool:
+    """Restore the parked lane under the manual unblock or scheduler write lock."""
+    resume_status = _kb._resume_status_from_events(conn, task_id)
+    _kb._reclaim_dangling_run(
+        conn, task_id, statuses=("blocked", "scheduled"), now=now,
+        note="invariant recovery on unblock",
+    )
+    landing = _landing_status_after_parents(conn, task_id)
+    new_status = resume_status if landing == "ready" else landing
+    # Reset the retry budget, not the block recurrence guard. Only completion
+    # ends a cycle of repeatedly unblocking the same problem.
+    statement = (
+        "UPDATE tasks SET status = ?, current_run_id = NULL, scheduled_until = NULL, "
+        "consecutive_failures = 0, last_failure_error = NULL, version = version + 1 "
+        "WHERE id = ? AND status IN ('blocked', 'scheduled')"
+    )
+    params: list[Any] = [new_status, task_id]
+    if expected_version is not None:
+        statement += " AND version = ?"
+        params.append(expected_version)
+    if conn.execute(statement, params).rowcount != 1:
+        return False
+    payload = {}
+    if new_status != "ready" or resume_status != "ready":
+        payload.update(status=new_status, resume_status=resume_status)
+    if deadline is not None:
+        payload.update(reason="scheduled deadline elapsed", status=new_status, deadline=deadline)
+    _kb._append_event(conn, task_id, "unblocked", payload or None)
+    return True
 
 
 def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -835,7 +832,7 @@ def invalidate_descendants_for_parent_reopen(
     child_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Retract descendant evidence after an ancestor or dependency changes.
-    Blocked descendants retain their block; other affected tasks return to todo.
+    Blocked and scheduled descendants retain their gate; other affected tasks return to todo.
     Every surface that reopens a done task (dashboard PATCH/drag) routes here.
     A changed dependency restricts the traversal to ``child_id`` and its
     descendants, retracting that branch without touching the parent's other children.
@@ -894,9 +891,9 @@ def invalidate_descendants_for_parent_reopen(
             )
         for row in rows:
             previous_status = row["status"]
-            if previous_status not in {"ready", "review", "running", "done", "blocked"}:
+            if previous_status not in {"ready", "review", "running", "done", "blocked", "scheduled"}:
                 continue
-            new_status = "blocked" if previous_status == "blocked" else "todo"
+            new_status = previous_status if previous_status in {"blocked", "scheduled"} else "todo"
             contract = safe_decode_contract(row["lifecycle_contract"])
             same_card = bool(
                 contract and contract.get("kind") == "code"
@@ -913,7 +910,7 @@ def invalidate_descendants_for_parent_reopen(
             run_id = None
             if previous_status == "review":
                 resume_status = "review"
-            elif previous_status == "blocked":
+            elif previous_status in {"blocked", "scheduled"}:
                 resume_status = _kb._resume_status_from_events(conn, row["id"])
             elif previous_status == "running":
                 resume_status = _kb._retry_status_for_run(conn, row["id"], row["current_run_id"])

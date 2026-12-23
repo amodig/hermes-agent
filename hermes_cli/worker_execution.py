@@ -289,7 +289,7 @@ def worker_verify(args: dict, *, original_args: dict | None = None) -> str:
             final = _scan_source(authority)
             if final.source_digest != snapshot.source_digest or final.head != snapshot.head:
                 raise WorkerExecutionRefused("source_changed", "the granted source changed during verification")
-            from tools.interrupt import is_interrupted
+            from tools.context import is_interrupted
 
             if is_interrupted():
                 result["cancelled"] = True

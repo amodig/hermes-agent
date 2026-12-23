@@ -53,7 +53,9 @@ def _make_runtime_fixture(root: Path) -> None:
         "from hermes_constants import get_hermes_home\n"
         "def load_config_readonly():\n"
         "    path = get_hermes_home() / 'config.yaml'\n"
-        "    return json.loads(path.read_text()) if path.is_file() else {}\n",
+        "    return json.loads(path.read_text()) if path.is_file() else {}\n"
+        "def cfg_get(config, section, key):\n"
+        "    return config.get(section, {}).get(key)\n",
         encoding="utf-8",
     )
     (root / "fixture_early.py").write_text("value = 1\n", encoding="utf-8")
@@ -179,10 +181,10 @@ class KanbanConformanceFixture(unittest.TestCase):
         # assert a REFUSED launch override these, and the real decisions live in
         # tests/tools/test_autonomous_resources.py.
         from tools import autonomous_resources as _autonomous_resources
-        from tools import process_registry as _process_registry
+        from gateway import systemd_scope
 
         self.boundary_stub = patch.object(
-            _process_registry, "require_autonomous_boundary",
+            systemd_scope, "require_autonomous_boundary",
             lambda **_kwargs: {"aggregate": {"cgroup": "/fixture/autonomous.slice"}},
         )
         self.boundary_stub.start()

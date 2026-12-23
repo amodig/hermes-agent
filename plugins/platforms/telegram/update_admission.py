@@ -261,13 +261,19 @@ class TelegramApplication(Application):
             from plugins.platforms.telegram.polling_inbox import guard_bot
             guard_bot(self.bot, self._polling_inbox)
 
+    def _durable_dispatch_allowed(self):
+        adapter = self.adapter
+        inbox = self._polling_inbox
+        return (adapter._app is self and not inbox.parked and not inbox.held()
+                and (not adapter._teardown_started or (
+                    adapter._settling_for_restart is self and not adapter._should_drop_delayed_delivery())))
+
     def _protected_callback_allowed(self, update):
         inbox = self._polling_inbox
         if inbox is None or not isinstance(update, Update):
             return True
         claim = self._current_claim.get()
-        return (not inbox.parked and not inbox.held() and not self.adapter._teardown_started
-                and self.adapter._app is self and claim is not None and claim.owners > 0
+        return (self._durable_dispatch_allowed() and claim is not None and claim.owners > 0
                 and claim.key == f"{inbox.bot_id}:{update.update_id}")
 
     def add_handler(self, handler, group=0):
@@ -348,8 +354,20 @@ class TelegramApplication(Application):
             task.add_done_callback(finished)
         return task
 
+    async def settle_fetched_updates(self):
+        """After the Updater stops, wait for dispatch without stopping the Application.
+
+        PTB 22.8 calls task_done after process_update, including concurrent dispatch, but
+        block=False handlers and error handlers can outlive that slot. Their claims track them.
+        """
+        await self.update_queue.join()
+        await self._wait_for_claim_completions()
+
     async def stop(self):
         await super().stop()
+        await self._wait_for_claim_completions()
+
+    async def _wait_for_claim_completions(self):
         # Gathering already-done PTB tasks need not have run their done callbacks yet: wait for the
         # claim releases themselves (shielded, so a cancelled stop waiter cannot strand them) (#146716).
         while self._claim_completions:
@@ -390,7 +408,7 @@ class TelegramApplication(Application):
         self.adapter._updates_dispatched_total += 1
         inbox = self._polling_inbox
         if inbox is not None:
-            if inbox.parked or inbox.held() or self.adapter._teardown_started or self.adapter._app is not self:
+            if not self._durable_dispatch_allowed():
                 return
             if bot_id != inbox.bot_id:
                 inbox.fail("Durable Telegram dispatch bot identity mismatch")

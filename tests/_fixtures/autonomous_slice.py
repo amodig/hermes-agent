@@ -73,11 +73,11 @@ def supports_concurrency_hard_max() -> bool:
 
 def require_user_bus() -> None:
     """Skip (never pass) when the real-kernel fixture cannot run here."""
-    from tools import process_registry
+    from gateway import systemd_scope
 
-    if not process_registry._IS_LINUX:
+    if not systemd_scope._IS_LINUX:
         pytest.skip("disposable systemd slices require Linux")
-    if not process_registry._systemd_run_user_scope_available():
+    if not systemd_scope._systemd_run_user_scope_available():
         pytest.skip("systemd-run --user --scope is unavailable on this host")
     if not supports_concurrency_hard_max():
         pytest.skip(
@@ -124,9 +124,9 @@ def require_free_boundary() -> None:
 
 def user_bus_env() -> Dict[str, str]:
     """Environment reaching the user manager, derived exactly as the runtime does."""
-    from tools import process_registry
+    from gateway import systemd_scope
 
-    return process_registry.systemd_user_bus_env()
+    return systemd_scope.systemd_user_bus_env()
 
 
 def _run(argv: List[str], **kwargs) -> subprocess.CompletedProcess:

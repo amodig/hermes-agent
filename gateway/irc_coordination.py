@@ -65,12 +65,11 @@ def is_coordination_source(source) -> bool:
 def irc_platform_config():
     """Read IRC settings with the same precedence as gateway activation."""
     from gateway.config import PlatformConfig
-    from gateway.config_loader import merge_platform_sections
-    from hermes_cli.config import load_config_readonly
+    from gateway.config_loader import platform_blocks
+    from hermes_constants import get_hermes_home
 
-    config = load_config_readonly() or {}
-    platforms = merge_platform_sections(config, config.get("gateway"), {}, also=frozenset({"irc"}))
-    return PlatformConfig.from_dict(platforms.get("irc") or {})
+    blocks = platform_blocks(get_hermes_home(), also=frozenset({"irc"}))
+    return PlatformConfig.from_dict(blocks.get("irc", {}))
 
 
 def record_irc_startup_route(route):

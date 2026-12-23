@@ -649,15 +649,19 @@ async def test_timestamp_conversion_failures_warn_without_dispatch(adapter, monk
     assert adapter._coord_dispatch_task is None and adapter._writer.lines == []
 
 
-def test_tool_availability_merges_mixed_platform_sections(monkeypatch):
+def test_tool_availability_merges_mixed_platform_sections(monkeypatch, tmp_path):
     from plugins.platforms.irc import tools
     config = {"platforms": {"telegram": {"enabled": True}},
               "gateway": {"platforms": {"irc": {"enabled": True, "extra": {"coordination": True}}}}}
-    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: config)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    path = tmp_path / "config.yaml"
+    path.write_text(json.dumps(config), encoding="utf-8")
     assert tools._available()
     config["platforms"]["irc"] = {"enabled": False}
+    path.write_text(json.dumps(config), encoding="utf-8")
     assert not tools._available()  # Same top-level precedence as gateway configuration.
     config["platforms"]["irc"] = {"enabled": True}
+    path.write_text(json.dumps(config), encoding="utf-8")
     assert tools._available()  # Nested extra survives the top-level override.
 
 
@@ -798,12 +802,10 @@ async def test_historical_auto_tts_cannot_replace_coordination_answer(adapter, m
     monkeypatch.setattr("tools.tts_tool.text_to_speech_tool", synthesis)
     adapter._auto_tts_default = True
     adapter._auto_tts_enabled_chats.add("#agents")
-    runner = SimpleNamespace(
-        _voice_mode={"irc:#agents": voice_mode} if voice_mode else {},
-        _voice_key_for_source=lambda source: "irc:#agents",
-        _delivery_adapter_for=lambda source: adapter)
-    runner._should_send_voice_reply = lambda *args, **kwargs: (
-        GatewayVoiceMixin._should_send_voice_reply(runner, *args, **kwargs))
+    runner = GatewayVoiceMixin()
+    runner._voice_mode = {"irc:#agents": voice_mode} if voice_mode else {}
+    runner._adapter_profile_for_source = lambda source: None
+    runner._delivery_adapter_for = lambda source: adapter
 
     async def send_voice(*args):
         return await GatewayVoiceMixin._send_voice_reply(runner, *args)
@@ -856,7 +858,7 @@ async def test_historical_coordination_reference_payload_stays_literal_without_i
     monkeypatch.setattr(references, "_fetch_url_content", fetch)
     monkeypatch.setattr(references, "preprocess_context_references_async", expand)
     monkeypatch.setattr(inbound, "rehome_inbound_media", rehome)
-    monkeypatch.setattr("tools.terminal_scope.terminal_env",
+    monkeypatch.setattr("terminal_backends.terminal_scope.terminal_env",
                         lambda key, default=None: str(tmp_path) if key == "TERMINAL_CWD" else default)
     runner = SimpleNamespace(
         _session_key_for_source=lambda source: "synthetic-session",
@@ -868,6 +870,7 @@ async def test_historical_coordination_reference_payload_stays_literal_without_i
         _prepend_inbound_document_notes=lambda event, text: text,
         _prepend_inbound_reply_context=lambda event, source, text: text,
         _inbound_model_context_length=AsyncMock(return_value=128000))
+    runner._route_inbound_native_media = inbound.GatewayInboundMixin._route_inbound_native_media.__get__(runner)
     runner._expand_inbound_context_references = lambda *args: (
         inbound.GatewayInboundMixin._expand_inbound_context_references(runner, *args))
     question = "@file:literal.txt @folder:folder @url:https://example.invalid/doc @git:1 git@example.invalid:repo.git"
@@ -930,6 +933,7 @@ async def test_historical_lifecycle_notices_cannot_seal_coordination_response(ad
             return await current.send(source.chat_id, text, metadata={"thread_id": source.thread_id})
 
         runner = SimpleNamespace(_service_tier=None, _consume_pending_turn_sidecar_notes=lambda key: [],
+                                 _reply_will_be_spoken=lambda source, message_type: False,
                                  _deliver_platform_notice=AsyncMock(side_effect=notice_send))
         ctx = TurnContext(
             source=event.source, user_config={}, session_key=current._event_session_key(event),
@@ -1056,6 +1060,7 @@ async def test_historical_handled_turn_failures_are_errors_not_successes(adapter
         adapter._writer = Writer()
     runner = SimpleNamespace(
         _delivery_adapter_for=lambda source: adapter, _should_send_voice_reply=lambda *args, **kwargs: False,
+        _voice_realtime_controller_for_event=lambda event: None,
         _hmwa_stop_typing_for_turn=AsyncMock(), _STATUS_HINTS=GatewayTurnMixin._STATUS_HINTS)
     runner._hmwa_add_failed_turn_notice = lambda *args: GatewayTurnMixin._hmwa_add_failed_turn_notice(runner, *args)
     returned = []
@@ -1099,14 +1104,15 @@ async def test_historical_handled_turn_failures_are_errors_not_successes(adapter
 
 @pytest.mark.parametrize("shape", ["flat", "extra"])
 @pytest.mark.parametrize("enabled,coordination", [(True, True), (False, True), (True, False)])
-def test_tool_catalog_matches_normalized_gateway_config(adapter, monkeypatch, shape, enabled, coordination):
+def test_tool_catalog_matches_normalized_gateway_config(adapter, monkeypatch, tmp_path, shape, enabled, coordination):
     from plugins.platforms.irc import tools
     from tools.registry import ToolRegistry, invalidate_check_fn_cache
 
     settings = {**adapter.config.extra, "coordination": coordination}
     block = {"enabled": enabled, **(settings if shape == "flat" else {"extra": settings})}
     config = {"gateway": {"platforms": {"irc": block}}, "platform_toolsets": {"cli": ["irc_coord"]}}
-    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: config)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
     normalized = PlatformConfig.from_dict(block)
     gateway_adapter = irc.IRCAdapter(normalized)
     expected = normalized.enabled and gateway_adapter.coordination
@@ -1215,6 +1221,8 @@ async def test_historical_coordination_refuses_unsafe_or_unavailable_runtime(ada
     runner._is_relay_discord_channel_lane.return_value = False
     runner._delivery_adapter_for.return_value = adapter
     runner._should_send_voice_reply.return_value = False
+    runner._voice_realtime_controller_for_event.return_value = None
+    runner._reply_will_be_spoken.return_value = False
     runner._hmwa_stop_typing_for_turn = AsyncMock()
     runner._STATUS_HINTS = GatewayTurnMixin._STATUS_HINTS
     runner._hmwa_add_failed_turn_notice.side_effect = lambda *args: GatewayTurnMixin._hmwa_add_failed_turn_notice(runner, *args)

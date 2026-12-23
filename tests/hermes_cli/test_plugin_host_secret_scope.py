@@ -41,9 +41,9 @@ def test_deferred_callbacks_rebind_owner_secrets_after_activation(tmp_path, monk
     from gateway.session_context import get_session_env, scoped_current_session_id
     from hermes_cli import plugins as plugins_mod
     from hermes_constants import get_hermes_home, hermes_home_key, set_hermes_home_override
-    from tools.approval_context import get_current_session_key, set_current_session_key
+    from approval.context import get_current_session_key, set_current_session_key
     from tools.registry import registry
-    from tools.terminal_scope import install_profile_terminal_scope, terminal_env
+    from terminal_backends.terminal_scope import install_profile_terminal_scope, terminal_env
     from tui_gateway.launch_profile_policy import activate_multi_profile_hosting
 
     home = tmp_path / ".hermes" / "profiles" / "owner"

@@ -423,7 +423,7 @@ def _build_update_plan(
             and (
                 row["status"] in {"review", "done"}
                 or (
-                    row["status"] == "blocked"
+                    row["status"] in {"blocked", "scheduled"}
                     and _kb._resume_status_from_events(conn, row["id"]) == "review"
                 )
             )
@@ -615,7 +615,7 @@ def _persist_update(
         )
     if plan.goal_reopened or plan.lifecycle_reopened:
         conn.execute(
-            "UPDATE tasks SET completed_at = NULL, result = NULL WHERE id = ?",
+            "UPDATE tasks SET completed_at = NULL, result = NULL, scheduled_until = NULL WHERE id = ?",
             (task_id,),
         )
         changed_fields.extend(("completed_at", "result"))

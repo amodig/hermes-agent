@@ -6,7 +6,8 @@ import runpy
 import sys
 
 from tests.tools.test_autonomous_resources import Host, GATEWAY_GROUP, WORKERS
-from tools import autonomous_resources as resources, process_registry
+from tools import autonomous_resources as resources
+from gateway import systemd_scope
 from hermes_cli import kanban_worker_runtime as worker_runtime
 
 root = Path(os.environ['HERMES_HOME']) / 'synthetic-kernel'
@@ -46,8 +47,8 @@ def private_bus_env(base_env=None):
 
 
 worker_runtime._scope_activation_epoch = activation
-process_registry._stop_systemd_unit = stop_scope
-process_registry.systemd_user_bus_env = private_bus_env
+systemd_scope._stop_systemd_unit = stop_scope
+systemd_scope.systemd_user_bus_env = private_bus_env
 
 
 def place(command, *, unit_suffix):
@@ -70,7 +71,7 @@ os.execv(sys.argv[4], sys.argv[4:])'''
     return [sys.executable, '-I', '-S', '-c', wrapper, str(host.proc), str(scope), group, *command], unit
 
 
-process_registry.autonomous_worker_scope_argv = place
+systemd_scope.autonomous_worker_scope_argv = place
 
 
 def observe_tick(home, mode):
@@ -82,11 +83,12 @@ def observe_tick(home, mode):
 
     def tick(*args, **kwargs):
         result = original(*args, **kwargs)
-        if kwargs.get('board') == 'owned' and (result.respawn_guarded or result.auto_blocked):
+        observed = {'unserved': result.respawn_guarded, 'restart': result.crashed, 'owner-loss': result.auto_blocked}[mode]
+        if kwargs.get('board') == 'owned' and observed:
             assert not result.spawned
             marker = home / ('held.json' if mode == 'unserved' else 'recovered-tick.json')
             temporary = marker.with_suffix('.tmp')
-            temporary.write_text(json.dumps(result.respawn_guarded if mode == 'unserved' else result.auto_blocked))
+            temporary.write_text(json.dumps(observed))
             temporary.replace(marker)
         return result
 
@@ -97,6 +99,6 @@ if os.environ.get('KANBAN_PROBE_MODE') == 'pregrant-stop':
     from tests.gateway.fixtures.kanban_pregrant import observe_preparation
     from tests.waiting import wait_until
     observe_preparation(root.parent, wait_until)
-elif os.environ.get('KANBAN_PROBE_MODE') in ('unserved', 'owner-loss'):
+elif os.environ.get('KANBAN_PROBE_MODE') in ('unserved', 'owner-loss', 'restart'):
     observe_tick(root.parent, os.environ['KANBAN_PROBE_MODE'])
 runpy.run_module('gateway.run', run_name='__main__')

@@ -147,3 +147,35 @@ def test_shell_copy_of_shared_key_does_not_shadow_or_bypass_cooldown(fleet, monk
     assert load_pool("deepseek").select() is None
     assert _rows(reviewer) == []
     assert _rows(root)[0]["last_status"] == "exhausted"
+
+
+def test_same_env_name_with_a_private_value_does_not_rotate_shared_row(fleet, monkeypatch):
+    root, (coder, reviewer), use = fleet
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-shared")
+    shared = load_pool("deepseek").select()
+    before = _rows(root)
+    use(coder)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-private")
+    private = load_pool("deepseek")
+    assert private.select().runtime_api_key == "sk-private"
+    assert _rows(coder)[0]["id"] != shared.id
+    assert "sk-private" not in (coder / "auth.json").read_text(encoding="utf-8")
+    assert private.mark_exhausted_and_rotate(status_code=402) is None
+    assert _rows(root) == before
+    use(reviewer)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-shared")
+    assert load_pool("deepseek").select().id == shared.id
+    assert not _rows(reviewer)
+
+
+def test_stale_borrower_keeps_its_owner_after_concurrent_private_add(fleet):
+    root, (coder, _), use = fleet
+    load_pool("deepseek").add_entry(_credential("shared"))
+    use(coder)
+    stale = load_pool("deepseek")
+    load_pool("deepseek").add_entry(_credential("private"))
+    before = _rows(coder)
+    stale.mark_exhausted_and_rotate(status_code=402, credential_id="shared")
+    assert _rows(root)[0]["last_status"] == "exhausted"
+    assert _rows(coder) == before
+    assert load_pool("deepseek").select().id == "private"

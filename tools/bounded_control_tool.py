@@ -48,7 +48,7 @@ from tools.autonomous_resources import (
     live_contract,
     process_cgroup,
 )
-from tools.environments.base_output import _BoundedOutputCollector, _start_drain_thread
+from terminal_backends.environment_output import _BoundedOutputCollector, _start_drain_thread
 from tools.registry import registry, tool_error
 
 TOOL_NAME = "bounded_control"
@@ -320,7 +320,7 @@ def _service_argv(
 # --------------------------------------------------------------------------
 
 def _systemctl(argv: List[str]) -> Optional[subprocess.CompletedProcess]:
-    from tools.process_registry import systemd_user_bus_env
+    from gateway.systemd_scope import systemd_user_bus_env
 
     try:
         return subprocess.run(
@@ -477,7 +477,7 @@ def _run_operation(operation: str, clean: Mapping[str, Any]) -> Dict[str, Any]:
         payload, slice_unit=live_contract().aggregate_unit,
         memory_high=memory_high, memory_max=memory_max, home=home,
     )
-    from tools.process_registry import systemd_user_bus_env
+    from gateway.systemd_scope import systemd_user_bus_env
 
     try:
         proc = subprocess.Popen(

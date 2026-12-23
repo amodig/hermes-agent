@@ -1,4 +1,5 @@
-"""plugins.isolation: host — a profile that cannot cross the host boundary never takes its siblings down."""
+"""plugins.isolation: host — a profile that cannot cross the host boundary is refused and never takes its
+siblings down."""
 
 import logging
 import os
@@ -11,9 +12,9 @@ from hermes_cli import plugins as plugins_mod
 
 TWO_PROFILE_PLUGIN = '''
 import os
-from pathlib import Path
-if str(os.getpid()) == os.environ.get("TEST_PARENT_PID"):
-    Path(os.environ["HERMES_HOME"], "parent-imported").touch()
+if os.environ.get("MIXPAIR_MARKER"):
+    with open(os.environ["MIXPAIR_MARKER"], "a", encoding="utf-8") as _f:
+        _f.write(f"{os.getpid()}\\n")
 from providers import register_provider
 from providers.base import ProviderProfile
 
@@ -42,16 +43,18 @@ def test_create_client_profile_is_refused_and_its_sibling_stays_hosted(tmp_path,
     (home / "config.yaml").write_text(yaml.safe_dump({"plugins": {"isolation": "host"}}), encoding="utf-8")
     monkeypatch.setenv("HOME", str(tmp_path / "os-home"))
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setenv("TEST_PARENT_PID", str(os.getpid()))
+    marker = tmp_path / "ran-mixpair"
+    monkeypatch.setenv("MIXPAIR_MARKER", str(marker))
 
     with caplog.at_level(logging.WARNING, logger="providers"):
         hosted = providers.get_provider_profile("mixhosted")
         local = providers.get_provider_profile("mixlocal")
     try:
         assert hosted is not None and local is None
-        assert not (home / "parent-imported").exists()
         assert hosted.build_extra_body(session_id="s")["pid"] != os.getpid()
         assert type(hosted).__module__ == "hermes_cli.plugin_host_profiles"
+        pids = marker.read_text(encoding="utf-8").split()
+        assert pids and str(os.getpid()) not in pids  # it ran, never in this process
         notices = [r.getMessage() for r in caplog.records if "mixlocal" in r.getMessage()]
         assert len(notices) == 1 and "create_client" in notices[0]
         assert not any("mixhosted" in r.getMessage() for r in caplog.records)
@@ -59,14 +62,17 @@ def test_create_client_profile_is_refused_and_its_sibling_stays_hosted(tmp_path,
         host = getattr(plugins_mod.get_plugin_manager(), "_plugin_host_instance", None)
         if host is not None:
             host.shutdown()
-        for name in [m for m in sys.modules if m.endswith("_mixpair")]:
+        for pname in ("mixhosted", "mixlocal"):
+            providers._REGISTRY.pop(pname, None)
+        providers._REGISTRY_GENERATION += 1
+        for name in [m for m in sys.modules if "_mixpair" in m]:
             sys.modules.pop(name, None)
 
 
 @pytest.mark.platforms("any")
 def test_a_rescan_keeps_the_hosted_plugin_it_already_loaded(tmp_path, monkeypatch, caplog):
     """Another plugin dir landing while the process runs rescans the home: the plugin already loaded
-    is not imported again (no second warning, the same hosted profile object)."""
+    is not loaded again (no second refusal warning, the same hosted profile object)."""
     import providers
 
     home = tmp_path / ".hermes"
@@ -91,5 +97,8 @@ def test_a_rescan_keeps_the_hosted_plugin_it_already_loaded(tmp_path, monkeypatc
         host = getattr(plugins_mod.get_plugin_manager(), "_plugin_host_instance", None)
         if host is not None:
             host.shutdown()
-        for name in [m for m in sys.modules if m.endswith("_mixpair")]:
+        for pname in ("mixhosted", "mixlocal"):
+            providers._REGISTRY.pop(pname, None)
+        providers._REGISTRY_GENERATION += 1
+        for name in [m for m in sys.modules if "_mixpair" in m]:
             sys.modules.pop(name, None)

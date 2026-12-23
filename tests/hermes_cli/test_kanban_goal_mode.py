@@ -4,8 +4,8 @@ Covers three layers:
 
 1. DB: goal_mode / goal_max_turns persist through create_task + from_row,
    and a legacy DB (without the columns) migrates cleanly.
-2. Worker environment: goal-mode variables are set only when the card opts in.
-3. Loop: goals.run_kanban_goal_loop continuation / completion / budget
+2. CLI: goal-mode completion respects the auxiliary judge gate.
+3. Loop: goals.kanban_loop.run_kanban_goal_loop continuation / completion / budget
    behaviour, driven entirely through injected callbacks (no live model).
 """
 
@@ -18,7 +18,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import goals
+from hermes_cli.goals import kanban_loop as kanban_goal_loop
 
 
 @pytest.fixture
@@ -90,12 +90,6 @@ def test_legacy_db_migrates_goal_columns(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Spawn env
-# ---------------------------------------------------------------------------
-
-
-
-# ---------------------------------------------------------------------------
 # Goal loop logic (callback-injected, no live model)
 # ---------------------------------------------------------------------------
 
@@ -108,7 +102,7 @@ def _patch_judge(monkeypatch, verdicts):
         # 5-tuple contract: verdict, reason, parse failure, wait, transport failure.
         return v, f"scripted:{v}", False, None, False
 
-    monkeypatch.setattr(goals, "judge_goal", _fake_judge)
+    monkeypatch.setattr(kanban_goal_loop, "judge_goal", _fake_judge)
 
 
 def test_loop_stops_when_worker_already_completed(monkeypatch):
@@ -116,7 +110,7 @@ def test_loop_stops_when_worker_already_completed(monkeypatch):
     _patch_judge(monkeypatch, ["continue"])  # should never be consulted
     turns = []
 
-    res = goals.run_kanban_goal_loop(
+    res = kanban_goal_loop.run_kanban_goal_loop(
         task_id="t1",
         goal_text="do the thing",
         run_turn=lambda p: turns.append(p) or "x",
@@ -135,10 +129,10 @@ def test_loop_stops_on_judge_transport_failure(monkeypatch):
         # 5-tuple: verdict, reason, parse_failed, wait, transport_failed
         return "wait", "judge transport unreachable", False, None, True
 
-    monkeypatch.setattr(goals, "judge_goal", _failing_judge)
+    monkeypatch.setattr(kanban_goal_loop, "judge_goal", _failing_judge)
     turns = []
 
-    res = goals.run_kanban_goal_loop(
+    res = kanban_goal_loop.run_kanban_goal_loop(
         task_id="t1",
         goal_text="do the thing",
         run_turn=lambda p: turns.append(p) or "x",
@@ -156,7 +150,7 @@ def test_loop_stops_on_worker_failed_flag(monkeypatch):
     immediately with the failure reason."""
     _patch_judge(monkeypatch, ["continue", "continue"])
 
-    res = goals.run_kanban_goal_loop(
+    res = kanban_goal_loop.run_kanban_goal_loop(
         task_id="t1",
         goal_text="do the thing",
         run_turn=lambda p: {
@@ -177,7 +171,7 @@ def test_loop_stops_on_worker_failed_flag_default_reason(monkeypatch):
     uses 'unknown' as fallback."""
     _patch_judge(monkeypatch, ["continue", "continue"])
 
-    res = goals.run_kanban_goal_loop(
+    res = kanban_goal_loop.run_kanban_goal_loop(
         task_id="t1",
         goal_text="do the thing",
         run_turn=lambda p: {
@@ -275,7 +269,8 @@ class TestCLIJudgeGate:
         assert rc == 0
         assert complete_calls == ["t1"]
 
-    def test_judge_blocked_verdict_rejects_completion(self, monkeypatch):
+    @pytest.mark.parametrize("verdict", ["blocked", "needs_user", "needs_external"])
+    def test_judge_blocked_verdict_rejects_completion(self, monkeypatch, capsys, verdict):
         """#100954: an unachievable goal must not complete silently.
 
         The judge's ``blocked`` verdict is a refusal, not a completion —
@@ -283,10 +278,11 @@ class TestCLIJudgeGate:
         """
         rc, complete_calls = self._run(
             monkeypatch,
-            verdict="blocked",
+            verdict=verdict,
             reason="the target repository does not exist",
         )
         assert rc != 0, "blocked verdict must reject the completion"
+        assert "kanban block" in capsys.readouterr().err
         assert complete_calls == [], "an unachievable goal must never reach complete_task"
 
     def test_handoff_validation_is_rendered_as_cli_error(self, monkeypatch, capsys):

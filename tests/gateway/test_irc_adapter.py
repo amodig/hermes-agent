@@ -108,6 +108,22 @@ class TestIRCAdapterSend:
         sent_data = writer.write.call_args[0][0]
         assert b"PRIVMSG #test :hello world" in sent_data
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("content", ["hello\rQUIT :bye\x00 world", "hello\r\nworld\x00"])
+    async def test_send_frames_each_line_once_without_cr_or_nul(self, adapter, monkeypatch, content):
+        monkeypatch.setattr(_irc_mod.asyncio, "sleep", AsyncMock())
+        conn = _FakeIRCConnection([])
+        adapter._writer = conn
+
+        assert (await adapter.send("#test", content)).success is True
+        assert conn.writes, "nothing was written"
+        for wire in conn.writes:
+            assert wire.startswith(b"PRIVMSG #test :")
+            assert wire.endswith(b"\r\n")
+            assert not any(ch in wire[:-2] for ch in (b"\r", b"\n", b"\x00"))
+        sent = b" ".join(conn.writes)
+        assert b"hello" in sent and b"world" in sent
+
 
 class TestIRCAdapterMessageParsing:
 
@@ -260,7 +276,7 @@ class TestIRCRequirements:
         monkeypatch.setenv("IRC_SERVER", "irc.test.net")
         monkeypatch.setenv("IRC_CHANNEL", "#test")
         load = MagicMock(side_effect=RuntimeError("config unavailable"))
-        monkeypatch.setattr("hermes_cli.config.load_config_readonly", load)
+        monkeypatch.setattr(_irc_mod, "irc_platform_config", load)
         assert check_requirements() is True
         load.assert_not_called()
 
@@ -309,11 +325,12 @@ class TestIRCRequirements:
         if failure == "import":
             monkeypatch.setitem(sys.modules, "gateway.config_loader", None)
         else:
-            monkeypatch.setattr("hermes_cli.config.load_config_readonly",
+            monkeypatch.setattr("gateway.config_loader.platform_blocks",
                                 MagicMock(side_effect=RuntimeError("synthetic load failure")))
         assert check_requirements() is False
 
-    def test_check_requirements_follows_effective_profile_config(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("filename", ["config.yaml", "gateway.json"])
+    def test_check_requirements_follows_effective_profile_config(self, monkeypatch, tmp_path, filename):
         import json
         from hermes_constants import set_hermes_home_override, reset_hermes_home_override
 
@@ -321,7 +338,7 @@ class TestIRCRequirements:
         homes = [tmp_path / name for name in ("alpha", "beta")]
         for index, home in enumerate(homes):
             home.mkdir()
-            (home / "config.yaml").write_text(json.dumps({"platforms": {"irc": {
+            (home / filename).write_text(json.dumps({"platforms": {"irc": {
                 "enabled": index == 0, "server": "irc.example", "channel": "#synthetic"}}}))
         for index in (0, 1, 0):
             token = set_hermes_home_override(str(homes[index]))

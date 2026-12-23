@@ -45,7 +45,7 @@ _SOURCE_EXCLUDES = {"venv", ".venv", ".pytest_cache", ".ruff_cache", ".mypy_cach
 # Frontend/tooling workspaces are not worker dependencies. Do not apply this
 # exclusion to plugin/skill-owned node_modules or captured Python import roots.
 _SOURCE_NODE_WORKSPACES = {
-    ".", "apps/bootstrap-installer", "apps/desktop", "apps/shared",
+    ".", "apps/bootstrap-installer", "apps/desktop", "apps/docs", "apps/shared",
     "ui-tui", "ui-tui/packages/hermes-ink", "web", "tests-js", "website",
 }
 

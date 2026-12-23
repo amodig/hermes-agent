@@ -30,6 +30,7 @@ from typing import Optional
 from typing import TYPE_CHECKING
 import uuid
 
+from hermes_cli.kanban_constants import DEFAULT_FAILURE_LIMIT
 from hermes_cli.kanban_worker_preflight import ProfileConfigUnavailable, refuse_unresolved_model
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_platform.host import facts as host_facts
@@ -45,11 +46,6 @@ if TYPE_CHECKING:
 
 # Omission inherits configuration; explicit None preserves cached unlimited settings.
 _CONFIGURED_LIMIT: Any = object()
-
-
-# After this many consecutive non-success attempts on a task/profile the
-# dispatcher parks the task in ``blocked`` with a reason — prevents retry storms.
-DEFAULT_FAILURE_LIMIT = 2
 
 # Keep a little wall-clock budget for the worker to observe a terminal timeout
 # and make a terminal board call (kanban_block/kanban_complete/kanban_request_review)
@@ -1654,7 +1650,9 @@ def _set_worker_pid(
         _kb._append_event(conn, task_id, "spawned", event, run_id=run_id)
 
 
-def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: int) -> bool:
+def adopt_worker_pid(
+    conn: sqlite3.Connection, task_id: str, run_id: int, pid: int, *, claim_lock: Optional[str] = None,
+) -> bool:
     """Register a worker only while its host-local run still owns the card."""
     started_at = _process_fingerprint(int(pid)) or UNVERIFIED_WORKER_FINGERPRINT
     with _kb.write_txn(conn):
@@ -1664,7 +1662,8 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
         ).fetchone()
         if row is None or row["status"] != "running" or row["current_run_id"] != int(run_id):
             return False
-        if not (row["claim_lock"] or "").startswith(_kb._host_prefix()):
+        if (not (row["claim_lock"] or "").startswith(_kb._host_prefix())
+                or (claim_lock is not None and row["claim_lock"] != claim_lock)):
             return False
         if row["worker_pid"] is not None:
             return int(row["worker_pid"]) == int(pid)
@@ -1756,6 +1755,7 @@ def _guard_state(
             "version": int(row["version"] or 1),
             "goal_revision_id": _kb._opt_int(row["goal_revision_id"]),
             "last_failure_error": row["last_failure_error"],
+            "blocker_error": row["last_failure_error"],
             "latest_outcome": None,
             "latest_metadata": {},
             "latest_ended_at": None,
@@ -1768,8 +1768,8 @@ def _guard_state(
     if not state:
         return state
     for row in conn.execute(
-        "SELECT task_id, outcome, ended_at, metadata FROM ("
-        "  SELECT task_id, outcome, ended_at, metadata, ROW_NUMBER() OVER ("
+        "SELECT task_id, outcome, ended_at, metadata, error FROM ("
+        "  SELECT task_id, outcome, ended_at, metadata, error, ROW_NUMBER() OVER ("
         "    PARTITION BY task_id ORDER BY CASE WHEN typeof(ended_at) = 'text' "
         "    THEN CAST(strftime('%s', ended_at) AS INTEGER) ELSE ended_at END DESC, id DESC) AS position"
         f"  FROM task_runs WHERE task_id IN ({marks}) AND ended_at IS NOT NULL"
@@ -1780,6 +1780,12 @@ def _guard_state(
         entry["latest_outcome"] = row["outcome"]
         entry["latest_ended_at"] = _kb._to_epoch(row["ended_at"])
         entry["latest_metadata"] = _kb._json_dict(row["metadata"])
+        # A cleared stamp is the operator's retry. Only stamping failures may borrow it when
+        # the latest run lacks its own error; a later handoff supersedes a stale quota diagnosis.
+        if entry["last_failure_error"] is not None and (
+            row["error"] is not None or row["outcome"] not in {"spawn_failed", "timed_out", "gave_up"}
+        ):
+            entry["blocker_error"] = row["error"]
     # Native workers are prepared before claim: a refused launch has no run,
     # but must observe the same infrastructure cooldown as a post-claim refusal.
     for row in conn.execute(
@@ -1794,6 +1800,7 @@ def _guard_state(
         entry["latest_outcome"] = "spawn_failed"
         entry["latest_ended_at"] = _kb._to_epoch(row["created_at"])
         entry["latest_metadata"] = _kb._json_dict(row["payload"])
+        entry["blocker_error"] = entry["last_failure_error"]
     cutoff = now - _RESPAWN_GUARD_SUCCESS_WINDOW
     for row in conn.execute(
         f"SELECT task_id, ended_at FROM task_runs WHERE task_id IN ({marks}) "
@@ -2005,7 +2012,7 @@ def _guard_reason(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return pr_hold()
 
-    err = _kb._lossy_text(entry["last_failure_error"])
+    err = _kb._lossy_text(entry["blocker_error"])
     if err and not infrastructure and entry["latest_outcome"] != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
         return "blocker_auth"
 
@@ -2425,24 +2432,21 @@ def resolve_max_in_progress(configured: Optional[int]) -> Optional[int]:
     return derive_default_max_in_progress()
 
 
-def configured_max_in_progress() -> Optional[int]:
-    """Read ``kanban.max_in_progress`` from config, or None when unset/invalid.
+def resolve_dispatch_caps(max_spawn: Optional[int] = None) -> dict:
+    """Resolve manual dispatch caps; an explicit --max replaces only max_spawn."""
+    from hermes_cli.config import load_config_readonly
 
-    Shared so every dispatch entry point agrees on "explicitly configured": a
-    positive integer wins, anything else falls through to the derived default.
-    """
-    try:
-        from hermes_cli.config import load_config_readonly
-        raw = (load_config_readonly() or {}).get("kanban", {}).get("max_in_progress")
-    except Exception:
-        return None
-    if raw is None:
-        return None
-    try:
-        ival = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return ival if ival >= 1 else None
+    section = (load_config_readonly() or {}).get("kanban")
+    cfg = section if isinstance(section, Mapping) else {}
+    if max_spawn is None and type(cfg.get("max_spawn")) is int:
+        max_spawn = cfg["max_spawn"]  # Zero pauses spawning; a bool is not a cap.
+    assignee = cfg.get("default_assignee")
+    return {
+        "max_spawn": max_spawn,
+        "max_in_progress": resolve_max_in_progress(_positive_int(cfg.get("max_in_progress"), None)),
+        "max_in_progress_per_profile": _positive_int(cfg.get("max_in_progress_per_profile"), None),
+        "default_assignee": assignee.strip() or None if isinstance(assignee, str) else None,
+    }
 
 
 def count_running_tasks(conn: sqlite3.Connection) -> int:
@@ -2557,11 +2561,8 @@ def dispatch_once(
     _freeze_runtime_identity()
     def _locked_tick() -> DispatchResult:
         nonlocal max_in_progress, max_in_progress_per_profile
-        if max_in_progress is _CONFIGURED_LIMIT:
-            max_in_progress = resolve_max_in_progress(configured_max_in_progress())
-        if max_in_progress_per_profile is _CONFIGURED_LIMIT:
-            # Daemon/dashboard callers omit this argument; omission must not
-            # bypass the same configured profile policy used by the gateway.
+        if max_in_progress is _CONFIGURED_LIMIT or max_in_progress_per_profile is _CONFIGURED_LIMIT:
+            # Direct callers inherit omitted limits, but explicit None is the gateway's cached decision.
             try:
                 from hermes_cli.config import load_config_readonly
 
@@ -2574,9 +2575,10 @@ def dispatch_once(
                             skipped = denied.skipped_nonspawnable if row["assignee"] else denied.skipped_unassigned
                             skipped.append(row["id"])
                     return denied
-                max_in_progress_per_profile = _positive_int(
-                    (cfg or {}).get("max_in_progress_per_profile"), None,
-                )
+                if max_in_progress is _CONFIGURED_LIMIT:
+                    max_in_progress = resolve_max_in_progress(_positive_int((cfg or {}).get("max_in_progress"), None))
+                if max_in_progress_per_profile is _CONFIGURED_LIMIT:
+                    max_in_progress_per_profile = _positive_int((cfg or {}).get("max_in_progress_per_profile"), None)
             except Exception as exc:
                 _kb._log.warning("kanban dispatch: profile capacity config unavailable; deferring tick: %s", exc)
                 return DispatchResult()
@@ -2623,12 +2625,11 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
     ``(task, workspace)``; pass ``board`` only when the callable supports it."""
     import inspect
     try:
-        sig = inspect.signature(spawn_fn)
-        if "board" in sig.parameters:
-            return spawn_fn(task, workspace, board=board)
-        return spawn_fn(task, workspace)
+        inspect.signature(spawn_fn).bind(task, workspace, board=board)
     except (TypeError, ValueError):
         return spawn_fn(task, workspace)
+    # A callback may already have launched before raising; never invoke it twice.
+    return spawn_fn(task, workspace, board=board)
 
 
 def _note_handoff_refusal(
@@ -2808,7 +2809,7 @@ def _require_autonomous_worker_capacity() -> None:
     Workspace resolution may materialize a worktree. Check placement first so
     a host-level refusal is not misreported as a task preparation failure.
     """
-    from tools.process_registry import _IS_LINUX, require_autonomous_boundary
+    from gateway.systemd_scope import _IS_LINUX, require_autonomous_boundary
 
     if _IS_LINUX:
         require_autonomous_boundary(standalone_dispatch=True)
@@ -2986,7 +2987,7 @@ def _dispatch_lane_task(
                 result.respawn_guarded.append((task_id, exc.reason))
                 return False
             from tools.autonomous_resources import AutonomousResourceUnavailable
-            from tools.process_registry import RestartSafeScopeUnavailable
+            from gateway.systemd_scope import RestartSafeScopeUnavailable
 
             # Both mean the HOST could not place the worker (no restart-safe scope,
             # or no valid autonomous boundary / a busy worker slot): nothing about the
@@ -3117,7 +3118,7 @@ def _dispatch_lane_task(
             _kbw.discard_prepared_worktree(
                 claimed, workspace, prepared_head, board=board, prepared_new=prepared_new)
         from tools.autonomous_resources import AutonomousResourceUnavailable
-        from tools.process_registry import RestartSafeScopeUnavailable
+        from gateway.systemd_scope import RestartSafeScopeUnavailable
 
         # The host refused the spawn (no restart-safe scope, or no valid autonomous
         # boundary / a busy worker slot): nothing about the card ran, so it must not
@@ -3430,9 +3431,8 @@ def run_daemon(
 
     Calls :func:`dispatch_once` every ``interval`` seconds; exits cleanly on
     SIGINT / SIGTERM so it is systemd-friendly. ``stop_event`` and ``on_tick``
-    are test hooks. Each tick resolves ``kanban.max_in_progress`` exactly like
-    the gateway dispatcher and ``hermes kanban dispatch`` — the standalone
-    daemon must not be the one uncapped entry point.
+    are test hooks. Each tick resolves the same caps as manual dispatch;
+    neither standalone path can launch a worker.
     """
     _freeze_runtime_identity()
     import threading
@@ -3456,7 +3456,7 @@ def run_daemon(
         try:
             # Re-resolved every tick (config load is mtime-cached) so operator
             # edits apply without a restart.
-            max_in_progress = resolve_max_in_progress(configured_max_in_progress())
+            caps = resolve_dispatch_caps(max_spawn)
             # Pin emitted recovery commands (handoff_refused[].command) to the
             # board connect() actually opens; HERMES_KANBAN_DB pins a path
             # that may not map to a board slug, so skip resolution then.
@@ -3465,10 +3465,9 @@ def run_daemon(
                 res = dispatch_once(
                     conn,
                     board=_board,
-                    max_spawn=max_spawn,
-                    max_in_progress=max_in_progress,
                     failure_limit=failure_limit,
                     should_stop=stop_event.is_set,
+                    **caps,
                 )
             if on_tick is not None:
                 with contextlib.suppress(Exception):

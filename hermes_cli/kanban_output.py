@@ -21,6 +21,7 @@ _TASK_DICT_FIELDS = (
     "reasoning_effort",
     "session_id", "workflow_template_id", "current_step_key", "completion_contract", "last_failure_error",
     "version", "goal_revision_id", "lifecycle_contract", "candidate_run_id",
+    "scheduled_until",
 )
 _SHOW_RUN_FIELDS = (
     "id", "profile", "step_key", "status", "outcome", "summary", "error",

@@ -32,20 +32,25 @@ def _stamp(root, version, **fields):
 
 
 def _install_profile_readers(source):
-    for name in ("__init__.py", "base.py"):
-        destination = source / "providers" / name
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(REPOSITORY / "providers" / name, destination)
-    for relative in ("agent/safe_worker_policy.py", "providers/plugin_reload.py",
-                     "hermes_cli/home_data_layout.py", "pm/filesystem.py"):
+    for relative in (
+        "providers/__init__.py", "providers/base.py", "providers/model.py",
+        "providers/plugin_reload.py", "agent/safe_worker_policy.py", "hermes_scope.py",
+        "hermes_constants.py", "hermes_dir_acl.py",
+        "hermes_cli/plugin_identity.py", "hermes_cli/home_data_layout.py", "pm/filesystem.py",
+        "registration_lifecycle.py", "hermes_cli/plugins_loader.py",
+        "hermes_cli/plugins_discovery.py", "hermes_cli/plugins_manifest.py",
+        "hermes_cli/plugins_state.py", "hermes_cli/plugin_capabilities.py",
+        "hermes_cli/relay_plugin_cutover.py",
+    ):
         destination = source / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPOSITORY / relative, destination)
+    shutil.copytree(REPOSITORY / "utils", source / "utils",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     # The synthetic provider is enabled and not recalled; discovery and snapshot loading stay real.
     _write(source / "hermes_cli" / "plugins.py", "def _get_disabled_plugins(): return set()\n")
     _write(source / "hermes_cli" / "plugins_cmd_catalog.py",
            "def installed_plugin_removal(name, plugin_dir): return None\n")
-    shutil.copy2(REPOSITORY / "hermes_constants.py", source / "hermes_constants.py")
 
 
 def _install_memory_loaders(source):
@@ -55,17 +60,21 @@ def _install_memory_loaders(source):
         "plugins/memory/__init__.py", "plugins/memory/config_schema.py",
         "agent/memory_provider.py", "agent/secret_scope.py",
         "hermes_cli/env_loader.py", "hermes_cli/_early_recovery.py",
-        "hermes_cli/left_core_migration.py", "hermes_cli/memory_provider_migration.py",
+        "hermes_cli/memory_provider_migration.py", "hermes_cli/dotenv_parser.py",
+        "hermes_cli/profile_env.py", "hermes_cli/profiles_run_elsewhere.py",
+        "hermes_cli/config_inspection.py", "hermes_cli/config_env_refs.py",
+        "hermes_cli/config_backend.py", "hermes_cli/config_backend_selection.py",
         "hermes_cli/_startup_fast.py", "hermes_cli/platforms.py",
         "hermes_cli/managed_scope.py", "hermes_cli/stale_modules.py",
         "pm/plugins_state.py", "pm/plugin_declarations.py",
-        "hermes_constants.py", "hermes_yaml.py",
+        "pm/environments.py", "hermes_yaml.py",
     ):
         destination = source / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPOSITORY / relative, destination)
-    shutil.copytree(REPOSITORY / "utils", source / "utils",
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    for package in ("hermes_platform", "hermes_cli/left_core_migration"):
+        shutil.copytree(REPOSITORY / package, source / package,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     _write(source / "agent" / "__init__.py", "")
     # Only profile config I/O is synthetic; plugin discovery, imports, schemas,
     # resources and dotenv all execute their production implementations.
@@ -149,6 +158,8 @@ from hermes_constants import get_hermes_home
 def load_config_readonly():
     path = get_hermes_home() / 'config.yaml'
     return json.loads(path.read_text()) if path.is_file() else {}
+def cfg_get(config, section, key):
+    return config.get(section, {}).get(key)
 """)
     _write(source / "early.py", "VALUE = 'old'\n")
     _write(source / "late.py", "VALUE = 'old'\n")
@@ -392,6 +403,9 @@ def test_deployment_identity_ignores_install_artifacts_but_detects_runtime_chang
         "agent/__init__.py": "",
         "agent/runtime.py": "VALUE = 'agent package'\n",
         "tools/__init__.py": "",
+        "terminal_backends/local.py": "ISOLATED = True\n",
+        "approval/__init__.py": "ENABLED = True\n",
+        "pm/lock.json": "{}\n",
         "tools/kanban_tools.py": "VALUE = 'tool'\n",
         "gateway/__init__.py": "",
         "gateway/runtime.py": "VALUE = 'gateway package'\n",
@@ -451,6 +465,9 @@ def test_deployment_identity_ignores_install_artifacts_but_detects_runtime_chang
         "agent/runtime.py",
         "tools/__init__.py",
         "tools/kanban_tools.py",
+        "terminal_backends/local.py",
+        "approval/__init__.py",
+        "pm/lock.json",
         "gateway/__init__.py",
         "gateway/runtime.py",
         "gateway/assets/status_phrases.yaml",

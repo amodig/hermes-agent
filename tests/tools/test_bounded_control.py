@@ -439,7 +439,7 @@ def test_diagnostics_report_the_clamped_budget(monkeypatch):
 def test_pre_tool_call_hook_denial_prevents_execution(monkeypatch):
     """A denied mutation never reaches the wrapper: the standard guard runs first."""
     from hermes_cli import plugins as plugin_mod
-    from model_tools import handle_function_call
+    from tools.calls import handle_function_call
 
     calls = []
     monkeypatch.setattr(bc, "_run_operation", lambda op, clean: calls.append(op))
@@ -627,7 +627,7 @@ def test_control_runs_beside_two_occupied_worker_slots(tmp_path, monkeypatch):
                 [sys.executable, "-c", DRIVER],
                 env=_driver_env(_launch_repo(), boundary, home, unit,
                                 {"operation": "github_status"}, result_path),
-                
+
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
             _, caller_err = caller.communicate(timeout=180)

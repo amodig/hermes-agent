@@ -11,16 +11,16 @@ import json
 
 import pytest
 
-import model_tools
-import tools.delegate_tool  # registers delegate_task in the global registry
+from tools import calls as call_path
+import agent.subagents.spawn  # registers delegate_task in the global registry
 from agent import runtime_session_store
 from agent.conversation_loop import _invalid_tool_name_error_content
-from tools import tool_search
-from tools.tool_search import ToolSearchConfig, dispatch_tool_describe
+from tools import deferral as tool_search
+from tools.deferral import ToolSearchConfig, dispatch_tool_describe
 
 
 def _bridge(name: str, toolsets: list[str]) -> str:
-    result = model_tools.handle_function_call(
+    result = call_path.handle_function_call(
         "tool_call", {"calls": [{"name": name, "arguments": {}}]}, enabled_toolsets=toolsets)
     return json.loads(result).get("error", "")
 
@@ -53,7 +53,27 @@ def test_a_deferred_tool_absent_from_the_session_is_not_sent_to_tool_search(monk
     monkeypatch.setattr(runtime_session_store, "_worker_process", False)
     deferred = ToolSearchConfig.from_raw({"defer": ["delegate_task"]})
     monkeypatch.setattr(tool_search, "load_config_readonly", lambda: deferred)
-    described = json.loads(model_tools.handle_function_call(
+    described = json.loads(call_path.handle_function_call(
         "tool_describe", {"names": ["delegate_task"]}, enabled_toolsets=["file"]))
     for message in (_bridge("delegate_task", ["file"]), described["errors"]["delegate_task"]):
         assert "not available in this execution context" in message and "tool_search" not in message, message
+
+
+def test_grant_publication_appends_before_the_first_turn_then_freezes(monkeypatch):
+    from types import SimpleNamespace
+    from agent.tool_snapshot import refresh_agent_mcp_tools
+    from tools.worker_execution_tool import INSPECT_TOOL, VERIFY_TOOL
+
+    agent = SimpleNamespace(tools=[], valid_tool_names=set(), enabled_toolsets=["kanban"], platform="cli")
+    available = [{"type": "function", "function": {"name": "kanban_show"}}]
+    monkeypatch.setattr("tools.schemas.get_tool_definitions", lambda **kw: available)
+    monkeypatch.setenv("HERMES_KANBAN_BOOTSTRAP_PATH", "pending")
+    refresh_agent_mcp_tools(agent)
+
+    # The grant changes availability, not registry membership or the requested toolsets.
+    monkeypatch.delenv("HERMES_KANBAN_BOOTSTRAP_PATH")
+    available.insert(0, {"type": "function", "function": {"name": INSPECT_TOOL}})
+    assert refresh_agent_mcp_tools(agent, preserve_prefix=True) == {INSPECT_TOOL}
+    available.append({"type": "function", "function": {"name": VERIFY_TOOL}})
+    assert not refresh_agent_mcp_tools(agent, preserve_prefix=True)
+    assert [t["function"]["name"] for t in agent.tools] == ["kanban_show", INSPECT_TOOL]

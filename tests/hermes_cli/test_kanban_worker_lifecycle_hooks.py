@@ -99,6 +99,20 @@ def test_dispatch_spawn_fires_worker_spawned(
     assert "board" in kw
     assert pid_at_fire_time == [4242]
 
+def test_failed_spawn_callback_is_not_replayed(fake_executor_dispatch, kanban_home, all_assignees_spawnable):
+    seen = []
+
+    def spawn(task, workspace, **kwargs):
+        seen.append((task.id, kwargs.get("board")))
+        raise TypeError("failure after launch")
+
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="t", assignee="alice")
+        result = kbd.dispatch_once(conn, board="default", spawn_fn=spawn)
+        assert not result.spawned and seen == [(tid, "default")]
+        assert kb.get_task(conn, tid).consecutive_failures == 1
+
+
 def test_crash_reclaim_fires_worker_exited(kanban_home, captured_hooks, monkeypatch):
     """A dead-PID reclaim fires the exit observer with the exit facts."""
     conn = kbc.connect()

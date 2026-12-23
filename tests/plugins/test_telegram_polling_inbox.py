@@ -448,6 +448,43 @@ async def test_claim_failure_keeps_pending_and_non_update_tasks_keep_ptb_lifecyc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_idle_restart_drains_durable_updates_or_parks_on_unconfirmed_stop(home, monkeypatch, timeout):
+    adapter, wire, callbacks, checks = adapter_fixture(monkeypatch)
+    wire.batches.put_nowait([])
+    try:
+        assert await asyncio.wait_for(adapter.connect(), 5)
+        app = adapter._app
+        stop = type(app.updater).stop
+
+        async def stop_with_pending_update(updater):
+            if timeout:
+                raise TimeoutError("unconfirmed polling stop")
+            await app.update_queue.put(Update.de_json(raw(56), adapter._bot))
+            await stop(updater)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(app.updater), "stop", stop_with_pending_update)
+            if timeout:
+                with pytest.raises(TimeoutError):
+                    await adapter.settle_inbound_for_restart()
+                assert adapter._durable_inbox.parked
+                assert adapter.has_fatal_error and not adapter._fatal_error_retryable
+                return
+            assert await asyncio.wait_for(adapter.settle_inbound_for_restart(), 5)
+        assert callbacks == checks == [56]
+        assert not app.updater.running
+        wire.batches.put_nowait([])
+        await adapter.resume_inbound_after_restart()
+        assert app.updater.running
+        await app.update_queue.put(Update.de_json(raw(56), adapter._bot))
+        await asyncio.wait_for(app.update_queue.join(), 5)
+        assert callbacks == checks == [56]
+    finally:
+        await asyncio.wait_for(adapter.disconnect(), 5)
+
+
+@pytest.mark.asyncio
 async def test_stop_cleanup_response_is_persisted_for_next_explicit_connect(home, monkeypatch):
     adapter, wire, callbacks, _ = adapter_fixture(monkeypatch)
     wire.batches.put_nowait([])

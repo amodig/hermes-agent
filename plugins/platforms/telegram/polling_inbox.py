@@ -53,11 +53,14 @@ class PollingInbox:
                 return True
         return False
 
-    def fail(self, reason):
+    def park(self, reason):
         if not self.parked:
             self.failure_event.set()
             self.parked = True
             self.on_failure(reason)
+
+    def fail(self, reason):
+        self.park(reason)
         raise InboxError(reason) from None
 
     def require_ready(self):

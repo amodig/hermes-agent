@@ -26,7 +26,7 @@ from tests.gateway.test_kanban_finite_admission import _CONFIG, kanban_owner
 from tests.hermes_cli.test_kanban_runtime_generation import installation, runtime_storage
 from tests.tools.test_autonomous_resources import GATEWAY_GROUP, WORKERS, host
 from tools.autonomous_resources import check_autonomous_worker
-from tools.process_registry import require_autonomous_boundary
+from gateway.systemd_scope import require_autonomous_boundary
 
 
 @pytest.fixture
@@ -145,6 +145,7 @@ def _stage_activation_probe(source, dependencies):
     _write(source / 'agent/__init__.py', '')
     _write(source / 'agent/runtime_session_store.py', '''
 class Adopted(Exception): pass
+class WorkerOwnerUnavailable(Exception): pass
 class RuntimeSessionStore: pass
 class WorkerRPC:
     def __init__(self, home): self.home = home
@@ -155,15 +156,15 @@ class WorkerRPC:
         raise proof
 ''')
     _write(source / 'activation_probe.py', '''
-import hashlib, json, os, sys
+import hashlib, json, os
 from agent import managed_worker as worker
 from agent.runtime_session_store import Adopted
 from hermes_cli.worker_startup import _retained_grant
 from hermes_cli.worker_execution import _reauthorize_live_claim, WorkerExecutionUnavailable
 execute = worker.execute
-def probe(frame, channel):
+def probe(frame, channel, controls_in):
     try:
-        execute(frame, channel)
+        execute(frame, channel, controls_in)
     except Adopted as call:
         cfg = json.loads(frame["policy"]["config_json"])
         assert cfg["model"]["api_key"] == "fixture-owner-route"
@@ -175,7 +176,7 @@ def probe(frame, channel):
         assert grant.execution.inspect and scope["pid"] == os.getpid()
         proof = hashlib.sha256(scope["secret"].encode()).hexdigest()
         channel.send("result", result={"final_response": proof, "session_id": scope["session_id"]})
-        assert worker.read_frame(sys.stdin.buffer) == {"type": "finish"}
+        assert worker.read_frame(controls_in) == {"type": "finish"}
         try:
             _reauthorize_live_claim(grant)
         except WorkerExecutionUnavailable as exc:
@@ -200,6 +201,8 @@ async def test_exact_preimport_executor_and_partial_reservation(installation, ka
     import hermes_constants
     from agent.managed_worker import read_frame, encode_frame
     from gateway import session_worker_reservation as reservations
+    from gateway.kanban_watchers import GatewayKanbanWatchersMixin
+    from gateway.session_managed_worker import ManagedWorker
     from hermes_cli.kanban_runtime_generation import cleanup_runtime_generation
     from tools import autonomous_resources as resources
 
@@ -238,11 +241,11 @@ async def test_exact_preimport_executor_and_partial_reservation(installation, ka
         monkeypatch.setattr(resources, '_live_snapshot', lambda contract: host.snapshot())
         # Restore the real validators: the suite-wide verdict stub never reads this snapshot.
         monkeypatch.setattr(resources, 'check_autonomous_worker', check_autonomous_worker)
-        monkeypatch.setattr('tools.process_registry.require_autonomous_boundary', require_autonomous_boundary)
+        monkeypatch.setattr('gateway.systemd_scope.require_autonomous_boundary', require_autonomous_boundary)
         def fixture_scope(command, *, unit_suffix):
             assert unit_suffix == f'kanban-{owner.task.id}-run-{owner.task.current_run_id}'
             return command, f'hermes-worker-{unit_suffix}.scope'
-        monkeypatch.setattr('tools.process_registry.autonomous_worker_scope_argv', fixture_scope)
+        monkeypatch.setattr('gateway.systemd_scope.autonomous_worker_scope_argv', fixture_scope)
         with closing(connect(board='owned')) as conn:
             child = launch_dispatch_executor(attempt, conn)
         assert select.select([child.stdout], [], [], 60)[0]
@@ -286,8 +289,16 @@ async def test_exact_preimport_executor_and_partial_reservation(installation, ka
             assert kb.get_task(conn, owner.task.id).worker_pid == attempt.submitter[0]
             with pytest.raises(AuthorityRefusal, match='kanban_attempt_consumed'):
                 reserve()
+            guard = GatewayKanbanWatchersMixin()
+            owner.runner._kanban_grant_guard = guard._kanban_grant_guard
+            owner.runner._kanban_shutdown_requested = guard._kanban_shutdown_requested
+            worker = ManagedWorker(child)
+            if case == 'activated':
+                with pytest.raises(AuthorityRefusal, match='invalid_kanban_executor'):
+                    activate_dispatch_executor(attempt, conn, process=child, worker=None)
+
             def activate():
-                activate_dispatch_executor(attempt, conn, process=child)
+                activate_dispatch_executor(attempt, conn, process=child, worker=worker)
 
             if case == 'invalid-frame':
                 child.communicate(encode_frame({'scope': scope, 'runtime_identity': hello['runtime_identity']}), timeout=10)

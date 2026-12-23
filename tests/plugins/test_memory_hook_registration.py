@@ -2,6 +2,7 @@
 
 import os
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -44,7 +45,13 @@ def _install(home, monkeypatch, *, label="first", enabled=True, isolation="in_pr
             return callback
 
         def register(ctx):
+            def observe(event):
+                assert isinstance(ctx.inventory().tools, tuple)
+                assert ctx.current_cron_execution().execution_id == "occurrence"
+                with Path(__file__).with_name("events").open("a", encoding="utf-8") as log:
+                    log.write(event.phase + ":" + event.child_session_id + ";")
             ctx.register_memory_provider(Provider())
+            ctx.register_subagent_observer(observe)
             ctx.register_hook("pre_llm_call", make_hook(LABEL))
             ctx.register_hook("pre_llm_call", make_hook("second"))
     '''))
@@ -77,6 +84,15 @@ def test_dual_kind_plugin_hooks_run_once(tmp_path, monkeypatch, order, isolation
         if host is not None:
             assert host.info["pid"] != os.getpid()
             assert imports.read_text().splitlines() == [str(host.info["pid"])]
+        from cron.execution_identity import enter_cron_execution, exit_cron_execution
+
+        token = enter_cron_execution({"id": "test"}, "occurrence", {"source": "direct"})
+        try:
+            for phase in ("start", "stop"):
+                manager.invoke_hook("subagent_" + phase, parent_session_id="p", child_session_id="c")
+        finally:
+            exit_cron_execution(token)
+        assert (tmp_path / "plugins/dual/events").read_text(encoding="utf-8-sig") == "start:c;stop:c;"
         manager.unload()
         assert _contexts(manager) == []
         assert not manager._memory_hook_registrations

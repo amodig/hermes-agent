@@ -88,7 +88,7 @@ _CONFIG = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_t
 async def test_kanban_submission_enters_single_query_approval_context(kanban_owner, monkeypatch):
     from gateway.session_contract import SessionRef
     from gateway.session_finite import execute_finite_admission, finite_turn_required, unattended_turn
-    from tools.approval_context import _is_single_query_approval_context
+    from approval.context import _is_single_query_approval_context
 
     owner = kanban_owner(_CONFIG)
     observed = []
@@ -154,8 +154,8 @@ def test_durable_kanban_admission_preserves_headless_policy_in_worker(kanban_own
     from gateway.session_kanban import run_task
     from gateway.session_managed_worker import _bootstrap, worker_turn_scope
     from gateway.session_policy import policy_for_source
-    from tools.approval import request_tool_approval
-    from tools.approval_context import _is_single_query_approval_context
+    from approval.gate import request_tool_approval
+    from approval.context import _is_single_query_approval_context
 
     owner = kanban_owner({**_CONFIG, 'approvals': {'mode': 'smart', 'single_query_mode': mode}})
     authority = owner.authority
@@ -336,3 +336,37 @@ def test_a_client_cannot_mint_the_kanban_card_marker(kanban_owner):
             await owner.close()
 
     asyncio.run(scenario())
+
+
+def test_a_kanban_worker_pushes_its_branch_but_never_main(kanban_owner):
+    """A card's turn is the dispatcher's: finite like `-q`, but no person asked for it."""
+    from approval.gate import check_all_command_guards
+    from gateway.session_authority import admission_row
+    from gateway.session_contract import SessionRef
+    from gateway.session_managed_worker import _bootstrap, worker_turn_scope
+    from gateway.session_policy import policy_for_source
+
+    owner = kanban_owner({**_CONFIG, 'approvals': {'mode': 'manual', 'single_query_mode': 'deny'}})
+    authority = owner.authority
+
+    async def scenario():
+        try:
+            sid = (await owner.issue())['session_id']
+            row = admission_row(authority.persistence.admissions.list(session_id=sid)[0])
+            policy = policy_for_source(owner.runner, authority.sessions[sid].source)
+            # A card admitted before cards were finite keeps its committed payload: the same turn.
+            pre_finite = {**row, 'payload': {k: v for k, v in row['payload'].items() if k != 'finite'}}
+            verdicts = []
+            for admitted in (row, pre_finite):
+                frame = _bootstrap(authority, SessionRef(authority.profile_id, sid), admitted, policy,
+                                   {'execution_id': 'probe'})
+                with worker_turn_scope(frame):
+                    verdicts.append({command: check_all_command_guards(command, 'local')['approved']
+                                     for command in ('git push origin feature-x', 'git push origin main',
+                                                     'gh pr merge 5')})
+            return verdicts
+        finally:
+            await owner.close()
+
+    card = {'git push origin feature-x': True, 'git push origin main': False, 'gh pr merge 5': False}
+    assert asyncio.run(scenario()) == [card, card]

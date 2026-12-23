@@ -9,27 +9,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import sys
 import shlex
-import tempfile
+import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 import pytest
 
 
 @pytest.fixture()
-def isolated_kanban_home(monkeypatch):
+def isolated_kanban_home(monkeypatch, tmp_path):
     """Spin up a fresh HERMES_HOME with a clean kanban DB."""
-    test_home = tempfile.mkdtemp(prefix="kanban_cli_passthrough_")
-    os.makedirs(os.path.join(test_home, "profiles", "default"), exist_ok=True)
-    monkeypatch.setenv("HERMES_HOME", test_home)
-    monkeypatch.setenv("HERMES_KANBAN_HOME", test_home)
-    for mod in list(sys.modules.keys()):
-        if mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants":
-            del sys.modules[mod]
-    yield test_home
+    test_home = tmp_path / ".hermes"
+    (test_home / "profiles" / "default").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(test_home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(test_home))
 
 
 def test_cli_dispatch_passes_max_in_progress_from_config(isolated_kanban_home, monkeypatch):
@@ -50,7 +43,7 @@ def test_cli_dispatch_passes_max_in_progress_from_config(isolated_kanban_home, m
         }
     }
     monkeypatch.setattr(
-        "hermes_cli.config.load_config", lambda: fake_config
+        "hermes_cli.config.load_config_readonly", lambda: fake_config
     )
 
     captured = {}
@@ -83,7 +76,7 @@ def test_cli_max_flag_overrides_config_max_spawn(isolated_kanban_home, monkeypat
     from hermes_cli import kanban_db_dispatch as kbd
 
     fake_config = {"kanban": {"max_spawn": 10}}
-    monkeypatch.setattr("hermes_cli.config.load_config", lambda: fake_config)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: fake_config)
 
     captured = {}
     monkeypatch.setattr(
@@ -116,10 +109,9 @@ def moved_review_dispatch(isolated_kanban_home, monkeypatch, tmp_path):
     from hermes_cli import kanban_db_dispatch as kbd
     from tests.hermes_cli.test_kanban_handoff import _repo, _commit
 
-    monkeypatch.setattr(
-        "hermes_cli.config.load_config",
-        lambda: {"kanban": {"max_in_progress": 1, "review_dispatch": True}},
-    )
+    config = {"kanban": {"max_in_progress": 1, "review_dispatch": True}}
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: config)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: config)
     monkeypatch.setattr(kbd, "_memory_pressure_level", lambda: "ok")
     monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: lambda name: True)
     kb.init_db()

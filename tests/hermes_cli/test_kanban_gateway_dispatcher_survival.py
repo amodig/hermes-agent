@@ -23,7 +23,7 @@ def test_two_standalone_processes_never_open_a_run(tmp_path, monkeypatch):
                DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={tmp_path}/system-bus")
     probe = """from hermes_cli import kanban_db_dispatch as d
 from hermes_cli.kanban_db_connect import connect_closing
-from tools import process_registry as pr
+from gateway import systemd_scope as pr
 import sys
 pr.autonomous_boundary_inventory = lambda: {'worker_scopes': []}
 with connect_closing() as conn:

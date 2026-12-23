@@ -85,7 +85,7 @@ class TestHandleFunctionCallIntegration:
 
     def test_exception_path_error_is_sanitized(self):
         import json
-        from model_tools import handle_function_call
+        from tools.calls import handle_function_call
         from tools.registry import registry as _registry
 
         # Force a known tool to raise with a payload containing role tags.

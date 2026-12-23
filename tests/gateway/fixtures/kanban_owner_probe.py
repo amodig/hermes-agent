@@ -91,7 +91,7 @@ def embedded_completion(root, home, owner, env, peer, tid, receipt, *, native=No
     state = ((home if peer.mode == 'unserved' else owner) / 'state.db').as_uri() + '?mode=ro'
     start = native.daemon if native else daemon
     with start(root, home, env, barrier=True, fixture='kanban_embedded_daemon.py') as (proc, desc):
-        with closing(connect(board='owned')) as board, closing(sqlite3.connect(state, uri=True)) as store:
+        with kb.pin_first_board_resolution(), closing(connect(board='owned')) as board, closing(sqlite3.connect(state, uri=True)) as store:
             def events():
                 return [(kind, json.loads(payload or '{}')) for kind, payload in board.execute(
                     'SELECT kind,payload FROM task_events WHERE task_id=? ORDER BY id', (tid,))]
@@ -126,7 +126,7 @@ def embedded_completion(root, home, owner, env, peer, tid, receipt, *, native=No
             pid = prepared['pid']
             kinds = [kind for kind, _ in events()]
             assert all(kinds.count(k) == 1 for k in ('claimed', 'owner_admitted', 'executor_prepared', 'executor_reserved'))
-            assert kinds.index('claimed') < kinds.index('owner_admitted') < kinds.index('executor_prepared')
+            assert kinds.index('claimed') < kinds.index('owner_admitted') < kinds.index('executor_prepared') < kinds.index('executor_reserved')
             assert evidence['owner_admitted']['pid'] == proc.pid
             assert reserved['pid'] == pid != active.worker_pid
             assert prepared['claim_lock'] == reserved['claim_lock'] == active.claim_lock
@@ -151,13 +151,14 @@ def embedded_completion(root, home, owner, env, peer, tid, receipt, *, native=No
                 else:
                     receipt['placement'] = 'synthetic-kernel'
                 return
+            assert kinds.index('executor_reserved') < kinds.index('worker_bound')
             assert evidence['worker_bound']['pid'] == pid
             assert evidence['worker_bound']['claim_lock'] == active.claim_lock
             assert store.execute('SELECT execution_id,owner_epoch,generation,session_id,status FROM worker_executions').fetchall() == [
                 (reserved['execution_id'], reserved['epoch'], reserved['generation'], reserved['session_id'], 'running')]
             scope_pids = list((home / 'synthetic-kernel/cgroup').rglob('hermes-worker-*.scope/cgroup.procs'))
             assert [p.read_text().strip() for p in scope_pids] == [str(pid)]
-            if peer.mode == 'owner-loss':
+            if peer.mode in ('owner-loss', 'restart'):
                 owner_loss(root, home, env, proc, desc, board, store, active, reserved, peer, receipt)
                 return
             if peer.mode in ('timeout', 'crash', 'rate_limit', 'billing'):
@@ -177,6 +178,9 @@ def embedded_completion(root, home, owner, env, peer, tid, receipt, *, native=No
             assert kb.get_task(board, tid).status == 'done'
             wait(lambda: not kb._pid_alive(active.worker_pid), 10)
             receipt.update(adopted=True, board='done', scope='synthetic-kernel', admission=outcome)
+            if peer.mode in ('custom', 'cross_profile'):
+                from tests.gateway.fixtures.kanban_recovery_probe import check_receipt
+                check_receipt(home, owner, desc, store, active, reserved, peer, receipt)
             if peer.mode == 'complete':
                 async def retry():
                     params = dict(board='owned', task_id=tid, run_id=active.current_run_id,
@@ -275,11 +279,18 @@ def owner_loss(root, home, env, proc, desc, board, store, active, reserved, peer
     wait_until(lambda: not kb._pid_alive(active.worker_pid) and not kb._pid_alive(reserved['pid']),
                timeout=45, what='orphan submitter and bound executor exit')
     peer.release.set()
+    if peer.mode == 'restart':
+        # Leave the requeued card inspectable; the old receipt must keep its frozen model.
+        config = home / 'config.yaml'
+        cfg = json.loads(config.read_text())
+        cfg['kanban']['max_spawn'] = 0
+        cfg['model']['default'] = 'changed-default'
+        config.write_text(json.dumps(cfg))
     with daemon(root, home, env, barrier=True, fixture='kanban_embedded_daemon.py') as (_, new):
         assert new['authority_epoch'] > desc['authority_epoch']
         marker = home / 'recovered-tick.json'
         wait_until(marker.exists, timeout=60, what='restarted watcher finishes the reclaim tick')
-        assert active.id in json.loads(marker.read_text()) and kb.get_task(board, active.id).status == 'blocked'
+        assert active.id in json.loads(marker.read_text())
         assert not list((home / 'synthetic-kernel/cgroup').rglob('hermes-worker-*.scope'))
         assert store.execute('SELECT admission_id,status,outcome FROM session_admissions').fetchall() == [
             (reserved['admission_id'], 'terminal', 'interrupted')]
@@ -288,6 +299,16 @@ def owner_loss(root, home, env, proc, desc, board, store, active, reserved, peer
         assert [tuple(row) for row in board.execute('SELECT id,outcome FROM task_runs WHERE task_id=?', (active.id,))] == [
             (active.current_run_id, 'crashed')]
         assert len(peer.requests) == first_requests
+        if peer.mode == 'restart':
+            from tests.gateway.fixtures.kanban_recovery_probe import check_receipt
+            from hermes_cli.kanban_db_dispatch import detect_crashed_workers
+            check_receipt(home, home, new, store, active, reserved, peer, receipt)
+            assert not detect_crashed_workers(board, board='owned')
+            task = kb.get_task(board, active.id)
+            assert (task.status, task.consecutive_failures, task.current_run_id) == ('ready', 1, None)
+            receipt.update(crash_requeued_once=True)
+            return
+        assert kb.get_task(board, active.id).status == 'blocked'
         assert kb.unblock_task(board, active.id)
         replacement = kb.claim_task(board, active.id)
         assert replacement and replacement.current_run_id != active.current_run_id
@@ -320,7 +341,7 @@ def main(*, native=None):
     os.environ.update(OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url)
     workspace = home / 'workspace'
     workspace.mkdir(exist_ok=True)
-    owner = home / 'profiles' / 'implementer' if peer.mode in ('pregrant-stop', 'unserved') else home
+    owner = home / 'profiles' / 'implementer' if peer.mode in ('pregrant-stop', 'unserved', 'cross_profile') else home
     skill = owner / 'skills' / 'owned-skill'
     skill.mkdir(parents=True)
     (skill / 'SKILL.md').write_text('---\nname: owned-skill\ndescription: Owned fixture\n---\nKANBAN_SKILL_SENTINEL\n', encoding='utf-8')
@@ -364,11 +385,14 @@ def main(*, native=None):
     if native:
         native.private_startup(root, home)
     kb.create_board('owned')  # explicit creation; connect() never creates a board (#43243)
-    with closing(connect(board='owned')) as conn:
+    if peer.mode == 'custom':
+        kb.set_current_board('owned')
+        os.environ['HERMES_KANBAN_DB'] = str(home / 'custom.sqlite')
+    with kb.pin_first_board_resolution(), closing(connect(board='owned')) as conn:
         tid = kb.create_task(conn, title='KANBAN_TASK_SENTINEL', body='Acceptance: finish owned card',
             assignee='default' if owner == home else owner.name,
             workspace_kind='dir', workspace_path=str(workspace), skills=['owned-skill'],
-            goal_mode=peer.mode == 'complete', goal_max_turns=2,
+            goal_mode=peer.mode in ('complete', 'custom', 'cross_profile', 'restart'), goal_max_turns=2,
             max_runtime_seconds=3600 if peer.mode == 'timeout' else None)
         if peer.mode == 'embedded':
             url = 'https://github.com/example/repo/pull/4242'
@@ -382,8 +406,8 @@ def main(*, native=None):
     try:
         if peer.mode == 'standalone-held':
             watch_worker_spawns(home)
-            from tools import process_registry
-            process_registry.autonomous_boundary_inventory = lambda: {'worker_scopes': []}
+            from gateway import systemd_scope
+            systemd_scope.autonomous_boundary_inventory = lambda: {'worker_scopes': []}
             with daemon(root, home, env, barrier=False), closing(connect(board='owned')) as board:
                 launched = dispatch.dispatch_once(board, board='owned', max_spawn=1)
                 assert not launched.spawned and (tid, 'kanban_executor_grant_unavailable') in launched.respawn_guarded

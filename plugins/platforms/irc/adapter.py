@@ -698,7 +698,8 @@ class IRCAdapter(BasePlatformAdapter):
 
     def _split_message(self, content: str, target: str) -> list[str]:
         """Split a long message into IRC-safe chunks (510-byte line limit minus PRIVMSG overhead)."""
-        paragraphs = [p for p in self._strip_markdown(content).split("\n") if p.strip()]
+        # Per-paragraph CR/NUL stripping, as in _standalone_send: a bare CR would end the line early.
+        paragraphs = [q for p in self._strip_markdown(content).split("\n") if (q := _strip_irc_control_chars(p)).strip()]
         return _split_lines(paragraphs, min(self.max_message_length, _privmsg_budget(target))) or [""]
 
     @staticmethod
@@ -1030,10 +1031,10 @@ class IRCAdapter(BasePlatformAdapter):
                     except Exception:
                         break  # A failed base task is finished; its worker has already unwound.
 
-    async def _extract_response_content(self, response, event, session_key, *, is_ephemeral_response):
+    async def _extract_response_content(self, response, event, session_key, *, is_ephemeral_response, cleanup=None):
         if not self.coordination:
             return await super()._extract_response_content(
-                response, event, session_key, is_ephemeral_response=is_ephemeral_response)
+                response, event, session_key, is_ephemeral_response=is_ephemeral_response, cleanup=cleanup)
         # Peer output is text, not MEDIA/file/TTS directives with host-side effects.
         return ExtractedResponse(text_content=response, images=[], media_files=[], local_files=[],
                                  force_document_attachments=False, pre_extract=response)

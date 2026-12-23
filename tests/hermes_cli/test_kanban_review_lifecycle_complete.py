@@ -79,8 +79,9 @@ def _claimed_review(
     return task_id, review
 
 
+@pytest.mark.parametrize("wake", [None, "manual", "deadline"])
 def test_synthetic_same_card_review_routes_changes_back_to_implementer(
-    conn, tmp_path: Path
+    conn, tmp_path: Path, wake
 ):
     repo = tmp_path / "synthetic-review-repo"
     repo.mkdir()
@@ -114,6 +115,24 @@ def test_synthetic_same_card_review_routes_changes_back_to_implementer(
     )
     review = kb.claim_review_task(conn, task_id, claimer="reviewer:synthetic")
     assert review is not None
+    if wake:
+        assert kb.schedule_task(
+            conn, task_id, until="2000-01-01T00:00:00Z", expected_run_id=review.current_run_id,
+        )
+        parked = kb.get_task(conn, task_id)
+        assert parked.version == review.version + 1
+        assert not kb.unblock_task(conn, task_id, expected_version=review.version)
+        if wake == "manual":
+            assert kb.unblock_task(conn, task_id, expected_version=parked.version)
+        else:
+            assert kb.recompute_ready(conn) == 1
+        resumed = kb.get_task(conn, task_id)
+        assert (resumed.status, resumed.assignee, resumed.scheduled_until) == ("review", "reviewer", None)
+        assert resumed.version == parked.version + 1
+        assert resumed.candidate_run_id == review.candidate_run_id
+        assert kb.claim_task(conn, task_id) is None
+        review = kb.claim_review_task(conn, task_id, claimer="reviewer:resumed")
+        assert review is not None
     assert kb.complete_task(
         conn,
         task_id,

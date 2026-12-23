@@ -348,7 +348,7 @@ def launch_dispatch_executor(attempt, conn, *, admission_id=None):
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_runtime import prospective_identity
     from hermes_cli.kanban_runtime_generation import cleanup_runtime_generation, prepare_runtime_generation
-    from tools.process_registry import autonomous_worker_scope_argv, require_autonomous_boundary, systemd_user_bus_env
+    from gateway.systemd_scope import autonomous_worker_scope_argv, require_autonomous_boundary, systemd_user_bus_env
 
     require_autonomous_boundary()
     context = json.loads(attempt.policy.kanban_json)
@@ -519,7 +519,7 @@ def _secret_strings(value):
             yield from _secret_strings(item)
 
 
-def activate_dispatch_executor(attempt, conn, *, process, worker=None):
+def activate_dispatch_executor(attempt, conn, *, process, worker):
     """One private release. Never recover the nonce, assignment secret or frame from a ledger."""
     from dataclasses import asdict
     import hashlib
@@ -536,7 +536,8 @@ def activate_dispatch_executor(attempt, conn, *, process, worker=None):
     from gateway.session_worker_reservation import verify_worker_identity
     from tools.autonomous_resources import check_autonomous_worker
 
-    if (getattr(process, '_kanban_dispatch', (None,))[0] is not attempt
+    if (worker is None or worker.process is not process
+            or getattr(process, '_kanban_dispatch', (None,))[0] is not attempt
             or not getattr(process, '_kanban_reserved', None)):
         raise AuthorityRefusal('invalid_kanban_executor')
     if attempt.execution_intent is None or attempt.execution_refusal is not None:
@@ -558,9 +559,8 @@ def activate_dispatch_executor(attempt, conn, *, process, worker=None):
         if policy != replace(attempt.policy, config_secret_ref=expected_ref):
             raise AuthorityRefusal('stale_kanban_admission')
         frame = _bootstrap(owner, ref, asdict(row), policy, dict(scope))
-    if worker is not None:
-        worker.secrets.extend(v for v in (frame['api_key'], scope['secret']) if isinstance(v, str) and v)
-        worker.secrets.extend(_secret_strings(attempt.secrets))
+    worker.secrets.extend(v for v in (frame['api_key'], scope['secret']) if isinstance(v, str) and v)
+    worker.secrets.extend(_secret_strings(attempt.secrets))
     validate_bootstrap(frame, pid=witness['pid'])
     if frame['scope'] != scope or frame['policy'].get('kanban_json') != attempt.policy.kanban_json:
         raise AuthorityRefusal('stale_kanban_admission')
@@ -609,12 +609,9 @@ def activate_dispatch_executor(attempt, conn, *, process, worker=None):
         fd = process.stdin.fileno()
         os.set_blocking(fd, False)
         try:
-            if worker is None:
+            with owner.runner._kanban_grant_guard():
+                if worker.stop.is_set() or owner.runner._kanban_shutdown_requested():
+                    raise AuthorityRefusal('managed_worker_stopped')
                 _write_worker_grant(fd, packet)
-            else:
-                with owner.runner._kanban_grant_guard():
-                    if worker.stop.is_set() or owner.runner._kanban_shutdown_requested():
-                        raise AuthorityRefusal('managed_worker_stopped')
-                    _write_worker_grant(fd, packet)
         finally:
             os.set_blocking(fd, True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
 import json
 import threading
 from pathlib import Path
@@ -774,3 +775,41 @@ def test_effort_is_part_of_the_claim_snapshot_fence(kanban_home):
         assert current.status == "ready"
         # The same claim against the current card is granted.
         assert kb.claim_task(conn, tid, claimer="worker", expected_task=current) is not None
+
+
+# ---------------------------------------------------------------------------
+# schedule --until (deadline-woken park)
+# ---------------------------------------------------------------------------
+
+def _kanban(argv: list[str]) -> int:
+    parser = kc.build_parser(argparse.ArgumentParser().add_subparsers(dest="_top"))
+    return kc.kanban_command(parser.parse_args(argv))
+
+
+def test_schedule_until_sets_deadline(kanban_home):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="wait", assignee="ops")
+    stamp = "2999-01-01T00:00:00+00:00"
+    assert _kanban(["schedule", tid, "vendor", "--until", stamp]) == 0
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+    expected = int(datetime.datetime.fromisoformat(stamp).timestamp())
+    assert (task.status, task.scheduled_until) == ("scheduled", expected)
+
+
+def test_refused_schedule_leaves_no_comment(kanban_home):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="finished")
+        assert kb.complete_task(conn, tid, summary="done")
+    assert _kanban(["schedule", tid, "vendor"]) != 0
+    with kbc.connect_closing() as conn:
+        assert kb.list_comments(conn, tid) == []
+
+
+def test_schedule_bogus_until_exits_nonzero(kanban_home, capsys):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="wait", assignee="ops")
+    assert _kanban(["schedule", tid, "--until", "next tuesday"]) != 0
+    assert "unparseable until" in capsys.readouterr().err
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "ready"

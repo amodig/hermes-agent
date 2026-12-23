@@ -37,6 +37,18 @@ _IDENTITY_ROOTS = (
     "cron",
     "acp_adapter",
     "tui_gateway",
+    "hermes_agent",
+    "hermes_platform",
+    "hermes_secret_port",
+    "pm",
+    "persistence",
+    "session_rules",
+    "utils",
+    "browser",
+    "speech",
+    "approval",
+    "bots",
+    "terminal_backends",
 )
 _RUNTIME_RESOURCE_ROOTS = (
     ("skills", "HERMES_BUNDLED_SKILLS"),
@@ -330,9 +342,12 @@ def _fingerprint(root: Path) -> str:
     # Source-only manifests, package docs and native build inputs are not shipped.
     # Full generation digests independently seal those bytes and dependencies.
     package_data = {
-        "hermes_cli": ("observability/schemas/*.json", "data/*.json", "local_runtime/*.json"),
+        "hermes_cli": ("observability/schemas/*.json", "data/*.json", "local_runtime/*.json",
+                       "process_supervisor.sh", "assets/**/*"),
         "gateway": ("assets/**/*",),
-        "plugins": ("**/plugin.yaml", "**/plugin.yml"),
+        "plugins": ("**/plugin.yaml", "**/plugin.yml", "config_backends/remote/vendor/**/*"),
+        "pm": ("lock.json", "artifact-mirror.json", "pyproject.toml", "uv.lock"),
+        "bots": ("desktop/launcher.sh", "desktop/wallpaper.png"),
     }
     data_files = {
         member
@@ -727,7 +742,7 @@ def _publish_granted_worker_tools(agent: Any) -> None:
         if not worker_startup_available():
             logger.warning("kanban worker grant publication skipped: capability reports unavailable")
             return
-        from tools.mcp_tool_agent import refresh_agent_mcp_tools, reprobe_tool_availability
+        from agent.tool_snapshot import refresh_agent_mcp_tools, reprobe_tool_availability
 
         reprobe_tool_availability()
         added = refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True)

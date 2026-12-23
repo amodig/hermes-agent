@@ -67,7 +67,7 @@ def _run_state_kwargs(args: argparse.Namespace, cmd: str) -> tuple[Optional[dict
     sn = getattr(args, "state_name", None)
     if (st is None) != (sn is None):
         return None, _err(f"kanban {cmd}: pass both --state-type and --state-name, or omit both", 2)
-    return ({} if st is None else {"state_type": st, "state_name": sn}), 0
+    return ({} if st is None else {"state_type": str(st), "state_name": str(sn)}), 0
 
 
 def _parse_workspace_flag(value: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -131,8 +131,7 @@ def _check_dispatcher_presence(hermes_home: Optional[Path] = None) -> tuple[bool
     if pid:
         return (False, "Gateway is running but kanban.dispatch_in_gateway=false in "
                 "config.yaml — the task will sit in 'ready' until you flip it "
-                "back on and restart the gateway, OR run the legacy "
-                "standalone daemon (`hermes kanban daemon --force`).")
+                "back on and restart the gateway.")
     return (False, "No gateway is running — the task will sit in 'ready' until you "
             "start it. Run:\n    hermes gateway start\n"
             "The gateway hosts an embedded dispatcher (tick interval 60s by "
@@ -1258,18 +1257,18 @@ def _goal_gate_error(conn, tid: str, evidence: str, handoff: str, blocked_hint: 
     applied to every terminal handoff so request-review can't bypass it. Returns the error line, or
     None to allow. The evidence is redacted again here, because the judge is a separately configured
     provider and structured redaction upstream can fall back to the raw value."""
+    from hermes_cli.goals import BLOCKED_VERDICTS, JUDGE_PHASE_GATE_HINTS
+
     evidence = str(kb.redact_review_value(evidence))
     task = kb.get_task(conn, tid)
     effective_goal = kb.get_effective_goal(conn, tid)
     verdict, rejection = _goal_mode_handoff_rejection(
         task, evidence, effective_goal=effective_goal, phase=phase
     )
-    if verdict == "blocked":
+    if verdict in BLOCKED_VERDICTS:
         return (f"kanban: goal {handoff} of {tid} rejected: judge ruled "
                 f"the goal unachievable — {rejection}. {blocked_hint}")
     if rejection is not None:
-        from hermes_cli.goals import JUDGE_PHASE_GATE_HINTS
-
         hint = JUDGE_PHASE_GATE_HINTS.get(phase) if phase else None
         suffix = f" {hint}" if hint else ""
         return (f"kanban: goal {handoff} of {tid} rejected by judge: {rejection}. "
@@ -1386,11 +1385,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
 
 
 def _commented(conn, reason: Optional[str], author, prefix: str, op):
-    """Wrap a per-task ``op`` so a ``reason`` is first recorded as a ``PREFIX: reason`` comment."""
+    """Only post the reason after a successful transition; a refused handoff must leave no comment."""
     def run(tid):
-        if reason:
+        changed = op(tid)
+        if changed and reason:
             kb.add_comment(conn, tid, author, f"{prefix}: {reason}")
-        return op(tid)
+        return changed
     return run
 
 
@@ -1444,13 +1444,21 @@ def _cmd_block(args: argparse.Namespace) -> int:
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_db_schedule import resolve_deadline
+
     reason = _joined_words(args.reason)
+    until = getattr(args, "until", None)
+    try:
+        # Validate before any write so a bad --until never half-applies a bulk park.
+        resolve_deadline(reason, until)
+    except ValueError as e:
+        return _err(f"kanban schedule: {e}")
     author = _profile_author()
     ids = _bulk_ids(args)
     suffix = f": {reason}" if reason else ""
     with kbc.connect_closing() as conn:
         op = _commented(conn, reason, author, "SCHEDULED", lambda tid: kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid)))
+            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), until=until))
         return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", lambda tid: f"cannot schedule {tid}")
 
 
@@ -1925,7 +1933,7 @@ Common subcommands:
   `attach <id> <path>`  Attach a local file; `attachments <id>` to list
   `complete <id>…`      Mark task(s) done
   `request-review <id>` Enter first-class review; `request-changes <id> <reason>` returns an active review to its implementer; `rework-review …` requeues a rejected separate-card chain
-  `block <id> [reason]` Mark blocked; `schedule <id> [reason]` parks time-delay work; `unblock <id>` to revive
+  `block <id> [reason]` Mark blocked; `schedule <id> [reason]` parks time-delay work (with --until, the dispatcher wakes it at the deadline); `unblock <id>` to revive
   `assign <id> <profile>`  Reassign
   `boards list`         Show all boards
   `assignees`           Known profiles + counts

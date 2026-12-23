@@ -199,7 +199,7 @@ def compressed(request: Request):
 ''')
     app = FastAPI()
     monkeypatch.setattr(web_server, "_dashboard_plugins_cache", None)
-    web_server_dashboard._mount_hosted_plugin_api(app, "bridge")
+    web_server_dashboard._mount_hosted_plugin_api(app, {"name": "bridge", "_dir": dashboard_dir}, "api.py")
     host = plugins_mod.get_plugin_manager()._plugin_host()
     root = "https://example.test:9443/external/api/plugins/bridge"
 

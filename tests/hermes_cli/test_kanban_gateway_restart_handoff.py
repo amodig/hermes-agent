@@ -23,7 +23,7 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_runtime_generation as generations
 from hermes_cli.kanban_runtime import process_start_time
 from tools import autonomous_resources as autonomous_mod
-from tools import process_registry as process_mod
+from gateway import systemd_scope as process_mod
 from tests.hermes_cli import kanban_conformance_fixture as MODULE
 
 #: The real host-boundary validators, captured before any fixture stubs them.
@@ -50,7 +50,7 @@ def worker_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("HERMES_BIN", raising=False)
     monkeypatch.delenv("INVOCATION_ID", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: False)
+    monkeypatch.setattr("gateway.systemd_scope._is_supervised_gateway_process", lambda: False)
     # The autonomous boundary is HOST policy: this fixture exercises the worker
     # lifecycle without a deployed autonomous slice, so the verdict is stubbed
     # explicitly here rather than read from the runner. Tests that assert a REFUSED
@@ -58,7 +58,7 @@ def worker_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # disposable transient slice (tests/_fixtures/autonomous_slice.py). The real
     # decisions live in tests/tools/test_autonomous_resources.py.
     monkeypatch.setattr(
-        "tools.process_registry.require_autonomous_boundary",
+        "gateway.systemd_scope.require_autonomous_boundary",
         lambda **_kwargs: {"aggregate": {"cgroup": "/fixture/autonomous.slice"}},
     )
     monkeypatch.setattr(
@@ -425,8 +425,8 @@ def test_managed_gateway_worker_spawn_fails_closed_without_scope(
 ):
     workspace, task = worker_setup
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway-test")
-    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: True)
-    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: False)
+    monkeypatch.setattr("gateway.systemd_scope._is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr("gateway.systemd_scope._systemd_run_user_scope_available", lambda: False)
     with pytest.raises(RuntimeError, match="restart-safe systemd scope"):
         kbd._restart_safe_worker_argv(task, ["hermes", "chat"])
 
@@ -437,9 +437,9 @@ def test_managed_gateway_scope_builder_fails_closed_if_binary_disappears(
 ):
     workspace, task = worker_setup
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway-test")
-    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: True)
-    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
-    monkeypatch.setattr("tools.process_registry._slice_inherit_supported", lambda: True)
+    monkeypatch.setattr("gateway.systemd_scope._is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr("gateway.systemd_scope._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("gateway.systemd_scope._slice_inherit_supported", lambda: True)
     monkeypatch.setattr("shutil.which", lambda _name: None)
     with pytest.raises(RuntimeError, match="restart-safe systemd scope"):
         kbd._restart_safe_worker_argv(task, ["hermes", "chat"])
@@ -507,16 +507,16 @@ def test_explicit_current_install_entrypoint_is_sealed_and_custom_wrapper_is_ref
 def test_oneshot_unit_dispatcher_scope_wraps_and_refuses_without_one(
     worker_setup, monkeypatch,
 ):
-    from tools import process_registry
+    from gateway import systemd_scope
 
     _, task = worker_setup
     command = [sys.executable, "-m", "hermes_cli.main"]
     monkeypatch.setenv("INVOCATION_ID", "oneshot-dispatch-timer")
-    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: False)
-    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: True)
-    monkeypatch.setattr(process_registry, "_slice_inherit_supported", lambda: True)
+    monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: False)
+    monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr(systemd_scope, "_slice_inherit_supported", lambda: True)
     monkeypatch.setattr(
-        process_registry, "_build_systemd_scope_argv",
+        systemd_scope, "_build_systemd_scope_argv",
         lambda cmd, unit_suffix, slice_name=None: [
             "systemd-run", "--user", "--scope",
             f"--slice={slice_name}", "--unit", f"hermes-worker-{unit_suffix}", *cmd,
@@ -529,10 +529,10 @@ def test_oneshot_unit_dispatcher_scope_wraps_and_refuses_without_one(
     # Without a scope the launch is refused, not run unmanaged inside the unit:
     # an unscoped autonomous child would escape both the native slot and the
     # worker-scope evidence the boundary check reads.
-    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: False)
-    with pytest.raises(process_registry.AutonomousResourceUnavailable):
+    monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: False)
+    with pytest.raises(systemd_scope.AutonomousResourceUnavailable):
         kbd._restart_safe_worker_argv(task, command)
-    assert process_registry.restart_safe_gateway_child_argv(
+    assert systemd_scope.restart_safe_gateway_child_argv(
         ["hermes", "cron"], unit_suffix="cron-job-1", require_restart_safe_scope=True,
     ).mode == "in_process"
 
@@ -541,17 +541,17 @@ def test_oneshot_unit_dispatcher_scope_wraps_and_refuses_without_one(
 @pytest.mark.live_system_guard_bypass  # creates a disposable transient worker slice
 def test_real_user_systemd_places_probe_in_exact_worker_scope(worker_setup, monkeypatch):
     """Native scope-builder component, not a grant or installed-executor receipt."""
-    from tools import process_registry
+    from gateway import systemd_scope
     from tests._fixtures import autonomous_slice as fixture
 
     fixture.require_user_bus()
     # A cold Hermes worker boots into this slice, so it gets the production memory
     # shape rather than the sleeper-sized default budgets.
     with fixture.disposable_boundary(high_bytes=fixture.HERMES_BOOT_HIGH_BYTES, max_bytes=fixture.HERMES_BOOT_MAX_BYTES, swap_bytes=fixture.HERMES_BOOT_SWAP_BYTES) as boundary:
-        monkeypatch.setattr(process_registry, "live_contract", boundary.contract)
+        monkeypatch.setattr(systemd_scope, "live_contract", boundary.contract)
         _, task = worker_setup
         suffix = f"kanban-{task.id}-run-{task.current_run_id}"
-        command, unit = process_registry.autonomous_worker_scope_argv(
+        command, unit = systemd_scope.autonomous_worker_scope_argv(
             [sys.executable, "-I", "-c", "from pathlib import Path; print(Path('/proc/self/cgroup').read_text())"],
             unit_suffix=suffix,
         )
@@ -595,7 +595,8 @@ def test_worker_survives_a_real_user_service_restart(tmp_path, monkeypatch):
     Neither the production slices nor the production gateway are touched: the
     fixture points the runtime's contract at its own transient units.
     """
-    from tools import autonomous_resources, process_registry
+    from tools import autonomous_resources
+    from gateway import systemd_scope
     from tests._fixtures import autonomous_slice as fixture
 
     fixture.require_user_bus()
@@ -643,18 +644,18 @@ def test_worker_survives_a_real_user_service_restart(tmp_path, monkeypatch):
             f"os.environ['HERMES_HOME'] = {str(base / 'home')!r}\n"
             f"os.environ['HOME'] = {str(base)!r}\n"
             "os.environ.setdefault('INVOCATION_ID', 'issue43-smoke')\n"
-            "from tools import autonomous_resources, process_registry\n"
+            "from tools import autonomous_resources\nfrom gateway import systemd_scope\n"
             "# This fixture's units, not the production slices: the runtime reads the\n"
             "# contract at call time, so retargeting it retargets both the checks and\n"
             "# the slice the scope is created in.\n"
             "autonomous_resources._LIVE_CONTRACT = autonomous_resources._Contract(\n"
             f"    **{boundary_contract_kwargs!r})\n"
-            "process_registry._is_supervised_gateway_process = lambda: True\n"
-            "dispatch = process_registry.restart_safe_gateway_child_argv(\n"
+            "systemd_scope._is_supervised_gateway_process = lambda: True\n"
+            "dispatch = systemd_scope.restart_safe_gateway_child_argv(\n"
             f"    [sys.executable, '-B', {str(worker_py)!r}], unit_suffix={suffix!r},\n"
             "    require_restart_safe_scope=True, outlives_parent=True)\n"
             "proc = subprocess.Popen(dispatch.argv, start_new_session=True,\n"
-            "    env=process_registry.systemd_user_bus_env(os.environ))\n"
+            "    env=systemd_scope.systemd_user_bus_env(os.environ))\n"
             "# ``systemd-run --scope`` moves the command into its scope asynchronously,\n"
             "# so read the cgroup only once it has settled, or we record the service's.\n"
             "cgroup = ''\n"
@@ -834,7 +835,7 @@ def test_occupied_native_slot_refuses_admission_and_reopens_on_release(tmp_path,
         probe.write_text(
             "import json, os, sys\n"
             "sys.path.insert(0, sys.argv[1])\n"
-            "from tools import autonomous_resources as ar, process_registry as pr\n"
+            "from tools import autonomous_resources as ar\nfrom gateway import systemd_scope as pr\n"
             "ar._LIVE_CONTRACT = ar._Contract(**%r)\n"
             "out = {}\n"
             "try:\n"
@@ -969,7 +970,7 @@ def test_losing_the_native_admission_race_is_infrastructure(monkeypatch):
     insufficient evidence of a refusal.
     """
     from hermes_cli import kanban_worker_runtime as kwr
-    from tools import process_registry as process_registry_mod
+    from gateway import systemd_scope as systemd_scope_mod
 
     scope = "hermes-worker-kanban-t_card-run-7.scope"
 
@@ -983,7 +984,7 @@ def test_losing_the_native_admission_race_is_infrastructure(monkeypatch):
         }
 
     monkeypatch.setattr(
-        process_registry_mod, "autonomous_boundary_inventory", _held_by_another,
+        systemd_scope_mod, "autonomous_boundary_inventory", _held_by_another,
     )
     with pytest.raises(autonomous_mod.AutonomousWorkerBusy):
         kwr._raise_if_launch_refused(scope, 1)
@@ -995,7 +996,7 @@ def test_losing_the_native_admission_race_is_infrastructure(monkeypatch):
         return {"worker_scopes": [f"/fixture/{scope}"], "worker_slot_occupied": False}
 
     monkeypatch.setattr(
-        process_registry_mod, "autonomous_boundary_inventory", _our_scope_is_live,
+        systemd_scope_mod, "autonomous_boundary_inventory", _our_scope_is_live,
     )
     assert kwr._raise_if_launch_refused(scope, 1) is None, (
         "a populated scope of ours means the bootstrap really failed"
@@ -1007,20 +1008,20 @@ def test_losing_the_native_admission_race_is_infrastructure(monkeypatch):
             "worker_slot_occupied": False,
         }
 
-    monkeypatch.setattr(process_registry_mod, "autonomous_boundary_inventory", _one_slot_free)
+    monkeypatch.setattr(systemd_scope_mod, "autonomous_boundary_inventory", _one_slot_free)
     assert kwr._raise_if_launch_refused(scope, 1) is None
 
     def _slot_free(**_kwargs):
         return {"worker_scopes": [], "worker_slot_occupied": False}
 
     monkeypatch.setattr(
-        process_registry_mod, "autonomous_boundary_inventory", _slot_free,
+        systemd_scope_mod, "autonomous_boundary_inventory", _slot_free,
     )
     assert kwr._raise_if_launch_refused(scope, 1) is None
 
     def _drift(**_kwargs):
         raise autonomous_mod.AutonomousResourceUnavailable("boundary drifted")
 
-    monkeypatch.setattr(process_registry_mod, "autonomous_boundary_inventory", _drift)
+    monkeypatch.setattr(systemd_scope_mod, "autonomous_boundary_inventory", _drift)
     with pytest.raises(autonomous_mod.AutonomousResourceUnavailable):
         kwr._raise_if_launch_refused(scope, 1)

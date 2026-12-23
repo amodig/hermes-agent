@@ -244,7 +244,8 @@ def inspect(root: Path, launcher: Path, home: Path, profile: str, operation: str
     sys.addaudithook(guard.audit)
     environment = _admit(root, launcher, guard)
     os.environ["HERMES_HOME"] = str(home)
-    os.environ["HERMES_PROFILE"] = profile
+    # current_profile_name() checks the dispatcher pin before HERMES_PROFILE.
+    os.environ["HERMES_PROFILE_NAME"] = os.environ["HERMES_PROFILE"] = profile
     os.environ["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
     from hermes_cli.profiles import get_profile_dir, profile_exists
     from hermes_constants import get_hermes_home
@@ -259,6 +260,8 @@ def inspect(root: Path, launcher: Path, home: Path, profile: str, operation: str
         from hermes_cli.config import load_config_readonly, FailedConfigRead
         from hermes_cli.env_loader import load_hermes_dotenv
         load_hermes_dotenv(hermes_home=home)
+        if os.environ.get("HERMES_PROFILE_NAME") != profile or os.environ.get("HERMES_PROFILE") != profile:
+            raise RuntimeError("inspection environment changed the profile binding")
         config = load_config_readonly()
         if isinstance(config, FailedConfigRead):
             raise RuntimeError("inspection config could not be read")

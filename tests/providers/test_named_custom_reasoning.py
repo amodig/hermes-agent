@@ -70,7 +70,6 @@ def test_bare_named_custom_memo_caches_the_helper_result(monkeypatch):
 
     def fake(name, config):
         calls.append(name)
-        return None
 
     with monkeypatch.context() as m:
         m.setattr("hermes_cli.runtime_provider_custom.named_custom_provider_config_path", fake)

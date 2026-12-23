@@ -628,10 +628,10 @@ class BoardProofTests(WorkerStartupFixture):
     def test_snapshot_refresh_runs_only_for_a_granted_worker(self):
         calls = []
         with mock.patch(
-            "tools.mcp_tool_agent.refresh_agent_mcp_tools",
+            "agent.tool_snapshot.refresh_agent_mcp_tools",
             side_effect=lambda *args, **kwargs: calls.append("refresh"),
         ), mock.patch(
-            "tools.mcp_tool_agent.reprobe_tool_availability",
+            "agent.tool_snapshot.reprobe_tool_availability",
             side_effect=lambda: calls.append("reprobe"),
         ):
             self.write_worker_state()
@@ -645,9 +645,9 @@ class BoardProofTests(WorkerStartupFixture):
     def test_oneshot_pipeline_prunes_before_publishing_and_pinning(self):
         """A rebuild must not restore tools a ``chat -q`` session pruned at build time."""
         from tools.registry import discover_builtin_tools
-        from tools.mcp_tool_agent import refresh_agent_mcp_tools
+        from agent.tool_snapshot import refresh_agent_mcp_tools
         from types import SimpleNamespace
-        from model_tools import get_tool_definitions
+        from tools.schemas import get_tool_definitions
 
         discover_builtin_tools()
         pinned = {}
@@ -681,7 +681,7 @@ class BoardProofTests(WorkerStartupFixture):
     def test_refresh_failure_cannot_fail_a_granted_worker(self):
         self.retain()
         with self.environment(), mock.patch(
-            "tools.mcp_tool_agent.refresh_agent_mcp_tools",
+            "agent.tool_snapshot.refresh_agent_mcp_tools",
             side_effect=RuntimeError("refresh broke"),
         ):
             runtime._publish_granted_worker_tools(object())

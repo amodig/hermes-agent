@@ -167,7 +167,7 @@ def installation(tmp_path):
     # Unchanged dependencies remain source-backed; the inspection and PM owners above are real copies.
     for path in ROOT.iterdir():
         if path.suffix == ".py" or path.name in {
-            "agent", "gateway", "plugins", "providers", "tools", "hermes_platform", "utils",
+            "agent", "gateway", "plugins", "providers", "tools", "hermes_platform", "persistence", "utils",
         }:
             (root / path.name).symlink_to(path, target_is_directory=path.is_dir())
     (root / "pyproject.toml").write_text('[project]\nname="inspection-fixture"\nversion="1.0"\n', encoding="utf-8")
@@ -483,6 +483,32 @@ inspection._config_get = changing
     result = run("config-get", key="kanban.max_in_progress", inject=injection)
     assert result.returncode == 1 and "dependency selection changed during inspection admission" in result.stderr, result.stderr
     assert result.stdout == ""
+
+
+def test_native_profile_binding_overrides_inherited_pin_and_refuses_dotenv_rebinding(installation):
+    _, home, _, _, _, run = installation
+    profile = home / "profiles/a"
+    (profile / "config.yaml").write_text('custom_prompt: "${HERMES_PROFILE_NAME}"\n', encoding="utf-8")
+    result = run("config-get", key="custom_prompt", inject="os.environ['HERMES_PROFILE_NAME'] = 'b'\n")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["result"]["value"] == "a"
+    (profile / ".env").write_text("HERMES_PROFILE=b\n", encoding="utf-8")
+    result = run("config-get", key="custom_prompt")
+    assert result.returncode == 1 and not result.stdout
+    assert "profile binding" in result.stderr
+
+
+def test_native_config_inspection_neither_repairs_dotenv_nor_falls_back_on_bad_yaml(installation):
+    _, home, _, _, _, run = installation
+    profile = home / "profiles/a"
+    (profile / ".env").write_bytes("INSPECTION_WORD=passive".encode("utf-16"))
+    result = run("config-get", key="custom_prompt")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["result"]["value"] == "a passive"
+    (profile / "config.yaml").write_text("api_key: [synthetic-private-value", encoding="utf-8")
+    result = run("config-get", key="kanban.max_in_progress")
+    assert result.returncode == 1 and not result.stdout
+    assert "synthetic-private-value" not in result.stderr
 
 
 @pytest.mark.parametrize("redaction_opt_out", [False, True])

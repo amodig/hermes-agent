@@ -1074,7 +1074,7 @@ def _wait_ready(
 
 def _release(marker: Path) -> None:
     """Create the gate marker atomically with native interruption."""
-    from tools.interrupt import run_if_not_interrupted
+    from tools.context import run_if_not_interrupted
 
     def _create() -> None:
         fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -1184,7 +1184,7 @@ def run_verification(
     images: dict[str, dict[str, Any]] = {}
 
     claim_check = _claim_check(grant)
-    from tools.interrupt import is_interrupted
+    from tools.context import is_interrupted
 
     def supervise() -> None:
         if time.monotonic() >= deadline:

@@ -527,8 +527,8 @@ def _worker_profile_scope(hermes_home: str, *, bind_home: bool = True):
     """Bind worker secrets; retain the dispatcher's passthrough policy for env building."""
     from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    from tools.environments.local import _is_routed_home
-    from tools.terminal_scope import install_profile_terminal_scope, reset_terminal_scope
+    from terminal_backends.local import _is_routed_home
+    from terminal_backends.terminal_scope import install_profile_terminal_scope, reset_terminal_scope
     from tui_gateway.launch_profile_policy import launch_secret_scope, launch_terminal_env
 
     home = Path(hermes_home)
@@ -567,7 +567,7 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
         return None
     try:
         from hermes_cli.config import load_config
-        from hermes_cli.tools_config import _get_platform_tools
+        from tools.toolsets import _get_platform_tools
 
         with _worker_profile_scope(hermes_home):
             cfg = load_config()
@@ -679,7 +679,7 @@ def _raise_if_launch_refused(scope_unit: str, returncode: Optional[int]) -> None
     stderr text is treated as proof of admission.
     """
     from tools import autonomous_resources as resources
-    from tools.process_registry import _IS_LINUX, autonomous_boundary_inventory
+    from gateway.systemd_scope import _IS_LINUX, autonomous_boundary_inventory
 
     if not _IS_LINUX:
         return
@@ -705,7 +705,7 @@ def _restart_safe_worker_argv(
     task: Task, command: list[str], *, preparation_id: Optional[str] = None,
 ) -> list[str]:
     """Wrap a managed-gateway worker in the shared restart-safe scope."""
-    from tools.process_registry import restart_safe_gateway_child_argv
+    from gateway.systemd_scope import restart_safe_gateway_child_argv
 
     suffix = _worker_scope_suffix(task, preparation_id=preparation_id)
     scoped = restart_safe_gateway_child_argv(
@@ -749,7 +749,7 @@ def _scope_activation_epoch(unit_name: str) -> Optional[int]:
     fallback. Nothing here guesses: an unreadable activation fails closed.
     """
     from hermes_platform.resolver import locate_command
-    from tools import process_registry as registry
+    from gateway import systemd_scope
 
     try:
         systemctl = locate_command("systemctl").command
@@ -762,14 +762,14 @@ def _scope_activation_epoch(unit_name: str) -> Optional[int]:
                 [*systemctl, "--user", "--timestamp=unix", "show", unit_name,
                  "--property=ActiveEnterTimestamp", "--value"],
                 capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
-                env=registry.systemd_user_bus_env(),
+                env=systemd_scope.systemd_user_bus_env(),
             )
             value = completed.stdout.strip().lstrip("@").strip()
             if value.isdigit():
                 return int(value)
         except (OSError, subprocess.SubprocessError) as exc:
             _kb()._log.debug("kanban worker scopes: activation of %s unreadable (%s)", unit_name, exc)
-    runtime_dir = registry.systemd_user_bus_env().get("XDG_RUNTIME_DIR")
+    runtime_dir = systemd_scope.systemd_user_bus_env().get("XDG_RUNTIME_DIR")
     if not runtime_dir:
         return None
     try:
@@ -1020,9 +1020,9 @@ def _reconcile_worker_scope(
             "run_ended_worker_gone", "would_reap", run_id=run_id, pid=pid, board=recorded_board,
         )
 
-    from tools import process_registry as registry
+    from gateway import systemd_scope
 
-    stopped = registry._stop_systemd_unit(unit)
+    stopped = systemd_scope._stop_systemd_unit(unit)
     slot_freed = _scope_slot_free(cgroup) if stopped else False
     event = _event(
         "run_ended_worker_gone",
@@ -1097,10 +1097,10 @@ def reconcile_orphan_worker_scopes(
     board's event trail. Nothing here reads command lines, arguments,
     credentials or browser data.
     """
-    from tools import process_registry as registry
+    from gateway import systemd_scope
 
     try:
-        inventory = registry.autonomous_boundary_inventory()
+        inventory = systemd_scope.autonomous_boundary_inventory()
     except Exception as exc:
         # Unreadable boundary is not this scan's failure: no scope is stopped on
         # evidence that could not be gathered. The launch path refuses separately
@@ -1231,8 +1231,8 @@ def _worker_launch_env(task: Task, workspace: str, board: Optional[str] = None) 
 
     from agent.secret_scope import is_multiplex_active
     from hermes_cli.kanban_worker_env import worker_client_env
-    from tools.environments.local import _is_routed_home, build_subprocess_env
-    from tools.env_passthrough import scoped_passthrough_additions
+    from terminal_backends.local import _is_routed_home, build_subprocess_env
+    from terminal_backends.env_passthrough import scoped_passthrough_additions
 
     profile_home = resolve_profile_env(profile_arg)
     routed = _is_routed_home(profile_home)

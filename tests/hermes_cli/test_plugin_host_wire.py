@@ -86,6 +86,23 @@ def test_dictionary_escapes_preserve_data_without_changing_live_value_tags():
         assert restored[1] is marker
 
 
+def test_refused_profile_rebind_answers_the_waiting_host():
+    from io import BytesIO
+    from hermes_cli.plugin_host_wire import Channel
+
+    def moved(origin):
+        raise RuntimeError("profile moved")
+
+    output = BytesIO()
+    channel = Channel(BytesIO(), output, lambda *_: pytest.fail("unscoped callback"),
+                      name="probe", context_for_origin=moved)
+    channel._serve({"id": 7, "method": "ctx"})
+    reply = json.loads(output.getvalue())
+    assert reply["id"] == 7
+    with pytest.raises(RuntimeError, match="profile moved"):
+        channel.result_of(reply)
+
+
 @pytest.mark.platforms("any")  # real child process, provider RPC, and nested parent facade calls
 def test_reserved_dictionaries_round_trip_through_host_and_parent_state(tmp_path, monkeypatch):
     from agent import image_gen_registry
