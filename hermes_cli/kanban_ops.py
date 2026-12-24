@@ -1,5 +1,5 @@
 """Dispatcher and maintenance verbs for ``hermes kanban``: ``dispatch``,
-``daemon`` (deprecated standalone loop), ``tail``/``watch`` event streaming,
+``daemon`` (deprecated maintenance loop), ``tail``/``watch`` event streaming,
 ``gc`` and ``repair``.
 """
 
@@ -11,12 +11,13 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
-from hermes_cli.kanban_output import _err, _fmt_ts, _print_json
+from hermes_cli.kanban_output import _err, _fmt_ts, _json_out, _print_json
 
 
 def _kanban_config() -> dict:
@@ -58,29 +59,8 @@ def _cmd_tail(args: argparse.Namespace) -> int:
 
 
 def _cmd_dispatch(args: argparse.Namespace) -> int:
-    # Honour kanban.default_assignee, kanban.max_in_progress,
-    # kanban.max_in_progress_per_profile and kanban.max_spawn with the same
-    # semantics as the gateway dispatch path.
-    try:
-        from hermes_cli.config import load_config
-        _cfg = load_config()
-        _kanban_cfg = _cfg.get("kanban", {}) if isinstance(_cfg, dict) else {}
-        default_assignee = (_kanban_cfg.get("default_assignee") or "").strip() or None
-        max_in_progress_per_profile = kbd._positive_int(
-            _kanban_cfg.get("max_in_progress_per_profile"), None
-        )
-        # Memory-derived default when unset — same fallback the gateway applies.
-        max_in_progress = kbd.resolve_max_in_progress(
-            kbd._positive_int(_kanban_cfg.get("max_in_progress"), None)
-        )
-        # CLI --max is the more explicit signal, so it wins over kanban.max_spawn.
-        cli_max = getattr(args, "max", None)
-        max_spawn = (
-            cli_max if cli_max is not None else kbd._positive_int(_kanban_cfg.get("max_spawn"), None)
-        )
-    except Exception:
-        default_assignee = max_in_progress_per_profile = max_in_progress = None
-        max_spawn = getattr(args, "max", None)
+    # Same kanban.* caps as the gateway ticker; CLI --max beats kanban.max_spawn.
+    caps = kbd.resolve_dispatch_caps(getattr(args, "max", None))
     board = kb._normalize_board_slug(getattr(args, "board", None))
     if board is None and not os.environ.get("HERMES_KANBAN_DB"):
         # Pin emitted recovery commands (handoff_refused[].command) to the
@@ -94,11 +74,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             conn,
             dry_run=args.dry_run,
             board=board,
-            max_spawn=max_spawn,
-            max_in_progress=max_in_progress,
             failure_limit=getattr(args, "failure_limit", kbd.DEFAULT_FAILURE_LIMIT),
-            default_assignee=default_assignee,
-            max_in_progress_per_profile=max_in_progress_per_profile,
+            **caps,
         )
     if getattr(args, "json", False):
         _print_json({
@@ -154,7 +131,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print(f"  - {tid}  ->  {who}  @ {ws or '-'}{tag}")
     if res.auto_assigned_default:
         print(
-            f"Auto-assigned to kanban.default_assignee={default_assignee!r}: "
+            f"Auto-assigned to kanban.default_assignee={caps['default_assignee']!r}: "
             f"{', '.join(res.auto_assigned_default)}"
         )
     if res.skipped_unassigned:
@@ -192,18 +169,12 @@ _DAEMON_DEPRECATED = (
     "tasks will be picked up on the next dispatcher tick\n(default: every 60 seconds). Configure "
     "via config.yaml:\n\n    kanban:\n      dispatch_in_gateway: true      # default\n      "
     "dispatch_interval_seconds: 60\n      failure_limit: 2              # consecutive non-success "
-    "attempts before auto-block\n\nRunning both the gateway AND this standalone daemon will\nrace "
-    "for claims. If you truly need the old standalone\ndaemon (no gateway available), rerun with "
-    "--force."
+    "attempts before auto-block\n\nOnly the guarded gateway can launch workers."
 )
 
 
 def _cmd_daemon(args: argparse.Namespace) -> int:
-    """Deprecated — the dispatcher now runs inside the gateway. Kept so old
-    scripts/systemd units get a clear migration message; ``--force`` (hidden
-    from --help) keeps the standalone loop for hosts that truly cannot run the
-    gateway. The default path exits 2 so nobody accidentally runs two
-    dispatchers against the same kanban.db."""
+    """Keep the legacy --force maintenance and alert loop, without executor authority."""
     if not getattr(args, "force", False):
         return _err(_DAEMON_DEPRECATED, 2)
 
@@ -221,9 +192,8 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
 
     verbose = bool(getattr(args, "verbose", False))
     print(
-        f"Kanban dispatcher running STANDALONE via --force (interval={args.interval}s, "
-        f"pid={os.getpid()}). Ctrl-C to stop. NOTE: if a gateway is also running with "
-        f"dispatch_in_gateway=true (default), you have two dispatchers racing for claims.",
+        f"Kanban maintenance loop (interval={args.interval}s, pid={os.getpid()}). "
+        "Ctrl-C to stop. Only the guarded gateway can launch workers.",
         file=sys.stderr,
     )
 
@@ -235,7 +205,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     HEALTH_WINDOW = 6  # ticks (default 30s at interval=5)
     # One limiter per alert class: a persistent guard hold must not consume the
     # slot that reports a profile/PATH failure, and vice versa.
-    health_state = {
+    health_state: dict[str, Any] = {
         "bad_ticks": 0, "guarded_ticks": 0, "guard_holds": [],
         "last_guard_warn_at": 0, "last_stuck_warn_at": 0,
     }
@@ -246,7 +216,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         try:
             with kbc.connect_closing() as conn:
                 return kbd.spawnable_lane_ids(conn)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- telemetry must fail open: any probe error reads as no pending work rather than killing the dispatch tick
             return []
 
     def _on_tick(res):
@@ -352,7 +322,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 payload = None
             pl = f" {payload}" if payload else ""
             print(
-                f"[{_fmt_ts(r['created_at'])}] {r['task_id']:10s} "
+                f"[{_fmt_ts(kb._to_epoch(r['created_at']))}] {r['task_id']:10s} "
                 f"{r['kind']:18s} (@{r['assignee'] or '-'}){pl}",
                 flush=True,
             )
@@ -466,3 +436,41 @@ def _cmd_repair(args: argparse.Namespace) -> int:
         "further) or move the file aside to start a new board."
     )
     return 1
+
+
+def _profile_author() -> str:
+    """Best-effort author name for an interactive CLI call."""
+    from hermes_cli.profiles import current_profile_name
+    return current_profile_name("user") or "user"
+
+
+def _cmd_rework_review(args: argparse.Namespace) -> int:
+    board = str(getattr(args, "board", "") or "").strip()
+    if not board:
+        return _err("kanban rework-review requires an explicit --board <slug>", 2)
+    reason = " ".join(getattr(args, "reason", ()) or ())
+    reason = str(kb.redact_review_value(reason)).strip()
+    if not reason:
+        return _err("kanban rework-review requires a non-empty --reason", 2)
+    with kbc.connect_closing() as conn:
+        try:
+            outcome = kb.rework_review_graph(
+                conn,
+                args.implementation_id,
+                getattr(args, "reviewer_id", None),
+                getattr(args, "tester_id", None),
+                expected_implementation_version=args.expected_implementation_version,
+                expected_reviewer_version=getattr(args, "expected_reviewer_version", None),
+                expected_tester_version=getattr(args, "expected_tester_version", None),
+                reason=reason,
+                author=_profile_author(),
+            )
+        except (ValueError, kb.LifecycleEvidenceError) as exc:
+            return _err(f"kanban: rework-review: {exc}")
+    if _json_out(args, outcome):
+        return 0
+    print(
+        f"Reworked {args.implementation_id} -> {outcome['status']} "
+        f"(invalidated {len(outcome['invalidated'])} dependent card(s))"
+    )
+    return 0

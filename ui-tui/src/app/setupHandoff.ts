@@ -1,6 +1,6 @@
 import type { RunExternalProcess } from '@hermes/ink'
+import type { SetupStatusResponse } from '@hermes/shared/gateway-types'
 
-import type { SetupStatusResponse } from '../gatewayTypes.js'
 import { t } from '../i18n/runtime.js'
 import type { LaunchResult } from '../lib/externalCli.js'
 
@@ -51,5 +51,5 @@ export async function runExternalSetup({ args, ctx, done, launcher, suspend }: R
   }
 
   transcript.sys(done)
-  session.newSession()
+  await session.newSession()
 }

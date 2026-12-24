@@ -45,7 +45,7 @@ def _run(tmp_path: Path, report: str, *extra: str) -> subprocess.CompletedProces
     path.write_text(report, encoding="utf-8")
     return subprocess.run(
         [sys.executable, str(SCRIPT), "--baseline", str(baseline), str(path), *extra],
-        capture_output=True,
+        check=False, capture_output=True,
         text=True,
     )
 

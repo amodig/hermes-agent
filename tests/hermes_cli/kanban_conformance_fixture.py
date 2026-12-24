@@ -38,7 +38,7 @@ def _make_runtime_fixture(root: Path) -> None:
     """Small real install: production bootstrap, dynamic imports, and resources."""
     package = root / "hermes_cli"
     package.mkdir(parents=True)
-    for name in ("kanban_runtime.py", "kanban_runtime_generation.py",
+    for name in ("kanban_runtime.py", "kanban_runtime_generation.py", "_startup_fast.py",
                  "plugin_isolation.py", "worker_startup.py",
                  # The granted execution modules ride with the startup module: the
                  # dispatcher grant retention imports the parsing helpers there.
@@ -53,7 +53,9 @@ def _make_runtime_fixture(root: Path) -> None:
         "from hermes_constants import get_hermes_home\n"
         "def load_config_readonly():\n"
         "    path = get_hermes_home() / 'config.yaml'\n"
-        "    return json.loads(path.read_text()) if path.is_file() else {}\n",
+        "    return json.loads(path.read_text()) if path.is_file() else {}\n"
+        "def cfg_get(config, section, key):\n"
+        "    return config.get(section, {}).get(key)\n",
         encoding="utf-8",
     )
     (root / "fixture_early.py").write_text("value = 1\n", encoding="utf-8")
@@ -84,7 +86,6 @@ from hermes_cli import kanban_runtime as runtime
 import fixture_early
 import third_party_early
 
-runtime.worker_bootstrap_from_env()
 runtime.worker_bootstrap_post_import(wait_for_grant=False)
 assert os.environ.get("HERMES_KANBAN_RUNTIME_GRANTED") != "1"
 runtime.worker_bootstrap_after_constructor()
@@ -130,10 +131,15 @@ def _prepare_fixture_generation(
     with patch.dict(os.environ, resources), patch.object(
         generations, "_runtime_import_roots", return_value=[root.parent / "site-packages"],
     ):
-        return prepare(
+        generation = prepare(
             runtime_identity(root), workspace=workspace, profile_home=profile_home,
             project_plugins_enabled=project_plugins_enabled,
         )
+    # Fixture controls belong to the prepared test generation, never the worker's host allowlist.
+    for key in ("HERMES_TEST_RUNTIME_RECEIPT", "HERMES_TEST_RUNTIME_RELEASE", "HERMES_TEST_SDK"):
+        if key in os.environ:
+            generation.env[key] = os.environ[key]
+    return generation
 
 
 def _wait_for_receipt(path: Path) -> dict:
@@ -161,6 +167,9 @@ class KanbanConformanceFixture(unittest.TestCase):
             clear=False,
         )
         self.env.start()
+        implementer = Path(self.home.name) / "profiles" / "implementer"
+        implementer.mkdir(parents=True)
+        (implementer / "config.yaml").write_text("{}\n", encoding="utf-8")
         self.conn = sqlite3.connect(":memory:")
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(kb.SCHEMA_SQL)
@@ -172,10 +181,10 @@ class KanbanConformanceFixture(unittest.TestCase):
         # assert a REFUSED launch override these, and the real decisions live in
         # tests/tools/test_autonomous_resources.py.
         from tools import autonomous_resources as _autonomous_resources
-        from tools import process_registry as _process_registry
+        from gateway import systemd_scope
 
         self.boundary_stub = patch.object(
-            _process_registry, "require_autonomous_boundary",
+            systemd_scope, "require_autonomous_boundary",
             lambda **_kwargs: {"aggregate": {"cgroup": "/fixture/autonomous.slice"}},
         )
         self.boundary_stub.start()

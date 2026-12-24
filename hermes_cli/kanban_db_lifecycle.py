@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_db_lazy import _kb
+from hermes_cli.kanban_db_project_link import board_project_link
 from hermes_cli.kanban_lifecycle import (
     LifecycleContractError,
     LifecycleEvidenceError,
@@ -52,93 +53,57 @@ def _ensure_lifecycle_schema(conn: sqlite3.Connection) -> None:
     if "task_links" in tables:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_links_requirement ON task_links(requirement)")
 
-def _validate_lifecycle_role_identity(
+def _validate_code_role_identity(
     conn: sqlite3.Connection,
-    contract: Optional[dict],
-    assignee: Optional[str],
-    *,
-    task_id: Optional[str] = None,
-    phase: Optional[str] = None,
+    contract: dict,
+    actor: Optional[str],
+    task_id: Optional[str],
+    phase: Optional[str],
+    review_phase: bool,
 ) -> None:
-    """Keep implementation, review, and validation identities independent."""
-    if not contract:
+    """A code card's assignee must not collide with its declared review/validation roles."""
+    if (
+        actor
+        and contract.get("review_mode") == "same_card"
+        and phase != "implementation"
+        and review_phase
+    ):
+        if actor != _kb._canonical_assignee(contract.get("reviewer")):
+            raise LifecycleContractError(
+                "same-card review assignee must match the declared reviewer"
+            )
         return
-    actor = _kb._canonical_assignee(assignee) if assignee else None
-    kind = contract.get("kind")
-    task_status = None
-    if task_id is not None:
-        task_row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        task_status = _kb._row_get(task_row, "status")
-    review_phase = task_status in {"review", "done"} or (
-        task_status == "blocked"
-        and task_id is not None
-        and _kb._resume_status_from_events(conn, task_id) == "review"
-    )
-    if kind == "code":
+    if not actor:
+        return
+    if actor == _kb._canonical_assignee(contract.get("reviewer")):
+        raise LifecycleContractError("reviewer must differ from the implementation assignee")
+    if task_id is None:
+        return
+    validation_rows = conn.execute(
+        "SELECT assignee, lifecycle_contract FROM tasks "
+        "WHERE lifecycle_contract IS NOT NULL"
+    ).fetchall()
+    for row in validation_rows:
+        child_contract = safe_decode_contract(row["lifecycle_contract"])
         if (
-            actor
-            and contract.get("review_mode") == "same_card"
-            and phase != "implementation"
-            and review_phase
+            child_contract
+            and child_contract.get("kind") == "validation"
+            and child_contract.get("candidate_task_id") == task_id
+            and actor == _kb._canonical_assignee(row["assignee"])
         ):
-            if actor != _kb._canonical_assignee(contract.get("reviewer")):
-                raise LifecycleContractError(
-                    "same-card review assignee must match the declared reviewer"
-                )
-            return
-        if not actor:
-            return
-        if actor == _kb._canonical_assignee(contract.get("reviewer")):
-            raise LifecycleContractError("reviewer must differ from the implementation assignee")
-        if task_id is None:
-            return
-        validation_rows = conn.execute(
-            "SELECT assignee, lifecycle_contract FROM tasks "
-            "WHERE lifecycle_contract IS NOT NULL"
-        ).fetchall()
-        for row in validation_rows:
-            child_contract = safe_decode_contract(row["lifecycle_contract"])
-            if (
-                child_contract
-                and child_contract.get("kind") == "validation"
-                and child_contract.get("candidate_task_id") == task_id
-                and actor == _kb._canonical_assignee(row["assignee"])
-            ):
-                raise LifecycleContractError(
-                    "validator must differ from the implementation and reviewer"
-                )
-        return
-    if kind not in {"review", "validation"}:
-        return
-
-    candidate_id = contract.get("candidate_task_id")
-    candidate = conn.execute(
-        "SELECT assignee, lifecycle_contract FROM tasks WHERE id = ?",
-        (candidate_id,),
-    ).fetchone()
-    candidate_contract = safe_decode_contract(
-        _kb._row_get(candidate, "lifecycle_contract")
-    ) if candidate is not None else None
-    if candidate is None or not candidate_contract or candidate_contract.get("kind") != "code":
-        raise LifecycleContractError("typed role card requires a classified code candidate")
-    candidate_assignee = _kb._canonical_assignee(candidate["assignee"])
-    declared_reviewer = _kb._canonical_assignee(candidate_contract.get("reviewer"))
-
-    if kind == "review":
-        if candidate_contract.get("review_mode") != "separate_card":
             raise LifecycleContractError(
-                "review cards require a separate-card code candidate"
+                "validator must differ from the implementation and reviewer"
             )
-        if not actor:
-            raise LifecycleContractError(
-                "review cards require an assignee matching the declared reviewer"
-            )
-        if actor != declared_reviewer:
-            raise LifecycleContractError(
-                "reviewer must match the implementation's declared reviewer"
-            )
-        return
 
+
+def _validate_validation_role_identity(
+    conn: sqlite3.Connection,
+    actor: Optional[str],
+    candidate_id: str,
+    candidate_assignee: Optional[str],
+    declared_reviewer: Optional[str],
+) -> None:
+    """A validation card's assignee must differ from the candidate's implementer and reviewer."""
     if not actor:
         return
     forbidden = {candidate_assignee, declared_reviewer}
@@ -167,6 +132,173 @@ def _validate_lifecycle_role_identity(
         ):
             raise LifecycleContractError("validator must differ from the reviewer")
 
+def _validate_lifecycle_role_identity(
+    conn: sqlite3.Connection,
+    contract: Optional[dict],
+    assignee: Optional[str],
+    *,
+    task_id: Optional[str] = None,
+    phase: Optional[str] = None,
+) -> None:
+    """Keep implementation, review, and validation identities independent."""
+    if not contract:
+        return
+    actor = _kb._canonical_assignee(assignee) if assignee else None
+    kind = contract.get("kind")
+    task_status = None
+    if task_id is not None:
+        task_row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        task_status = _kb._row_get(task_row, "status")
+    review_phase = task_status in {"review", "done"} or (
+        task_status in {"blocked", "scheduled"}
+        and task_id is not None
+        and _kb._resume_status_from_events(conn, task_id) == "review"
+    )
+    if kind == "code":
+        _validate_code_role_identity(
+            conn, contract, actor, task_id, phase, review_phase,
+        )
+        return
+    if kind not in {"review", "validation"}:
+        return
+
+    candidate_id = contract.get("candidate_task_id")
+    if not isinstance(candidate_id, str):
+        raise LifecycleContractError("typed role card requires a classified code candidate")
+    candidate = conn.execute(
+        "SELECT assignee, lifecycle_contract FROM tasks WHERE id = ?",
+        (candidate_id,),
+    ).fetchone()
+    candidate_contract = safe_decode_contract(
+        _kb._row_get(candidate, "lifecycle_contract")
+    ) if candidate is not None else None
+    if candidate is None or not candidate_contract or candidate_contract.get("kind") != "code":
+        raise LifecycleContractError("typed role card requires a classified code candidate")
+    candidate_assignee = _kb._canonical_assignee(candidate["assignee"])
+    declared_reviewer = _kb._canonical_assignee(candidate_contract.get("reviewer"))
+
+    if kind == "review":
+        if candidate_contract.get("review_mode") != "separate_card":
+            raise LifecycleContractError(
+                "review cards require a separate-card code candidate"
+            )
+        if not actor:
+            raise LifecycleContractError(
+                "review cards require an assignee matching the declared reviewer"
+            )
+        if actor != declared_reviewer:
+            raise LifecycleContractError(
+                "reviewer must match the implementation's declared reviewer"
+            )
+        return
+
+    _validate_validation_role_identity(
+        conn, actor, candidate_id, candidate_assignee, declared_reviewer,
+    )
+
+def _role_edge_missing(
+    conn: sqlite3.Connection,
+    candidate_id: Optional[str],
+    lifecycle: Optional[dict],
+    candidate_contract: Optional[dict],
+    parents: tuple,
+) -> bool:
+    """Whether a typed role card is missing its required candidate edge.
+
+    Review and same-card validation cards must list their candidate as a
+    parent; separate-card validation must depend on the candidate's review.
+    """
+    if not candidate_id or not lifecycle:
+        return False
+    role_kind = lifecycle["kind"]
+    candidate_is_same_card = (
+        candidate_contract is not None
+        and candidate_contract.get("kind") == "code"
+        and candidate_contract.get("review_mode") == "same_card"
+    )
+    if role_kind == "review" or (role_kind == "validation" and candidate_is_same_card):
+        return candidate_id not in parents
+    if role_kind != "validation":
+        return False
+    for parent_id in parents:
+        parent_row = conn.execute(
+            "SELECT lifecycle_contract FROM tasks WHERE id = ?", (parent_id,),
+        ).fetchone()
+        parent_contract = (
+            safe_decode_contract(parent_row["lifecycle_contract"])
+            if parent_row else None
+        )
+        if (
+            parent_contract
+            and parent_contract.get("kind") == "review"
+            and parent_contract.get("candidate_task_id") == candidate_id
+        ):
+            return False
+    return True
+
+
+def _initial_lifecycle_status(
+    conn: sqlite3.Connection,
+    parents: tuple,
+    initial_status: str,
+    triage: bool,
+    tenant: Optional[str],
+    lifecycle: Optional[dict],
+    role_missing_candidate_edge: bool,
+) -> tuple[str, Optional[str]]:
+    """Resolve the creation status, forcing typed roles onto a safe lane."""
+    from hermes_cli.kanban_db_graph import initial_task_state
+
+    task_status, resolved_tenant = initial_task_state(
+        conn, parents, initial_status, triage, tenant,
+    )
+    if task_status == "ready" and lifecycle and lifecycle.get("kind") == "review":
+        task_status = "review"
+    if role_missing_candidate_edge and task_status not in {"blocked", "triage"}:
+        task_status = "todo"
+    return task_status, resolved_tenant
+
+
+def _project_worktree_defaults(
+    project_obj: Any,
+    project_repo: Optional[str],
+    workspace_kind: Optional[str],
+    task_id: str,
+    title: str,
+    workspace_path: Optional[str],
+    branch_name: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """Project worktree: fresh dir under the repo + deterministic branch,
+    instead of the random ``wt/<id>`` worker fallback."""
+    if project_obj is None or workspace_kind != "worktree":
+        return workspace_path, branch_name
+    if project_repo and not workspace_path:
+        workspace_path = os.path.join(project_repo, ".worktrees", task_id)
+    if not branch_name:
+        branch_name = _kb._project_branch_name(project_obj, task_id, title)
+    return workspace_path, branch_name
+
+
+def _append_initial_status_events(
+    conn: sqlite3.Connection,
+    task_id: str,
+    task_status: str,
+    created_by: Optional[str],
+) -> None:
+    """Record why a freshly created card did not land on ``ready``."""
+    if task_status == "blocked":
+        _kb._append_event(
+            conn, task_id, "blocked",
+            {"reason": "initial_status", "status": "blocked", "actor": created_by or "user"},
+        )
+    elif task_status == "todo":
+        blockers = evaluate_dependencies(conn, task_id)["blockers"]
+        if blockers:
+            _kb._append_event(
+                conn, task_id, "dependency_wait",
+                {"reason": "parent_not_done", "parent": blockers[0]["parent_id"]},
+            )
+
 def create_task(
     conn: sqlite3.Connection, *, title: str, body: Optional[str] = None,
     assignee: Optional[str] = None, created_by: Optional[str] = None,
@@ -187,8 +319,9 @@ def create_task(
 
     New tasks always carry an explicit general contract when no contract is
     supplied.  Historical rows with NULL contracts are never backfilled.
+    Unless explicitly opted out, inherit the board's project from its owning profile.
     """
-    from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin
+    from hermes_cli.kanban_db_graph import inherit_creator_origin
     from hermes_cli.kanban_pr_acceptance import validate_contract
 
     completion_contract = validate_contract(completion_contract)
@@ -217,11 +350,9 @@ def create_task(
     if initial_status not in _kb.VALID_INITIAL_STATUSES:
         raise ValueError(f"initial_status must be one of {sorted(_kb.VALID_INITIAL_STATUSES)}")
     # Explicit scratch/project opt-outs must not inherit a board's repository.
+    board_project_id, project_owner = board_project_link(_kb._board_meta_for, board)
     if project_id is None and workspace_kind != "scratch":
-        try:
-            project_id = (_kb._board_meta_for(board).get("project_id") or "").strip() or None
-        except Exception:
-            pass
+        project_id = board_project_id
     if workspace_kind is None:
         workspace_kind = "scratch"
     if workspace_kind not in _kb.VALID_WORKSPACE_KINDS:
@@ -235,36 +366,13 @@ def create_task(
         raise ValueError("branch_name is only valid for worktree workspaces")
 
     project_id, project_obj, project_repo, workspace_kind = _kb._resolve_project_link(
-        conn, project_id, project_source_task_id, workspace_kind, workspace_path
+        conn, project_id, project_source_task_id, workspace_kind, workspace_path,
+        owner=project_owner if project_id and project_id == board_project_id else None,
     )
     parents = tuple(p for p in parents if p)
-    role_missing_candidate_edge = False
-    if candidate_id:
-        role_kind = normalized_lifecycle["kind"]
-        candidate_is_same_card = (
-            candidate_contract is not None
-            and candidate_contract.get("kind") == "code"
-            and candidate_contract.get("review_mode") == "same_card"
-        )
-        if role_kind == "review" or (role_kind == "validation" and candidate_is_same_card):
-            role_missing_candidate_edge = candidate_id not in parents
-        elif role_kind == "validation":
-            role_missing_candidate_edge = True
-            for parent_id in parents:
-                parent_row = conn.execute(
-                    "SELECT lifecycle_contract FROM tasks WHERE id = ?", (parent_id,),
-                ).fetchone()
-                parent_contract = (
-                    safe_decode_contract(parent_row["lifecycle_contract"])
-                    if parent_row else None
-                )
-                if (
-                    parent_contract
-                    and parent_contract.get("kind") == "review"
-                    and parent_contract.get("candidate_task_id") == candidate_id
-                ):
-                    role_missing_candidate_edge = False
-                    break
+    role_missing_candidate_edge = _role_edge_missing(
+        conn, candidate_id, normalized_lifecycle, candidate_contract, parents,
+    )
     skills_list = _kb._normalize_task_skills(skills)
 
     # Idempotency check BEFORE the write txn (no lock held); a concurrent-create
@@ -294,21 +402,14 @@ def create_task(
             # allow_nested: graph builders compose create_task under one outer
             # commit so the dispatcher never sees a half-built graph.
             with _kb.write_txn(conn, allow_nested=True):
-                task_status, tenant = initial_task_state(conn, parents, initial_status, triage, tenant)
-                if task_status == "ready" and normalized_lifecycle and normalized_lifecycle.get("kind") == "review":
-                    task_status = "review"
-                if (
-                    role_missing_candidate_edge
-                    and task_status not in {"blocked", "triage"}
-                ):
-                    task_status = "todo"
-                # Project worktree: fresh dir under the repo + deterministic
-                # branch, instead of the random ``wt/<id>`` worker fallback.
-                if project_obj is not None and workspace_kind == "worktree":
-                    if project_repo and not workspace_path:
-                        workspace_path = os.path.join(project_repo, ".worktrees", task_id)
-                    if not branch_name:
-                        branch_name = _kb._project_branch_name(project_obj, task_id, title)
+                task_status, tenant = _initial_lifecycle_status(
+                    conn, parents, initial_status, triage, tenant,
+                    normalized_lifecycle, role_missing_candidate_edge,
+                )
+                workspace_path, branch_name = _project_worktree_defaults(
+                    project_obj, project_repo, workspace_kind, task_id, title,
+                    workspace_path, branch_name,
+                )
 
                 conn.execute(
                     """
@@ -351,7 +452,7 @@ def create_task(
                         now,
                     ),
                 )
-                goal_revision_id = int(goal_revision_cur.lastrowid)
+                goal_revision_id = int(goal_revision_cur.lastrowid or 0)
                 conn.execute(
                     "UPDATE tasks SET goal_revision_id = ? WHERE id = ?",
                     (goal_revision_id, task_id),
@@ -388,6 +489,8 @@ def create_task(
                         "tenant": tenant,
                         "workspace_kind": workspace_kind,
                         "workspace_path": workspace_path,
+                        "branch_name": branch_name,
+                        "project_id": project_id,
                         "lifecycle_contract": normalized_lifecycle,
                         "skills": list(skills_list) if skills_list else None,
                         "goal_mode": bool(goal_mode) or None,
@@ -401,18 +504,7 @@ def create_task(
                 _validate_lifecycle_role_identity(
                     conn, normalized_lifecycle, assignee, task_id=task_id,
                 )
-                if task_status == "blocked":
-                    _kb._append_event(
-                        conn, task_id, "blocked",
-                        {"reason": "initial_status", "status": "blocked", "actor": created_by or "user"},
-                    )
-                elif task_status == "todo":
-                    blockers = evaluate_dependencies(conn, task_id)["blockers"]
-                    if blockers:
-                        _kb._append_event(
-                            conn, task_id, "dependency_wait",
-                            {"reason": "parent_not_done", "parent": blockers[0]["parent_id"]},
-                        )
+                _append_initial_status_events(conn, task_id, task_status, created_by)
                 inherit_creator_origin(conn, task_id, creator_task_id, created_at=now)
                 # ACK-edge: the originating channel hears a child BLOCK, not just the fan-in.
                 _kb._inherit_notify_subs(conn, task_id, parents, created_at=now)
@@ -594,9 +686,9 @@ def link_tasks(
         _kb._terminate_reclaimed_worker(pid, claim_lock, started_at=started_at)
     return gated
 
-def recompute_ready(conn: sqlite3.Connection, failure_limit: int = None) -> int:
-    """Promote ``todo``/``blocked`` tasks whose parents are all done/archived;
-    returns the count. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
+def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
+    """Wake due parks, then promote ``todo``/``blocked`` tasks with satisfied
+    lifecycle dependencies. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
 
     ``blocked`` is skipped when sticky (explicit ``kanban_block``) or when
     ``consecutive_failures`` reached the limit (else the breaker could never
@@ -608,8 +700,8 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int = None) -> int:
     """
     if failure_limit is None:
         failure_limit = _kb.DEFAULT_FAILURE_LIMIT
-    promoted = 0
     with _kb.write_txn(conn):
+        promoted = _kb.wake_due_scheduled(conn, int(time.time()))
         todo_rows = conn.execute(
             "SELECT id, status, consecutive_failures, max_retries "
             "FROM tasks WHERE status IN ('todo', 'blocked')"
@@ -737,56 +829,51 @@ def unblock_task(
             if any(_kb._row_get(row, field) for field in
                    ("claim_lock", "current_run_id", "worker_pid")):
                 return False
-        resume_status = (
-            _kb._resume_status_from_events(conn, task_id)
-            if _kb._task_status(conn, task_id) == "blocked"
-            else "ready"
-        )
-        _kb._reclaim_dangling_run(
-            conn, task_id, statuses=("blocked", "scheduled"), now=now,
-            note="invariant recovery on unblock",
-        )
-        # Re-gate on parent completion before restoring the source phase.
-        landing_status = _landing_status_after_parents(conn, task_id)
-        new_status = (
-            "review"
-            if landing_status == "ready" and resume_status == "review"
-            else landing_status
-        )
-        # ``block_kind``/``block_recurrences`` deliberately survive the unblock:
-        # resetting them is the amnesia that let cron-unblock <-> re-block loop
-        # unbounded; only complete_task clears them. ``consecutive_failures``
-        # (the dispatcher's spawn/crash counter) IS reset — a deliberate unblock
-        # is a fresh start for the retry budget.
-        statement = (
-            "UPDATE tasks SET status = ?, current_run_id = NULL, "
-            "consecutive_failures = 0, last_failure_error = NULL, version = version + 1"
-        )
-        params: list[Any] = [new_status]
-        statement += " WHERE id = ? AND status IN ('blocked', 'scheduled')"
-        params.append(task_id)
-        if expected_version is not None:
-            statement += " AND version = ?"
-            params.append(expected_version)
-        cur = conn.execute(statement, params)
-        if cur.rowcount != 1:
+        if not _unblock_park(conn, task_id, now=now, expected_version=expected_version):
             return False
-        _kb._append_event(
-            conn, task_id, "unblocked",
-            (
-                {"status": new_status, "resume_status": resume_status}
-                if new_status != "ready" or resume_status != "ready"
-                else None
-            ),
-        )
-        if expected_version is not None and (reason or "").strip():
+        reason_note = (reason or "").strip()
+        if expected_version is not None and reason_note:
             # Nested transaction (allow_nested) so the comment lands with the
             # transition it justifies, never before it.
             _kb.add_comment(
                 conn, task_id, author or os.environ.get("HERMES_PROFILE") or "orchestrator",
-                f"UNBLOCK: {reason.strip()}",
+                f"UNBLOCK: {reason_note}",
             )
         return True
+
+
+def _unblock_park(
+    conn: sqlite3.Connection, task_id: str, *, now: int,
+    expected_version: Optional[int] = None, deadline: Optional[int] = None,
+) -> bool:
+    """Restore the parked lane under the manual unblock or scheduler write lock."""
+    resume_status = _kb._resume_status_from_events(conn, task_id)
+    _kb._reclaim_dangling_run(
+        conn, task_id, statuses=("blocked", "scheduled"), now=now,
+        note="invariant recovery on unblock",
+    )
+    landing = _landing_status_after_parents(conn, task_id)
+    new_status = resume_status if landing == "ready" else landing
+    # Reset the retry budget, not the block recurrence guard. Only completion
+    # ends a cycle of repeatedly unblocking the same problem.
+    statement = (
+        "UPDATE tasks SET status = ?, current_run_id = NULL, scheduled_until = NULL, "
+        "consecutive_failures = 0, last_failure_error = NULL, version = version + 1 "
+        "WHERE id = ? AND status IN ('blocked', 'scheduled')"
+    )
+    params: list[Any] = [new_status, task_id]
+    if expected_version is not None:
+        statement += " AND version = ?"
+        params.append(expected_version)
+    if conn.execute(statement, params).rowcount != 1:
+        return False
+    payload = {}
+    if new_status != "ready" or resume_status != "ready":
+        payload.update(status=new_status, resume_status=resume_status)
+    if deadline is not None:
+        payload.update(reason="scheduled deadline elapsed", status=new_status, deadline=deadline)
+    _kb._append_event(conn, task_id, "unblocked", payload or None)
+    return True
 
 
 def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -835,7 +922,7 @@ def invalidate_descendants_for_parent_reopen(
     child_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Retract descendant evidence after an ancestor or dependency changes.
-    Blocked descendants retain their block; other affected tasks return to todo.
+    Blocked and scheduled descendants retain their gate; other affected tasks return to todo.
     Every surface that reopens a done task (dashboard PATCH/drag) routes here.
     A changed dependency restricts the traversal to ``child_id`` and its
     descendants, retracting that branch without touching the parent's other children.
@@ -894,9 +981,9 @@ def invalidate_descendants_for_parent_reopen(
             )
         for row in rows:
             previous_status = row["status"]
-            if previous_status not in {"ready", "review", "running", "done", "blocked"}:
+            if previous_status not in {"ready", "review", "running", "done", "blocked", "scheduled"}:
                 continue
-            new_status = "blocked" if previous_status == "blocked" else "todo"
+            new_status = previous_status if previous_status in {"blocked", "scheduled"} else "todo"
             contract = safe_decode_contract(row["lifecycle_contract"])
             same_card = bool(
                 contract and contract.get("kind") == "code"
@@ -913,7 +1000,7 @@ def invalidate_descendants_for_parent_reopen(
             run_id = None
             if previous_status == "review":
                 resume_status = "review"
-            elif previous_status == "blocked":
+            elif previous_status in {"blocked", "scheduled"}:
                 resume_status = _kb._resume_status_from_events(conn, row["id"])
             elif previous_status == "running":
                 resume_status = _kb._retry_status_for_run(conn, row["id"], row["current_run_id"])
@@ -965,6 +1052,80 @@ def invalidate_descendants_for_parent_reopen(
         for pid, claim_lock, started_at in terminations:
             _kb._terminate_reclaimed_worker(pid, claim_lock, started_at=started_at)
     return {"invalidated": invalidated, "terminations": terminations}
+
+def _absorb_validation_candidates(
+    edges: Any,
+    contracts: dict[str, Optional[dict]],
+    candidate_ids: set[str],
+    requested_candidate_ids: set[str],
+) -> None:
+    """Grow the candidate closure through ``validation_passed`` edges until stable."""
+    while True:
+        connected_candidates: set[str] = set()
+        for edge in edges:
+            parent = contracts.get(str(edge["parent_id"]))
+            child = contracts.get(str(edge["child_id"]))
+            if (
+                parent is None
+                or child is None
+                or parent.get("kind") != "validation"
+                or child.get("kind") != "code"
+                or edge["requirement"] != "validation_passed"
+            ):
+                continue
+            parent_candidate_id = str(parent.get("candidate_task_id") or "")
+            child_candidate_id = str(edge["child_id"])
+            if (
+                parent_candidate_id in candidate_ids
+                and child_candidate_id in requested_candidate_ids
+            ):
+                connected_candidates.add(child_candidate_id)
+            elif (
+                child_candidate_id in candidate_ids
+                and parent_candidate_id in requested_candidate_ids
+                and (contracts.get(parent_candidate_id) or {}).get("kind") == "code"
+            ):
+                connected_candidates.add(parent_candidate_id)
+        new_candidates = connected_candidates - candidate_ids
+        if not new_candidates:
+            return
+        candidate_ids.update(new_candidates)
+
+
+def _connected_role_boundaries(
+    conn: sqlite3.Connection,
+    edges: Any,
+    contracts: dict[str, Optional[dict]],
+    graph: set[str],
+    requested_boundaries: set[str],
+    requested_candidate_ids: set[str],
+    candidate_ids: set[str],
+) -> tuple[set[str], set[str]]:
+    """Boundary nodes still required by the typed workflow around ``graph``."""
+    connected_boundaries: set[str] = set()
+    connected_role_candidates: set[str] = set()
+    for edge in edges:
+        parent_id, child_id = str(edge["parent_id"]), str(edge["child_id"])
+        if parent_id in graph:
+            boundary_id = child_id
+        elif child_id in graph:
+            boundary_id = parent_id
+        else:
+            continue
+        if not is_required_lifecycle_edge(conn, parent_id, child_id):
+            continue
+        if boundary_id in requested_boundaries:
+            connected_boundaries.add(boundary_id)
+            continue
+        boundary = contracts.get(boundary_id) or {}
+        role_candidate_id = str(boundary.get("candidate_task_id") or "")
+        if (
+            boundary.get("kind") in {"review", "validation"}
+            and role_candidate_id in requested_candidate_ids
+            and role_candidate_id not in candidate_ids
+        ):
+            connected_role_candidates.add(role_candidate_id)
+    return connected_boundaries, connected_role_candidates
 
 def _lifecycle_graph_ids(
     conn: sqlite3.Connection,
@@ -1019,40 +1180,12 @@ def _lifecycle_graph_ids(
     candidate_ids = {candidate_id}
     boundary_ids: set[str] = set()
     while True:
-        while True:
-            connected_candidates: set[str] = set()
-            for edge in edges:
-                parent = contracts.get(str(edge["parent_id"]))
-                child = contracts.get(str(edge["child_id"]))
-                if (
-                    parent is None
-                    or child is None
-                    or parent.get("kind") != "validation"
-                    or child.get("kind") != "code"
-                    or edge["requirement"] != "validation_passed"
-                ):
-                    continue
-                parent_candidate_id = str(parent.get("candidate_task_id") or "")
-                child_candidate_id = str(edge["child_id"])
-                if (
-                    parent_candidate_id in candidate_ids
-                    and child_candidate_id in requested_candidate_ids
-                ):
-                    connected_candidates.add(child_candidate_id)
-                elif (
-                    child_candidate_id in candidate_ids
-                    and parent_candidate_id in requested_candidate_ids
-                    and contracts.get(parent_candidate_id, {}).get("kind") == "code"
-                ):
-                    connected_candidates.add(parent_candidate_id)
-            new_candidates = connected_candidates - candidate_ids
-            if not new_candidates:
-                break
-            candidate_ids.update(new_candidates)
-
+        _absorb_validation_candidates(
+            edges, contracts, candidate_ids, requested_candidate_ids,
+        )
         graph: set[str] = set(boundary_ids)
         for candidate_id in candidate_ids:
-            if contracts.get(candidate_id, {}).get("kind") != "code":
+            if (contracts.get(candidate_id) or {}).get("kind") != "code":
                 continue
             graph.add(candidate_id)
             graph.update(
@@ -1064,29 +1197,10 @@ def _lifecycle_graph_ids(
             )
 
         requested_boundaries = requested_ids - graph
-        connected_boundaries: set[str] = set()
-        connected_role_candidates: set[str] = set()
-        for edge in edges:
-            parent_id, child_id = str(edge["parent_id"]), str(edge["child_id"])
-            if parent_id in graph:
-                boundary_id = child_id
-            elif child_id in graph:
-                boundary_id = parent_id
-            else:
-                continue
-            if not is_required_lifecycle_edge(conn, parent_id, child_id):
-                continue
-            if boundary_id in requested_boundaries:
-                connected_boundaries.add(boundary_id)
-                continue
-            boundary = contracts.get(boundary_id) or {}
-            role_candidate_id = str(boundary.get("candidate_task_id") or "")
-            if (
-                boundary.get("kind") in {"review", "validation"}
-                and role_candidate_id in requested_candidate_ids
-                and role_candidate_id not in candidate_ids
-            ):
-                connected_role_candidates.add(role_candidate_id)
+        connected_boundaries, connected_role_candidates = _connected_role_boundaries(
+            conn, edges, contracts, graph, requested_boundaries,
+            requested_candidate_ids, candidate_ids,
+        )
         if not connected_boundaries and not connected_role_candidates:
             break
         boundary_ids.update(connected_boundaries)
@@ -1314,12 +1428,14 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
             "acceptance gates are unchanged."
         )
         lines.append("")
-    _kb._ctx_attachments(lines, _kb.list_attachments(conn, task_id))
-    _kb._ctx_prior_attempts(lines, conn, task_id, now)
-    _kb._ctx_header(lines, task, effective_goal=effective_goal)
-    _kb._ctx_parent_results(lines, conn, task_id, now)
-    _kb._ctx_role_history(lines, conn, task, now)
-    _kb._ctx_comments(lines, _kb.list_comments(conn, task_id), now)
+    from hermes_cli import kanban_db_context as context
+
+    context._ctx_attachments(lines, _kb.list_attachments(conn, task_id))
+    context._ctx_prior_attempts(lines, conn, task_id, now)
+    context._ctx_header(lines, task, effective_goal=effective_goal)
+    context._ctx_parent_results(lines, conn, task_id, now)
+    context._ctx_role_history(lines, conn, task, now)
+    context._ctx_comments(lines, _kb.list_comments(conn, task_id), now)
     return "\n".join(lines).rstrip() + "\n"
 from hermes_cli.kanban_db_lifecycle_claims import (
     _CLAIM_EXECUTION_FIELDS,

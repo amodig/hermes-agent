@@ -16,6 +16,12 @@ from contextlib import closing
 import pytest
 
 
+@pytest.fixture
+def fake_executor_dispatch(monkeypatch):
+    """Test the accounting of an explicitly supplied callback, not an execution grant."""
+    monkeypatch.setattr("hermes_cli.kanban_worker_preflight.require_guarded_executor", lambda: None)
+
+
 @pytest.fixture()
 def isolated_kanban_home_with_profiles(tmp_path, monkeypatch):
     """Fresh shared root; no native scopes or worker payloads."""
@@ -29,14 +35,28 @@ def isolated_kanban_home_with_profiles(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     from hermes_cli import kanban_db
     from hermes_cli import kanban_db_dispatch
-
-    monkeypatch.setattr(kanban_db_dispatch, "_memory_pressure_level", lambda: "ok")
+    monkeypatch.setattr(kanban_db_dispatch, "_system_memory_sample", dict)
     monkeypatch.setattr(kanban_db_dispatch, "reconcile_orphan_worker_scopes", lambda *a, **k: [])
     return kanban_db
 
 
 def _fake_spawn(*args, **kwargs):
     return 12345
+
+
+def test_executor_hold_never_claims_or_uses_an_alternate_launcher(isolated_kanban_home_with_profiles):
+    kb = isolated_kanban_home_with_profiles
+    from hermes_cli import kanban_db_connect as kbc, kanban_db_dispatch as dispatch
+
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="No executor proof", assignee="alpha")
+        for launcher in (None, _fake_spawn):
+            result = dispatch.dispatch_once(conn, spawn_fn=launcher)
+            assert result.respawn_guarded == [(task_id, "kanban_executor_grant_unavailable")]
+            assert not result.spawned
+        task = kb.get_task(conn, task_id)
+        assert task.status == "ready" and task.claim_lock is None
+        assert not conn.execute("SELECT 1 FROM task_runs WHERE task_id=?", (task_id,)).fetchone()
 
 
 
@@ -68,7 +88,7 @@ def test_cap_2_balances_two_profiles(isolated_kanban_home_with_profiles):
 
 
 
-def test_capped_tasks_dispatched_on_subsequent_tick(isolated_kanban_home_with_profiles):
+def test_capped_tasks_dispatched_on_subsequent_tick(fake_executor_dispatch, isolated_kanban_home_with_profiles):
     """A task deferred this tick because its profile was at cap should be
     eligible for dispatch on the next tick (after running tasks complete).
     This verifies the cap is per-tick state, not a permanent block."""
@@ -77,7 +97,7 @@ def test_capped_tasks_dispatched_on_subsequent_tick(isolated_kanban_home_with_pr
     from hermes_cli import kanban_db_dispatch as kbd
     with kbc.connect_closing() as conn:
         kb.create_board(slug="default", name="Test")
-        ids = [kb.create_task(conn, title=f"a{i}", assignee="alpha") for i in range(3)]
+        [kb.create_task(conn, title=f"a{i}", assignee="alpha") for i in range(3)]
 
     # First tick: cap=1, only 1 alpha dispatched
     with kbc.connect_closing() as conn:
@@ -116,6 +136,7 @@ def test_capped_tasks_dispatched_on_subsequent_tick(isolated_kanban_home_with_pr
     "database_missing", "dangling_alias", "hardlink_alias",
 ])
 def test_shared_root_profile_admission_and_release(
+    fake_executor_dispatch,
     isolated_kanban_home_with_profiles, monkeypatch, failure,
 ):
     """Pins/aliases cannot hide or multiply another live board's worker."""
@@ -234,6 +255,7 @@ def test_shared_root_profile_admission_and_release(
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("backing", ["file", "db-symlink", "dir-symlink"])
 def test_legacy_archive_requires_restoration_before_admission(
+    fake_executor_dispatch,
     isolated_kanban_home_with_profiles, monkeypatch, caplog, backing,
 ):
     kb = isolated_kanban_home_with_profiles
@@ -292,43 +314,46 @@ def test_legacy_archive_requires_restoration_before_admission(
 
 
 def _competing_dispatch(home, board, hold_preparation, prepared, release, output):
-    """A real dispatcher process with only the native launch replaced."""
+    """A competing process cannot enter the tick before the winning claim."""
     os.environ["HERMES_HOME"] = home
     os.environ["HERMES_KANBAN_HOME"] = home
     os.environ.pop("HERMES_KANBAN_DB", None)
     from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_db_dispatch as kbd
-    from hermes_cli.kanban_runtime import prospective_identity
 
     grants = []
 
-    def prepare(task, workspace, **kwargs):
+    check_guard = kbd.check_respawn_guard
+
+    def prepare(*args, **kwargs):
         if hold_preparation:
             prepared.set()
             assert release.wait(30), "parent did not release worker preparation"
-        identity = prospective_identity()
-        return kbd.WorkerLaunch(
-            pid=identity.pid, runtime_identity=identity.as_dict(), preparation_id="test-admission",
-            grant=lambda *args: grants.append(task.id), cancel=lambda: None,
-        )
+        return check_guard(*args, **kwargs)
+
+    def observe_claim(task, workspace, board=None):
+        assert task.current_run_id and task.claim_lock
+        grants.append(task.id)
+        return os.getpid()
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(kbd, "_memory_pressure_level", lambda: "ok")
         patch.setattr(kbd, "_require_autonomous_worker_capacity", lambda: None)
         patch.setattr(kbd, "reconcile_orphan_worker_scopes", lambda *a, **k: [])
-        patch.setattr(kbd, "_default_spawn", prepare)
+        patch.setattr("hermes_cli.kanban_worker_preflight.require_guarded_executor", lambda: None)
+        patch.setattr(kbd, "check_respawn_guard", prepare)
         with kbc.connect_closing(board=board) as conn:
             result = kbd.dispatch_once(
-                conn, board=board, max_in_progress=2, max_in_progress_per_profile=1,
+                conn, spawn_fn=observe_claim, board=board, max_in_progress=2, max_in_progress_per_profile=1,
                 reconcile_orphans=False,
             )
         output.put((board, result.skipped_locked, result.spawned, grants))
 
 
-def test_cross_process_gate_covers_preparation_until_claim_and_grant(
+def test_cross_process_gate_covers_ready_check_until_claim(
     isolated_kanban_home_with_profiles,
 ):
-    """A different board cannot grant alpha while A prepares its unclaimed task."""
+    """Another board or manual claimant cannot consume the slot while A admits the card."""
     kb = isolated_kanban_home_with_profiles
     from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_db_dispatch as kbd

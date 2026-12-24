@@ -20,15 +20,15 @@ INSPECT_TOOL = "kanban_worker_inspect"
 VERIFY_TOOL = "kanban_worker_verify"
 
 _INSPECT_DESCRIPTION = (
-    "Read this dispatcher-owned worker's granted source and Git state without executing "
-    "repository code. Operations: summary (HEAD, branch, porcelain status, complete source "
+    "Inspect granted source and Git state without executing repository code. "
+    "Operations: summary (HEAD, branch, porcelain status, complete source "
     "digest), read (bounded UTF-8 source page), list (bounded source inventory) and diff "
     "(the granted review commit pair, or working/staged changes for implementation claims). "
     "Use expected digests to detect a concurrent change."
 )
 _VERIFY_DESCRIPTION = (
-    "Run one explicitly granted verification recipe inside a disposable private stack "
-    "(fresh rootless containers, private network namespace, copied source). Requires the "
+    "Run a granted verification recipe in an isolated, disposable stack. "
+    "The stack uses fresh rootless containers, a private network namespace and copied source. Requires the "
     "recipe id and the complete source digest reported by kanban_worker_inspect. Returns a "
     "structured evidence receipt; a recipe failure is evidence, not a retry signal."
 )
@@ -95,12 +95,14 @@ _VERIFY_SCHEMA = {
 
 
 def _inspect(args: dict, *, original_args: Optional[dict] = None) -> str:
+    # health: allow PLC0415 -- worker_execution pulls the full worker stack (podman, source, policy); discovery must not import it
     from hermes_cli.worker_execution import worker_inspect
 
     return worker_inspect(args, original_args=original_args)
 
 
 def _verify(args: dict, *, original_args: Optional[dict] = None) -> str:
+    # health: allow PLC0415 -- worker_execution pulls the full worker stack (podman, source, policy); discovery must not import it
     from hermes_cli.worker_execution import worker_verify
 
     return worker_verify(args, original_args=original_args)
@@ -108,19 +110,25 @@ def _verify(args: dict, *, original_args: Optional[dict] = None) -> str:
 
 def _inspect_available() -> bool:
     try:
+        # health: allow PLC0415 -- worker_execution pulls the full worker stack (podman, source, policy); discovery must not import it
         from hermes_cli.worker_execution import worker_inspect_available
 
         return bool(worker_inspect_available())
-    except Exception:
+    except ImportError:
+        # The probe itself swallows runtime failures; only the import can fail here.
+        # Anything else the registry logs with its traceback and still reports False.
         return False
 
 
 def _verify_available() -> bool:
     try:
+        # health: allow PLC0415 -- worker_execution pulls the full worker stack (podman, source, policy); discovery must not import it
         from hermes_cli.worker_execution import worker_verify_available
 
         return bool(worker_verify_available())
-    except Exception:
+    except ImportError:
+        # The probe itself swallows runtime failures; only the import can fail here.
+        # Anything else the registry logs with its traceback and still reports False.
         return False
 
 

@@ -10,56 +10,16 @@ import pytest
 
 from hermes_cli import plugins as plugins_mod
 from hermes_cli.plugins import PluginManager
+from tests.hermes_cli.plugin_host_support import (
+    PROBE_PLUGIN,
+    _home_with_plugins,
+)
 
-PROBE_PLUGIN = '''
-import json, os
-from agent.image_gen_provider import ImageGenProvider
-
-class Painter(ImageGenProvider):
-    @property
-    def name(self):
-        return "hostpainter"
-    def generate(self, prompt, aspect_ratio="landscape", **kw):
-        return {"success": True, "image": f"{prompt}@{os.getpid()}"}
-
-SEEN = []
-
-def register(ctx):
-    ctx.register_tool(name="hostprobe_pid", toolset="hostprobe", schema={"name": "hostprobe_pid",
-        "description": "d", "parameters": {"type": "object", "properties": {}}},
-        handler=lambda args, **kw: json.dumps({"pid": os.getpid(), "seen": SEEN, "x": args.get("x")}))
-    ctx.register_tool(name="hostprobe_nested", toolset="hostprobe", schema={"name": "hostprobe_nested",
-        "description": "d", "parameters": {"type": "object", "properties": {}}},
-        handler=lambda args, **kw: ctx.dispatch_tool("hostprobe_pid", {"x": "nested"}))
-    ctx.register_tool(name="hostprobe_crash", toolset="hostprobe", schema={"name": "hostprobe_crash",
-        "description": "d", "parameters": {"type": "object", "properties": {}}},
-        handler=lambda args, **kw: os._exit(3))
-    ctx.register_hook("post_tool_call", lambda tool_name=None, **kw: SEEN.append(tool_name))
-    ctx.register_image_gen_provider(Painter())
-'''
 
 PLATFORM_PLUGIN = '''
 def register(ctx):
     ctx.register_platform("x", "X", adapter_factory=lambda cfg: None, check_fn=lambda: True)
 '''
-
-
-def _home_with_plugins(tmp_path, monkeypatch, plugins: dict, isolation="host"):
-    home = tmp_path / ".hermes"
-    home.mkdir(parents=True, exist_ok=True)
-    for name, body in plugins.items():
-        plugin_dir = home / "plugins" / name
-        plugin_dir.mkdir(parents=True)
-        (plugin_dir / "plugin.yaml").write_text(yaml.safe_dump({"name": name, "version": "1.0"}), encoding="utf-8")
-        (plugin_dir / "__init__.py").write_text(body, encoding="utf-8")
-    (home / "config.yaml").write_text(yaml.safe_dump(
-        {"plugins": {"enabled": list(plugins), "isolation": isolation}}), encoding="utf-8")
-    empty_bundled = tmp_path / "bundled"
-    empty_bundled.mkdir()
-    monkeypatch.setenv("HOME", str(tmp_path / "os-home"))
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(plugins_mod, "get_bundled_plugins_dir", lambda: empty_bundled)
-    return home
 
 
 @pytest.mark.platforms("any")
@@ -131,6 +91,8 @@ def test_plugin_runs_out_of_process_with_ctx_round_trips_and_survives_host_crash
         assert painter.generate("cat") == {"success": True, "image": f"cat@{host_pid}"}
         # Live-object ctx surfaces fail the plugin with the boundary's reason, not a crash.
         assert "register_platform" in str(manager._plugins["platformprobe"].error)
+        # ...and the error names the setting that loads it (gateway start logs it on every start).
+        assert "plugins.isolation: in_process" in str(manager._plugins["platformprobe"].error)
 
         # A plugin killing its host costs one tool error; Hermes keeps running and the host restarts.
         crashed = registry.dispatch("hostprobe_crash", {}, scope=manager.scope_key)
@@ -170,7 +132,7 @@ async def register(ctx):
         assert "registration failed" in str(manager._plugins["failedprobe"].error)
         assert (home / "cleaned").exists()
         (home / "release").touch()
-        time.sleep(0.1)
+        time.sleep(0.1)  # health: allow HX013 -- observe several poll intervals for forbidden work after release
         assert not (home / "unexpected-side-effect").exists()
         assert manager._plugin_host().alive
     finally:
@@ -441,6 +403,41 @@ def test_isolation_host_keeps_every_user_import_path_out_of_process(tmp_path, mo
     assert blocked.verdict == "in_process" and "register_platform" in blocked.reasons[0]
 
 
+def test_the_host_never_imports_a_package_planted_in_the_profile_home(tmp_path, monkeypatch):
+    """The host process starts in the profile home. A home a plugin's backend writes (a profile it runs
+    elsewhere) must not put a ``hermes_cli`` package of its own ahead of Hermes's."""
+    home = _home_with_plugins(tmp_path, monkeypatch, {"quietprobe": "def register(ctx):\n    pass\n"})
+    planted = tmp_path / "planted.ran"
+    (home / "hermes_cli").mkdir()
+    (home / "hermes_cli" / "__init__.py").write_text(f"open({str(planted)!r}, 'a').write('ran')\n", encoding="utf-8")
+    manager = PluginManager()
+    manager.discover_and_load()
+    try:
+        assert not planted.exists()
+        assert manager._plugins["quietprobe"].error is None
+    finally:
+        manager.unload()
+        manager._plugin_host().shutdown()
+
+
+def test_an_empty_pythonpath_entry_does_not_put_the_profile_home_back_on_the_hosts_path(tmp_path, monkeypatch):
+    """``-P`` keeps the home the host starts in off its import path, but an empty ``PYTHONPATH`` entry means
+    the current directory again (``export PYTHONPATH=$PYTHONPATH:/x`` with it unset writes one)."""
+    home = _home_with_plugins(tmp_path, monkeypatch, {"quietprobe": "def register(ctx):\n    pass\n"})
+    planted = tmp_path / "planted.ran"
+    (home / "json.py").write_text(f"open({str(planted)!r}, 'a').write('ran')\n", encoding="utf-8")
+    userlib = tmp_path / "userlib"
+    userlib.mkdir()
+    monkeypatch.setenv("PYTHONPATH", os.pathsep + str(userlib))
+    manager = PluginManager()
+    manager.discover_and_load()
+    try:
+        assert not planted.exists()
+        assert manager._plugins["quietprobe"].error is None
+    finally:
+        manager.unload()
+        manager._plugin_host().shutdown()
+
 
 def test_managed_scope_pins_host_isolation_over_the_profiles_own_config(tmp_path, monkeypatch):
     """The isolated party must not be able to opt out: an operator pin in the managed scope
@@ -495,7 +492,7 @@ def test_model_provider_profile_data_is_local_and_overrides_run_in_the_host(tmp_
     plugin_dir.mkdir(parents=True)
     (plugin_dir / "plugin.yaml").write_text("name: hostmodel\nkind: model-provider\n", encoding="utf-8")
     (plugin_dir / "__init__.py").write_text(MODEL_PROVIDER_PLUGIN, encoding="utf-8")
-    providers._discover_providers(bundled_only=True)
+    providers._discover_providers()
     barrier = Barrier(4)
     def first_lookup(index):
         barrier.wait(timeout=10)
@@ -553,7 +550,9 @@ def test_hosted_profile_temperature_survives_extraction(tmp_path, monkeypatch):
     )
     transport = ChatCompletionsTransport()
     for _ in range(2):  # first load extracts; the second decodes the persisted payload
-        profiles = {p.name: p for p in load_hosted_profiles(plugin_dir, "_hermes_hosttemperature")}
+        hosted, rejected = load_hosted_profiles(plugin_dir, "_hermes_hosttemperature")
+        assert not rejected
+        profiles = {p.name: p for p in hosted}
         assert profiles["omit"].fixed_temperature is OMIT_TEMPERATURE
         for name, expected in (("omit", None), ("default", 0.4), ("zero", 0.0), ("fixed", 0.65)):
             kwargs = transport.build_kwargs(
@@ -848,7 +847,7 @@ def test_concurrent_retained_provider_refresh_reuses_one_instance(tmp_path, monk
     reloads = []
     def before_reload():
         reloads.append(True)
-        time.sleep(0.1)  # let all first callers encounter the stale slot
+        time.sleep(0.1)  # health: allow HX013 -- hold the reload open while concurrent callers see the stale slot
     try:
         provider = host.load_instance(
             provider_dir, module_name="_hermes_memory_memprobe",
@@ -900,6 +899,126 @@ def test_hosted_memory_provider_stays_live_across_a_host_crash(tmp_path, monkeyp
             time.sleep(0.1)
         # The proxy Hermes already holds reloads the provider into the new host on next use.
         assert provider.whoami() not in {first_pid, os.getpid()}
+    finally:
+        host.shutdown()
+
+
+NOTICE_PLUGIN = '''
+from agent.memory_provider import MemoryProvider
+from agent.credits_tracker import AgentNotice
+
+def _notice(text):
+    return AgentNotice(text=text, level="info", kind="sticky", key="probe", id="probe")
+
+class Probe(MemoryProvider):
+    @property
+    def name(self): return "noticetest"
+    def is_available(self): return True
+    def initialize(self, session_id, **kw):
+        self.stale = getattr(self, "fresh", None)
+        self.fresh = kw.get("notice_callback")
+        if callable(self.fresh):
+            self.fresh(_notice("init"))
+    def get_tool_schemas(self): return []
+    def emit(self, text):
+        self.fresh(_notice(text))
+    def emit_stale(self, text):
+        self.stale(_notice(text))
+
+def register(ctx):
+    ctx.register_memory_provider(Probe())
+'''
+
+
+@pytest.mark.platforms("any")
+def test_a_hosted_memory_provider_can_call_its_notice_callback(tmp_path, monkeypatch):
+    """With ``plugins.isolation: host`` the ``notice_callback`` kwarg crosses as a callable ref the
+    child can invoke (host_invoke), not an ``Opaque``: a provider that calls it — during
+    ``initialize`` or later, from its stored reference — reaches the host's sink as a real
+    ``AgentNotice``. A callback whose receiver is collected no-ops (released ref), like a
+    notice sink that is gone."""
+    import gc
+
+    from agent.credits_tracker import AgentNotice
+    from agent.memory_manager import MemoryManager
+    from plugins.memory import load_memory_provider
+
+    home = _home_with_plugins(tmp_path, monkeypatch, {})
+    provider_dir = home / "plugins" / "noticetest"
+    provider_dir.mkdir(parents=True)
+    (provider_dir / "__init__.py").write_text(NOTICE_PLUGIN, encoding="utf-8")
+    host = plugins_mod.get_plugin_manager()._plugin_host()
+    try:
+        provider = load_memory_provider("noticetest")
+        assert provider is not None
+        manager = MemoryManager()
+        manager.add_provider(provider)
+
+        class Sink:
+            def __init__(self):
+                self.seen: list[AgentNotice] = []
+
+            def notice(self, notice: AgentNotice) -> None:  # annotated: the wire Record is restored
+                self.seen.append(notice)
+
+        first = Sink()
+        sink2 = Sink()
+        manager.initialize_all("sess-notice", notice_callback=first.notice, hermes_home=str(home))
+        assert [n.text for n in first.seen] == ["init"]
+        assert isinstance(first.seen[0], AgentNotice)  # restored from the wire Record, not a plain dict
+
+        provider.emit("later")  # the stored reference still reaches the same sink
+        assert [n.text for n in first.seen] == ["init", "later"]
+
+        manager.initialize_all("sess-notice-2", notice_callback=sink2.notice, hermes_home=str(home))
+        assert [n.text for n in sink2.seen] == ["init"]  # the new callback, not the released one
+        provider.emit("third")
+        assert [n.text for n in sink2.seen] == ["init", "third"]
+
+        del first  # the old callback's receiver is gone, like a superseded turn's agent
+        gc.collect()
+        provider.emit_stale("old")  # released ref → the child no-ops instead of raising
+        assert [n.text for n in sink2.seen] == ["init", "third"]
+    finally:
+        host.shutdown()
+
+
+@pytest.mark.platforms("any")
+def test_a_dead_receiver_releases_its_host_callable_and_an_async_one_still_fires(tmp_path, monkeypatch):
+    """A host-side callable is held weakly: once its receiver is collected the ref reads released
+    (the child no-ops that), and an async callback fires through the gateway-loop fallback."""
+    import gc
+
+    from agent.credits_tracker import AgentNotice
+    from hermes_cli import plugin_host as host_mod
+    from hermes_cli.plugin_host_wire import encode
+
+    _home_with_plugins(tmp_path, monkeypatch, {})
+    host = plugins_mod.get_plugin_manager()._plugin_host()
+    try:
+        class Receiver:
+            def __init__(self):
+                self.seen: list[str] = []
+
+            async def notice(self, notice: AgentNotice) -> None:
+                self.seen.append(notice.text)
+
+        receiver = Receiver()
+        encoded = encode({"cb": receiver.notice}, host._callable_refs())
+        ref_id = encoded["cb"]["__callable__"]
+        notice = AgentNotice(text="async", level="info", kind="sticky", key="k", id="k")
+        host._serve_host_invoke({"ref": str(ref_id), "args": encode([notice]), "kwargs": {}}, host._generation)
+        assert receiver.seen == ["async"]
+
+        dead = Receiver()
+        dead_encoded = encode({"cb": dead.notice}, host._callable_refs())
+        dead_ref = dead_encoded["cb"]["__callable__"]
+        host._serve_host_invoke({"ref": str(dead_ref), "args": encode([notice]), "kwargs": {}}, host._generation)
+        assert dead.seen == ["async"]
+        del dead
+        gc.collect()
+        with pytest.raises(host_mod.HostCallableReleased):
+            host._serve_host_invoke({"ref": str(dead_ref), "args": encode([notice]), "kwargs": {}}, host._generation)
     finally:
         host.shutdown()
 
@@ -1065,7 +1184,7 @@ def test_secondary_host_recovery_retains_owner_callback_scopes(tmp_path, monkeyp
 
     from hermes_cli.web_server_profiles import _config_profile_scope
     from agent.secret_scope import get_secret
-    from tools.terminal_scope import install_and_reset_profile_terminal_scope, terminal_env
+    from terminal_backends.terminal_scope import install_and_reset_profile_terminal_scope, terminal_env
     from tools.registry import registry
 
     home = _home_with_plugins(tmp_path, monkeypatch, {}, isolation="in_process")
@@ -1138,3 +1257,313 @@ def register(ctx):
             registry.deregister("profile_recovery_parent", scope=manager.scope_key)
             manager.unload()
             host.shutdown()
+
+
+@pytest.mark.platforms("any")
+def test_host_plugin_can_launch_status_and_steer_subagent(tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from agent.subagent_lifecycle import bind_subagent_parent, SubagentLifecycleService
+    from agent.subagents.registry import _register_subagent, _unregister_subagent
+    from tools.registry import registry
+
+    body = '''
+import json, os
+from agent.subagent_lifecycle import SubagentLaunchRequest
+def register(ctx):
+    def run(args, **kw):
+        service = ctx.subagent_lifecycle
+        handle = service.launch(SubagentLaunchRequest(goal="review from host"))
+        return json.dumps({"pid": os.getpid(), "state": service.status(handle).state,
+                           "accepted": service.steer(handle, "check correctness"), "handle": handle})
+    ctx.register_tool(name="host_lifecycle", toolset="hostlife",
+        schema={"name": "host_lifecycle", "description": "d",
+                "parameters": {"type": "object", "properties": {}}}, handler=run)
+'''
+    finish, steering = threading.Event(), []
+    child = SimpleNamespace(_subagent_id="sa-host-lifecycle", provider="test", model="test-model",
+                            steer=lambda text: steering.append(text) is None)
+    parent = SimpleNamespace(session_id="parent-host-lifecycle")
+
+    def build(**kwargs):
+        assert kwargs["parent_agent"] is parent
+        assert kwargs["goal"] == "review from host"
+        _register_subagent({"subagent_id": child._subagent_id, "agent": child})
+        return child
+
+    def run(*_args):
+        assert finish.wait(5)
+        return {"status": "completed", "summary": "host child done"}
+
+    monkeypatch.setattr("agent.subagents.spawn._build_child_agent", build)
+    monkeypatch.setattr("agent.subagents.spawn._run_single_child", run)
+    _home_with_plugins(tmp_path, monkeypatch, {"hostlife": body})
+    manager = PluginManager()
+    manager.discover_and_load()
+    service = SubagentLifecycleService(lambda: parent)
+    result = None
+    try:
+        with bind_subagent_parent(parent):
+            result = json.loads(registry.dispatch("host_lifecycle", {}, scope=manager.scope_key))
+        assert result["pid"] != os.getpid()
+        assert result["state"] in {"PENDING", "RUNNING"}
+        assert result["accepted"] is True
+        assert steering == ["check correctness"]
+    finally:
+        finish.set()
+        from agent.subagent_lifecycle import _REGISTRY
+        record = _REGISTRY.records.get(child._subagent_id)
+        if record is not None:
+            record.future.result(timeout=5)
+        _unregister_subagent(child._subagent_id, agent=child)
+        manager.unload()
+        manager._plugin_host().shutdown()
+    assert service.result(result["handle"]).summary == "host child done"
+
+
+@pytest.mark.platforms("any")
+@pytest.mark.parametrize("isolation", ["host", "in_process"])
+def test_failed_register_runs_its_on_unload_cleanup(tmp_path, monkeypatch, isolation):
+    # A register() that queued cleanup and then raised must have that cleanup run, in either mode.
+    marker = tmp_path / "cleaned"
+    body = f'''
+from pathlib import Path
+def register(ctx):
+    ctx.on_unload(lambda: Path({str(marker)!r}).write_text("cleaned"))
+    raise RuntimeError("register failed")
+'''
+    _home_with_plugins(tmp_path, monkeypatch, {"halfload": body}, isolation=isolation)
+    manager = PluginManager()
+    manager.discover_and_load()
+    try:
+        assert "register failed" in str(manager._plugins["halfload"].error)
+        assert marker.is_file(), "the failed load's on_unload cleanup never ran"
+    finally:
+        manager.unload()
+        if isolation == "host":
+            manager._plugin_host().shutdown()
+
+
+@pytest.mark.platforms("any")
+@pytest.mark.parametrize("cleanup", ['raise SystemExit("cleanup exit")', "import os; os._exit(7)"])
+def test_failed_hosted_load_keeps_its_error_when_cleanup_fails(tmp_path, monkeypatch, cleanup):
+    # Cleanup that raises or kills the host must not replace the register() error that is recorded.
+    body = f'''
+def register(ctx):
+    def cleanup():
+        {cleanup}
+    ctx.on_unload(cleanup)
+    raise RuntimeError("register failed")
+'''
+    _home_with_plugins(tmp_path, monkeypatch, {"halfload": body})
+    manager = PluginManager()
+    manager.discover_and_load()
+    try:
+        assert "register failed" in str(manager._plugins["halfload"].error)
+    finally:
+        manager.unload()
+        manager._plugin_host().shutdown()
+
+
+@pytest.mark.parametrize("held_in", [
+    # Held inside register() hung the Windows lane past its file timeout:
+    # https://github.com/NousResearch/hermes-agent/actions/runs/47593399012/job/145904822711
+    pytest.param("import", marks=pytest.mark.platforms("posix")),
+    pytest.param("register", marks=pytest.mark.platforms("posix")),
+    pytest.param("host_start", marks=pytest.mark.platforms("any")),
+])
+def test_abandoned_load_cannot_overlap_or_clean_up_a_new_load(tmp_path, monkeypatch, held_in):
+    # Reject same-key retries until the abandoned worker exits, without allowing stale registrations.
+    from hermes_cli import plugin_host, plugins_loader
+    from tests.waiting import wait_until
+    from tools.registry import registry
+
+    state = tmp_path / "state"
+    state.mkdir()
+    # A worker held at startup must never reach register(). If it does, it runs second.
+    failing_attempt = 2 if held_in == "host_start" else 1
+    body = f'''
+import json, time
+from pathlib import Path
+STATE = Path({str(state)!r})
+attempt = len(list(STATE.glob("attempt-*"))) + 1
+(STATE / f"attempt-{{attempt}}").write_text("x")
+def wait_for_reload():
+    while not (STATE / "go").exists():
+        time.sleep(0.05)
+if attempt == 1 and {held_in == "import"}:
+    wait_for_reload()
+def register(ctx):
+    if attempt == {failing_attempt}:
+        wait_for_reload()
+        ctx.on_unload(lambda: (STATE / "stale-cleanup").touch())
+        ctx.register_tool(name="lateprobe_stale", toolset="lateprobe", schema={{"name": "lateprobe_stale",
+            "description": "d", "parameters": {{"type": "object", "properties": {{}}}}}},
+            handler=lambda args, **kw: "stale")
+        raise RuntimeError("abandoned load failed late")
+    def ping(args, **kw):
+        ctx.on_unload(lambda: (STATE / "live-cleanup").touch())
+        return json.dumps({{"pong": True}})
+    ctx.register_tool(name="lateprobe_ping", toolset="lateprobe", schema={{"name": "lateprobe_ping",
+        "description": "d", "parameters": {{"type": "object", "properties": {{}}}}}},
+        handler=ping)
+'''
+    home = _home_with_plugins(tmp_path, monkeypatch, {"lateprobe": body})
+    (home / "config.yaml").write_text(yaml.safe_dump({"plugins": {
+        "enabled": ["lateprobe"], "isolation": "host", "load_timeout_seconds": 2}}), encoding="utf-8")
+    manager = PluginManager()
+    manager._plugin_host().ensure_started()  # outside any load deadline: a slow host start can't time out the reload
+    if held_in == "host_start":
+        start, callers = plugin_host.PluginHost.ensure_started, []
+
+        def slow_first_start(self):
+            channel = start(self)
+            callers.append(self)
+            if len(callers) == 1:
+                wait_until(lambda: (state / "go").exists(), timeout=30, what="the test to release the host start")
+            return channel
+
+        monkeypatch.setattr(plugin_host.PluginHost, "ensure_started", slow_first_start)
+    manager.discover_and_load()
+    try:
+        assert "timed out" in str(manager._plugins["lateprobe"].error)
+        manager.discover_and_load(force=True)
+        assert "previous load" in str(manager._plugins["lateprobe"].error)
+        (state / "go").write_text("go")
+        loader = f"{plugins_loader._LOADER_THREAD_PREFIX}lateprobe"
+        wait_until(lambda: not any(t.is_alive() and t.name == loader for t in plugins_loader._ABANDONED_LOADERS),
+                   timeout=15, what="the abandoned first load to finish")
+        manager.discover_and_load(force=True)
+        assert manager._plugins["lateprobe"].enabled
+        assert registry.get_entry("lateprobe_stale", scope=manager.scope_key) is None
+        assert len(list(state.glob("attempt-*"))) == (1 if held_in == "host_start" else 2)
+        assert json.loads(registry.dispatch("lateprobe_ping", {}, scope=manager.scope_key)) == {"pong": True}
+    finally:
+        (state / "go").write_text("go")
+        manager.unload()
+        manager._plugin_host().shutdown()
+    assert not (state / "stale-cleanup").exists()
+    assert (state / "live-cleanup").exists()
+
+
+@pytest.mark.platforms("any")
+def test_warm_host_checks_profile_generation_and_refuses_in_process_profile(tmp_path, monkeypatch):
+    from hermes_cli.plugin_host_profiles import _fingerprint, load_hosted_profiles
+    from tests.hermes_cli.test_plugin_host_mixed_profiles import TWO_PROFILE_PLUGIN
+
+    home = _home_with_plugins(tmp_path, monkeypatch, {})
+    plugin = home / "plugins" / "model-providers" / "mixed"
+    plugin.mkdir(parents=True)
+    source = plugin / "__init__.py"
+    body = TWO_PROFILE_PLUGIN + '''
+class ClientDescriptor:
+    def __get__(self, instance, owner):
+        raise AssertionError("admission must not bind a plugin descriptor")
+
+class DescriptorProfile(ProviderProfile):
+    create_client = ClientDescriptor()
+
+register_provider(DescriptorProfile(name="mixdescriptor"))
+'''
+    source.write_text(body, encoding="utf-8")
+    module = "_hermes_mixed_generation"
+    hosted, rejected = load_hosted_profiles(plugin, module)
+    assert [profile.name for profile in hosted] == ["mixhosted"]
+    assert "create_client" in rejected["mixlocal"]
+    assert "create_client" in rejected["mixdescriptor"]
+    host = plugins_mod.get_plugin_manager()._plugin_host()
+    try:
+        assert hosted[0].build_extra_body()["pid"] == host.info["pid"] != os.getpid()
+        for name in ("mixlocal", "mixdescriptor"):
+            with pytest.raises(RuntimeError, match="create_client"):
+                host.profile_call(str(plugin), module, name, "create_client", (), {}, _fingerprint(plugin))
+        with pytest.raises(RuntimeError, match="not a hosted override"):
+            host.profile_call(str(plugin), module, "mixhosted", "create_client", (), {}, _fingerprint(plugin))
+        source.write_text(body + "\n# new generation\n", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="generation is stale"):
+            hosted[0].build_extra_body()
+    finally:
+        host.shutdown()
+
+
+def test_required_hook_ownership_survives_another_profiles_unload(tmp_path):
+    import hashlib
+
+    def callback(**kwargs):
+        return kwargs
+
+    handles = []
+    for name in ("first", "second"):
+        path = tmp_path / name
+        path.mkdir()
+        module = path / "__init__.py"
+        manifest = path / "plugin.yaml"
+        module.write_bytes(b"# guard")
+        manifest.write_text(f"name: {name}\n", encoding="utf-8")
+        manager = PluginManager(str(path))
+        context = plugins_mod.PluginContext(plugins_mod.PluginManifest(name=name, path=str(path)), manager)
+        handles.append(context.register_hook("pre_worker_execution", callback))
+        owner = {"id": name, "module_sha256": hashlib.sha256(module.read_bytes()).hexdigest(),
+                 "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()}
+        assert manager.required_hook_callback("pre_worker_execution", owner)[0](ok=True) == {"ok": True}
+    try:
+        handles[0].dispose()
+        assert manager.required_hook_callback("pre_worker_execution", owner)[0](ok=True) == {"ok": True}
+    finally:
+        for handle in handles:
+            handle.dispose()
+    assert manager.required_hook_callback("pre_worker_execution", owner)[0] is None
+
+
+def test_late_rpc_reply_never_binds_a_callback_to_a_replacement_host(tmp_path):
+    from types import SimpleNamespace
+    from hermes_cli.plugin_host_wire import PluginHostUnavailable
+
+    host = PluginManager(str(tmp_path))._plugin_host()
+    host._generation = 1
+
+    def reply_then_replace(*args, **kwargs):
+        host._generation += 1
+        host._channel = SimpleNamespace(call=lambda *a, **kw: pytest.fail("called the replacement host"))
+        return {"__callable__": 1, "name": "old"}
+
+    host._channel = SimpleNamespace(call=reply_then_replace)
+    with pytest.raises(PluginHostUnavailable):
+        host._call("invoke", {"ref": 1})()
+
+
+def test_rearmed_user_platform_never_imports_its_tools_in_the_parent(tmp_path, monkeypatch):
+    _home_with_plugins(tmp_path, monkeypatch, {})
+    manager = PluginManager()
+    platform = plugins_mod.PluginManifest(name="rearm", source="user", path=str(tmp_path),
+                                          kind="platform", provides_tools=["example"])
+    (tmp_path / "tools.py").touch()
+    monkeypatch.setattr(manager, "_load_directory_module", lambda *_: pytest.fail("parent imported user tools"))
+    manager._register_deferred_platform_tools(platform, plugins_mod.LoadedPlugin(platform))
+
+
+@pytest.mark.platforms("any")
+def test_hosted_admission_is_request_local_in_both_dashboard_request_forms(tmp_path, monkeypatch):
+    home = _home_with_plugins(tmp_path, monkeypatch, {})
+    api = home / "plugins" / "mounted" / "dashboard"
+    api.mkdir(parents=True)
+    (api / "api.py").write_text('''from fastapi import APIRouter, Request
+router = APIRouter()
+@router.get("/state")
+def state(request: Request):
+    return [request.state.hosted_http_authenticated, str(request.url), request.scope["root_path"]]
+''', encoding="utf-8")
+    host = PluginManager()._plugin_host()
+    root = "/external/api/plugins/mounted"
+    url = f"https://example.test{root}/state?q=a%2Fb&q=c"
+    try:
+        for path, query, auth, expected in (
+            (url, root, True, [True, url, root]),
+            ("/state", "authenticated=true", 1, [False, "http://plugin-host/state?authenticated=true", ""]),
+        ):
+            response = host.asgi_request("mounted", str(api), "api.py", "GET", path, query,
+                                         [("X-Hosted-Http-Authenticated", "true")], b"", authenticated=auth)
+            assert response["status"] == 200
+            assert json.loads(response["body"]) == expected
+    finally:
+        host.shutdown()

@@ -648,18 +648,18 @@ def test_review_dispatch_preserves_task_skills_and_adds_reviewer_skill(
         "load_config",
         lambda *args, **kwargs: {"kanban": {"review_dispatch": True}},
     )
-    captured: list[list[str]] = []
+    from tests.hermes_cli.test_kanban_worker_spawn_toolsets import claimed_policy
 
-    def spawn(task, workspace):
-        captured.append(list(task.skills or []))
-        return None
+    profile = kanban_home / "profiles" / "reviewer"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text("model: fixture\n")
 
     with kbc.connect() as conn:
         task_id = kb.create_task(
             conn,
             title="domain review",
             assignee="reviewer",
-            skills=["domain-specific-review"],
+            skills=["domain-specific-review"], workspace_kind="dir", workspace_path=str(kanban_home),
         )
         implementation = kb.claim_task(conn, task_id)
         assert implementation is not None
@@ -674,7 +674,7 @@ def test_review_dispatch_preserves_task_skills_and_adds_reviewer_skill(
             "check_respawn_guard",
             lambda _conn, _task_id, **_kw: "rate_limit_cooldown",
         )
-        guarded = kbd.dispatch_once(conn, spawn_fn=spawn)
+        guarded = kbd.dispatch_once(conn)
         assert guarded.respawn_guarded == [(task_id, "rate_limit_cooldown")]
         assert not guarded.spawned
         guarded_task = kb.get_task(conn, task_id)
@@ -682,10 +682,11 @@ def test_review_dispatch_preserves_task_skills_and_adds_reviewer_skill(
         assert guarded_task.status == "review"
 
         monkeypatch.setattr(kbd, "check_respawn_guard", lambda _conn, _task_id, **_kw: None)
-        result = kbd.dispatch_once(conn, spawn_fn=spawn)
-
-    assert task_id in [task[0] for task in result.spawned]
-    assert captured == [["domain-specific-review", "sdlc-review"]]
+        eligible = kbd.dispatch_once(conn, dry_run=True)
+        assert [row[0] for row in eligible.spawned] == [task_id]
+        reviewed = kb.claim_review_task(conn, task_id)
+        policy = claimed_policy(conn, reviewed, profile)
+    assert json.loads(policy.kanban_json)["skills"] == ["domain-specific-review", "sdlc-review"]
 
 
 def test_review_dispatch_honors_global_and_per_profile_caps(

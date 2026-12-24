@@ -36,6 +36,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -43,7 +44,7 @@ import tempfile
 import time
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 # Run from a checkout with any interpreter: the runtime under test is this one.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -168,7 +169,10 @@ def _cancel_worker() -> None:
         while time.monotonic() < deadline and runtime._pid_alive(int(pid)):
             runtime.reap_worker_zombies()
             time.sleep(0.2)
-    except Exception:
+    # Best-effort shutdown cleanup only: the runtime import, its /proc reads and
+    # its board/journal bookkeeping can fail, and a failing cancel must never
+    # mask the original smoke result.
+    except (ImportError, OSError, RuntimeError, sqlite3.Error):
         return
 
 
@@ -203,12 +207,13 @@ def _in_autonomous_aggregate() -> bool:
     return "/autonomous.slice/" in text
 
 
-def _enter_autonomous_scope() -> None:
+def _enter_autonomous_scope(timeout: float) -> None:
     """Re-execute this harness inside the reviewed autonomous aggregate.
 
     The final host smoke must use the real native worker-scope admission, so a host
     that cannot place the probe refuses with the concrete prerequisite instead of
-    falling back to a stub.
+    falling back to a stub. ``timeout`` is an outer hang bound only: every case
+    enforces far shorter internal deadlines, so a legitimate run never reaches it.
     """
     if sys.platform.startswith("linux") and os.environ.get(_SCOPE_MARKER) != "1" and not _in_autonomous_aggregate():
         unit = f"hermes-issue76-exec-smoke-{os.getpid()}-{os.urandom(4).hex()}"
@@ -224,7 +229,7 @@ def _enter_autonomous_scope() -> None:
         environment["XDG_RUNTIME_DIR"] = runtime_dir
         environment.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime_dir}/bus")
         try:
-            scoped = subprocess.run(argv, env=environment, cwd=os.getcwd(), check=False)
+            scoped = subprocess.run(argv, env=environment, cwd=os.getcwd(), check=False, timeout=timeout)
         except (OSError, subprocess.SubprocessError) as exc:
             fail(f"autonomous boundary unavailable for the host smoke: {exc}")
         raise SystemExit(scoped.returncode)
@@ -232,7 +237,7 @@ def _enter_autonomous_scope() -> None:
         fail("the host smoke requires the autonomous boundary; it could not be entered")
 
 
-def fail(message: str) -> None:
+def fail(message: str) -> NoReturn:
     raise SmokeFailure(message)
 
 
@@ -266,7 +271,8 @@ def _private_engine(run_root: Path):
 def _rewrite_oci_archive(source: Path, destination: Path, tag: str) -> None:
     with tarfile.open(source) as reader, tarfile.open(destination, "w") as writer:
         for member in reader.getmembers():
-            data = reader.extractfile(member).read() if member.isfile() else None
+            stream = reader.extractfile(member)
+            data = stream.read() if member.isfile() and stream is not None else None
             if member.name == "index.json":
                 index = json.loads(data or b"{}")
                 for manifest in index.get("manifests") or []:
@@ -374,7 +380,7 @@ def prepare_images(store: Path) -> dict[str, Any]:
 def _fixture_repo(path: Path) -> tuple[str, str]:
     def git(*args: str) -> str:
         return subprocess.run(
-            ["git", "-C", str(path), *args], check=True, capture_output=True, text=True,
+            ["git", "-C", str(path), *args], check=True, capture_output=True, text=True, timeout=300,
         ).stdout.strip()
 
     path.mkdir(exist_ok=True)
@@ -469,6 +475,7 @@ class _State:
         self.steps: list[str] = []
         self.last_activity = time.monotonic()
         self.fixture: Path | None = None
+        self.worker_pid: int | None = None
 
     def mark(self, step: str) -> None:
         self.steps.append(step)
@@ -478,6 +485,58 @@ class _State:
 def _responder(state: _State, *, base_sha: str, head_sha: str, death: bool):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tests.fakes.fake_llm_provider import Text, ToolCall
+
+    def inspect_result(payload: dict[str, Any]):
+        operation = payload.get("operation")
+        if operation == "summary":
+            state.summary = payload
+            state.mark("summary")
+            return ToolCall("kanban_worker_inspect", {
+                "operation": "read", "path": "app.py", "line_count": 10,
+                "expected_source_digest": payload["source_digest"],
+            })
+        if operation == "read":
+            state.read = payload
+            state.mark("read")
+            return ToolCall("kanban_worker_inspect", {
+                "operation": "diff", "base": base_sha, "head": head_sha,
+            })
+        if operation == "diff":
+            state.diff = payload
+            state.mark("diff")
+            return ToolCall("kanban_worker_verify", {
+                "recipe": "offline", "source_digest": payload["source_digest"],
+            })
+        state.failure = {"tool": "kanban_worker_inspect", "unexpected": payload}
+        return Text("smoke: unexpected inspection result")
+
+    def verify_result(payload: dict[str, Any]):
+        summary = state.summary
+        if summary is None:
+            fail("no inspection summary preceded the verification recipe")
+        recipe = payload.get("recipe")
+        if recipe == "offline":
+            state.offline = payload
+            state.mark("offline")
+            if death:
+                return ToolCall("kanban_worker_verify", {
+                    "recipe": "stall", "source_digest": summary["source_digest"],
+                })
+            return ToolCall("kanban_worker_verify", {
+                "recipe": "database", "source_digest": summary["source_digest"],
+            })
+        if recipe == "database":
+            if state.database is None:
+                state.database = payload
+                state.mark("database")
+                return ToolCall("kanban_worker_verify", {
+                    "recipe": "database", "source_digest": summary["source_digest"],
+                })
+            state.database_again = payload
+            state.mark("database-again")
+            return ToolCall("kanban_show", {})
+        state.failure = {"tool": "kanban_worker_verify", "unexpected": payload}
+        return Text("smoke: unexpected recipe result")
 
     def responder(record: dict[str, Any]):
         body = record["body"]
@@ -513,52 +572,9 @@ def _responder(state: _State, *, base_sha: str, head_sha: str, death: bool):
             state.mark("startup")
             return ToolCall("kanban_worker_inspect", {"operation": "summary"})
         if tool_name == "kanban_worker_inspect":
-            operation = payload.get("operation")
-            if operation == "summary":
-                state.summary = payload
-                state.mark("summary")
-                return ToolCall("kanban_worker_inspect", {
-                    "operation": "read", "path": "app.py", "line_count": 10,
-                    "expected_source_digest": payload["source_digest"],
-                })
-            if operation == "read":
-                state.read = payload
-                state.mark("read")
-                return ToolCall("kanban_worker_inspect", {
-                    "operation": "diff", "base": base_sha, "head": head_sha,
-                })
-            if operation == "diff":
-                state.diff = payload
-                state.mark("diff")
-                return ToolCall("kanban_worker_verify", {
-                    "recipe": "offline", "source_digest": payload["source_digest"],
-                })
-            state.failure = {"tool": tool_name, "unexpected": payload}
-            return Text("smoke: unexpected inspection result")
+            return inspect_result(payload)
         if tool_name == "kanban_worker_verify":
-            recipe = payload.get("recipe")
-            if recipe == "offline":
-                state.offline = payload
-                state.mark("offline")
-                if death:
-                    return ToolCall("kanban_worker_verify", {
-                        "recipe": "stall", "source_digest": state.summary["source_digest"],
-                    })
-                return ToolCall("kanban_worker_verify", {
-                    "recipe": "database", "source_digest": state.summary["source_digest"],
-                })
-            if recipe == "database":
-                if state.database is None:
-                    state.database = payload
-                    state.mark("database")
-                    return ToolCall("kanban_worker_verify", {
-                        "recipe": "database", "source_digest": state.summary["source_digest"],
-                    })
-                state.database_again = payload
-                state.mark("database-again")
-                return ToolCall("kanban_show", {})
-            state.failure = {"tool": tool_name, "unexpected": payload}
-            return Text("smoke: unexpected recipe result")
+            return verify_result(payload)
         if tool_name == "kanban_show":
             state.mark("show")
             return ToolCall("kanban_complete", {
@@ -641,203 +657,213 @@ def _run_case(
         )
 
 
-def _launch(
+def _await_stall_journal(journal_roots, runtime, *, root, state, worker_pid):
+    """Wait for the released stall recipe journal and return it with the file list."""
+    deadline = time.monotonic() + 600
+    journals: list[Path] = []
+    stall_journal: dict[str, Any] | None = None
+    while time.monotonic() < deadline:
+        journals = _journal_files(journal_roots)
+        for path in journals:
+            payload = _journal_payload(path)
+            # Only the verifier release (not the earlier service release) and a
+            # recorded verifier process qualify.
+            if (
+                payload
+                and payload.get("recipe") == "stall"
+                and payload.get("phase") == "released"
+                and any(
+                    record.get("kind") == "verifier" and record.get("pid")
+                    for record in payload.get("containers") or []
+                )
+            ):
+                stall_journal = payload
+                break
+        if stall_journal is not None:
+            break
+        if state.failure or state.completed:
+            break
+        if worker_pid and not runtime._pid_alive(worker_pid):
+            break
+        time.sleep(0.2)
+    if stall_journal is None:
+        fail(
+            "the stall invocation never reached its released payload: "
+            f"steps={state.steps}; failure={state.failure}; "
+            f"last_tool={state.last_tool_content}; journals={[str(p) for p in journals]}; "
+            f"logs={_log_tail(root)}"
+        )
+    return stall_journal, journals
+
+
+def _await_stall_child(stall_journal, *, journals):
+    """Prove the payload and its detached child are live before the worker dies."""
+    verifier = next(
+        (record for record in stall_journal.get("containers") or []
+         if record.get("kind") == "verifier" and record.get("pid")),
+        None,
+    )
+    if verifier is None:
+        fail(f"the stall journal has no verifier process: {stall_journal}")
+    init_pid = int(verifier["pid"])
+    init_start = int(verifier.get("pid_start") or 0)
+    # The backend writes `released` just before the marker is created and the
+    # gate polls it every 0.2s: observe until the payload and its long-lived
+    # child are actually running, rather than racing the release.
+    observation_deadline = time.monotonic() + 20.0
+    others: list[tuple[int, int]] = []
+    while time.monotonic() < observation_deadline:
+        init_cmd = _proc_cmdline(init_pid)
+        if "until [ -e /scratch/release ]" not in init_cmd and "sleep 600" in init_cmd:
+            others = [
+                (pid, start)
+                for pid, start in _descendant_pids(verifier.get("pid_inode"))
+                if pid != init_pid and _proc_cmdline(pid).strip() == "sleep 600"
+            ]
+            if others:
+                break
+        time.sleep(0.2)
+    if not others:
+        fail(
+            "the stall payload did not reach its long-lived child before the worker was killed: "
+            f"init={_proc_cmdline(init_pid)[:200]!r} journals={[str(p) for p in journals]}"
+        )
+    return init_pid, init_start, others
+
+
+def _watch_stall_expiry(stall_journal, *, init_pid, init_start, descendants):
+    """Observe payload teardown WITHOUT invoking any reaper first: this is
+    conmon's deadline killing the container and its detached children."""
+    from hermes_cli.worker_execution_podman import _process_identity
+
+    deadline_epoch = float(stall_journal.get("deadline_epoch") or 0)
+    watch_deadline = time.monotonic() + max(60.0, deadline_epoch - time.time() + 60.0)
+    expired_at = 0.0
+    while time.monotonic() < watch_deadline:
+        alive = _process_identity(init_pid, init_start) != "gone"
+        alive = alive or any(
+            _process_identity(pid, start) != "gone" for pid, start in descendants
+        )
+        if not alive:
+            expired_at = time.time()
+            break
+        time.sleep(0.2)
+    if not expired_at:
+        fail("the stall payload or its detached child survived the conmon deadline")
+    if expired_at < deadline_epoch - 2.0:
+        fail(
+            "the payload expired before the recorded conmon deadline: "
+            f"expired={expired_at} deadline={deadline_epoch}"
+        )
+    return expired_at
+
+
+def _require_journal_cleanup(journal_roots, *, stall_journal, root, receipt) -> None:
+    cleaned, cleanup_results, cleaned_at = _await_cleanup(
+        journal_roots, deadline=time.monotonic() + 300,
+    )
+    receipt["journals_cleaned"] = cleaned
+    receipt["cleanup_observed_epoch"] = cleaned_at
+    if cleaned and cleaned_at < float(stall_journal.get("deadline_epoch") or 0):
+        fail(
+            "journals disappeared before the recorded conmon deadline: "
+            f"cleaned_at={cleaned_at} deadline={stall_journal.get('deadline_epoch')}"
+        )
+    receipt["cleanup_results"] = cleanup_results
+    if not cleaned:
+        fail(
+            f"journal cleanup did not complete after the worker died: "
+            f"results={cleanup_results}; logs={_log_tail(root)}"
+        )
+
+
+def _observe_death_case(runtime, *, root, state, worker_pid, journal_roots, receipt) -> None:
+    """Kill the granted worker mid-verification, then prove teardown and cleanup."""
+    stall_journal, journals = _await_stall_journal(
+        journal_roots, runtime, root=root, state=state, worker_pid=worker_pid,
+    )
+    init_pid, init_start, descendants = _await_stall_child(stall_journal, journals=journals)
+    receipt["stall_journal"] = stall_journal
+    receipt["payload_pids"] = [init_pid, *[pid for pid, _ in descendants]]
+    if worker_pid:
+        with __import__("contextlib").suppress(ProcessLookupError):
+            os.kill(worker_pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+    receipt["worker_killed"] = True
+    receipt["payload_expired_epoch"] = _watch_stall_expiry(
+        stall_journal, init_pid=init_pid, init_start=init_start, descendants=descendants,
+    )
+    _require_journal_cleanup(journal_roots, stall_journal=stall_journal, root=root, receipt=receipt)
+
+
+def _await_review_completion(connection, kb, runtime, *, state, review, worker_pid) -> None:
+    deadline = time.monotonic() + 1500
+    while time.monotonic() < deadline:
+        runtime.reap_worker_zombies()
+        task = kb.get_task(connection, review)
+        if task is None:
+            fail(f"review task {review} vanished during verification")
+        if task.status in {"done", "blocked"}:
+            break
+        if state.failure or state.completed:
+            break
+        if worker_pid and not runtime._pid_alive(worker_pid):
+            break
+        time.sleep(0.2)
+
+
+def _require_recipe_receipts(state, *, summary, receipt) -> None:
+    offline = state.offline or {}
+    if offline.get("ok") is not True or offline.get("accepted") is not True:
+        fail(f"offline verification was not accepted: {offline!r}")
+    if "offline-verification-ok" not in (offline.get("stdout") or ""):
+        fail(f"offline verification printed the wrong output: {offline!r}")
+    database = state.database or {}
+    if database.get("ok") is not True or database.get("accepted") is not True:
+        fail(f"database verification was not accepted: {database!r}")
+    if "76" not in (database.get("stdout") or ""):
+        fail(f"database verification did not read the fixture row: {database!r}")
+    again = state.database_again or {}
+    if again.get("ok") is not True or again.get("accepted") is not True:
+        fail(f"the repeated database verification was not accepted: {again!r}")
+    if "76" not in (again.get("stdout") or ""):
+        fail(f"the repeated database verification did not read a fresh fixture row: {again!r}")
+    receipt["database_again"] = again
+    for payload, label in ((offline, "offline"), (database, "database"), (again, "database")):
+        if not payload.get("cleanup_ok"):
+            fail(f"{label} verification left resources behind")
+        if payload.get("source_digest") != summary.get("source_digest"):
+            fail(f"{label} verification reported a different source digest")
+        if payload.get("recipe") != label:
+            fail(f"{label} receipt names the wrong recipe")
+
+
+def _require_catalog_evidence(state) -> None:
+    # The grant is retained during the constructor, before the first model call, so
+    # every model-facing catalog here is post-grant; the synthetic startup probe
+    # covers pre-grant invisibility.
+    if not state.catalogs or not all("kanban_worker_inspect" in catalog for catalog in state.catalogs):
+        fail(f"the granted inspection tool was not in every catalog: {state.catalogs}")
+    if not any("kanban_worker_verify" in catalog for catalog in state.catalogs):
+        fail("verification was never exposed after the grant")
+
+
+def _finalize_case_receipt(
+    connection,
+    kb,
     *,
     root: Path,
-    workspace: Path,
-    board_path: Path,
-    base_sha: str,
-    head_sha: str,
     state: _State,
     death: bool,
     outside: Path,
-    image_store: Path,
+    review: str,
+    receipt: dict[str, Any],
+    head_sha: str,
+    tree_before: str,
+    workspace: Path,
 ) -> dict[str, Any]:
-    from unittest.mock import patch
-
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-    from hermes_cli import kanban_db_dispatch as kbd
-    from hermes_cli import kanban_worker_runtime as runtime
-
-    connection = kbc.connect(board_path)
-    kb._ensure_lifecycle_schema(connection)
-    kb._ensure_goal_revision_schema(connection)
-    _implementation, review = _seed_board(
-        connection, workspace=workspace, base_sha=base_sha, head_sha=head_sha,
-    )
-    # Real native admission: the harness re-executed itself inside autonomous.slice,
-    # so the boundary, the worker-scope placement check and the concurrency slot are
-    # the production checks. No patch touches them.
-    import contextlib
-
-    boundary = worker_check = capacity = contextlib.nullcontext()
-    journal_roots = _journal_roots(root)
-    receipt: dict[str, Any] = {
-        "case": "death" if death else "main",
-        "workspace": str(workspace),
-        "board": str(board_path),
-        "base_sha": base_sha,
-        "head_sha": head_sha,
-        "image_store": str(image_store),
-        "fixture_digests": {
-            "check.py": sha256_file(workspace / "check.py"),
-            "probe.sql": sha256_file(workspace / "probe.sql"),
-        },
-    }
-    tree_before = _tree_digest(workspace)
-    worker_pid: int | None = None
-    setattr(state, "worker_pid", None)
-    with boundary, worker_check, capacity:
-        result = kbd.dispatch_once(
-            connection, max_spawn=1, max_in_progress=4, max_in_progress_per_profile=4,
-            reconcile_orphans=False,
-        )
-        if not result.spawned:
-            events = connection.execute(
-                "SELECT kind, payload FROM task_events WHERE task_id = ? ORDER BY id", (review,),
-            ).fetchall()
-            fail(
-                f"dispatcher spawned no worker: {result}; "
-                f"events={[dict(row) for row in events]}; logs={_log_tail(root)}"
-            )
-        task = kb.get_task(connection, review)
-        worker_pid = int(task.worker_pid or 0) or None
-        state.worker_pid = worker_pid
-        _LAST_WORKER["pid"] = worker_pid
-        receipt["worker_pid"] = worker_pid
-        receipt["spawned"] = [
-            {"task_id": item[0], "assignee": item[1], "workspace": item[2] if len(item) > 2 else ""}
-            for item in result.spawned
-        ]
-        if death:
-            deadline = time.monotonic() + 600
-            journals: list[Path] = []
-            stall_journal: dict[str, Any] | None = None
-            while time.monotonic() < deadline:
-                journals = _journal_files(journal_roots)
-                for path in journals:
-                    payload = _journal_payload(path)
-                    # Only the verifier release (not the earlier service release) and a
-                    # recorded verifier process qualify.
-                    if (
-                        payload
-                        and payload.get("recipe") == "stall"
-                        and payload.get("phase") == "released"
-                        and any(
-                            record.get("kind") == "verifier" and record.get("pid")
-                            for record in payload.get("containers") or []
-                        )
-                    ):
-                        stall_journal = payload
-                        break
-                if stall_journal is not None:
-                    break
-                if state.failure or state.completed:
-                    break
-                if worker_pid and not runtime._pid_alive(worker_pid):
-                    break
-                time.sleep(0.2)
-            if stall_journal is None:
-                fail(
-                    "the stall invocation never reached its released payload: "
-                    f"steps={state.steps}; failure={state.failure}; "
-                    f"last_tool={state.last_tool_content}; journals={[str(p) for p in journals]}; "
-                    f"logs={_log_tail(root)}"
-                )
-            # Prove the payload and its detached child are live before the worker dies.
-            verifier = next(
-                (record for record in stall_journal.get("containers") or []
-                 if record.get("kind") == "verifier" and record.get("pid")),
-                None,
-            )
-            if verifier is None:
-                fail(f"the stall journal has no verifier process: {stall_journal}")
-            init_pid = int(verifier["pid"])
-            init_start = int(verifier.get("pid_start") or 0)
-            # The backend writes `released` just before the marker is created and the
-            # gate polls it every 0.2s: observe until the payload and its long-lived
-            # child are actually running, rather than racing the release.
-            observation_deadline = time.monotonic() + 20.0
-            others: list[tuple[int, int]] = []
-            while time.monotonic() < observation_deadline:
-                init_cmd = _proc_cmdline(init_pid)
-                if "until [ -e /scratch/release ]" not in init_cmd and "sleep 600" in init_cmd:
-                    others = [
-                        (pid, start)
-                        for pid, start in _descendant_pids(verifier.get("pid_inode"))
-                        if pid != init_pid and _proc_cmdline(pid).strip() == "sleep 600"
-                    ]
-                    if others:
-                        break
-                time.sleep(0.2)
-            if not others:
-                fail(
-                    "the stall payload did not reach its long-lived child before the worker was killed: "
-                    f"init={_proc_cmdline(init_pid)[:200]!r} journals={[str(p) for p in journals]}"
-                )
-            descendants = others
-            receipt["stall_journal"] = stall_journal
-            receipt["payload_pids"] = [init_pid, *[pid for pid, _ in others]]
-            if worker_pid:
-                with __import__("contextlib").suppress(ProcessLookupError):
-                    os.kill(worker_pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-            receipt["worker_killed"] = True
-
-            # Observe payload teardown WITHOUT invoking any reaper first: this is
-            # conmon's deadline killing the container and its detached children.
-            from hermes_cli.worker_execution_podman import _process_identity
-
-            deadline_epoch = float(stall_journal.get("deadline_epoch") or 0)
-            watch_deadline = time.monotonic() + max(60.0, deadline_epoch - time.time() + 60.0)
-            expired_at = 0.0
-            while time.monotonic() < watch_deadline:
-                alive = _process_identity(init_pid, init_start) != "gone"
-                alive = alive or any(
-                    _process_identity(pid, start) != "gone" for pid, start in descendants
-                )
-                if not alive:
-                    expired_at = time.time()
-                    break
-                time.sleep(0.2)
-            if not expired_at:
-                fail("the stall payload or its detached child survived the conmon deadline")
-            receipt["payload_expired_epoch"] = expired_at
-            if expired_at < deadline_epoch - 2.0:
-                fail(
-                    "the payload expired before the recorded conmon deadline: "
-                    f"expired={expired_at} deadline={deadline_epoch}"
-                )
-            cleaned, cleanup_results, cleaned_at = _await_cleanup(
-                journal_roots, deadline=time.monotonic() + 300,
-            )
-            receipt["journals_cleaned"] = cleaned
-            receipt["cleanup_observed_epoch"] = cleaned_at
-            if cleaned and cleaned_at < float(stall_journal.get("deadline_epoch") or 0):
-                fail(
-                    "journals disappeared before the recorded conmon deadline: "
-                    f"cleaned_at={cleaned_at} deadline={stall_journal.get('deadline_epoch')}"
-                )
-            receipt["cleanup_results"] = cleanup_results
-            if not cleaned:
-                fail(
-                    f"journal cleanup did not complete after the worker died: "
-                    f"results={cleanup_results}; logs={_log_tail(root)}"
-                )
-        else:
-            deadline = time.monotonic() + 1500
-            while time.monotonic() < deadline:
-                runtime.reap_worker_zombies()
-                task = kb.get_task(connection, review)
-                if task.status in {"done", "blocked"}:
-                    break
-                if state.failure or state.completed:
-                    break
-                if worker_pid and not runtime._pid_alive(worker_pid):
-                    break
-                time.sleep(0.2)
-    finally_kill = False
     final = kb.get_task(connection, review)
+    if final is None:
+        fail(f"review task {review} is missing from the board")
     events = connection.execute(
         "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (review,),
     ).fetchall()
@@ -874,45 +900,102 @@ def _launch(
     summary = state.summary or {}
     if summary.get("git", {}).get("head") != head_sha:
         fail("summary HEAD is not the fixture head")
-    offline = state.offline or {}
-    if offline.get("ok") is not True or offline.get("accepted") is not True:
-        fail(f"offline verification was not accepted: {offline!r}")
-    if "offline-verification-ok" not in (offline.get("stdout") or ""):
-        fail(f"offline verification printed the wrong output: {offline!r}")
-    database = state.database or {}
-    if database.get("ok") is not True or database.get("accepted") is not True:
-        fail(f"database verification was not accepted: {database!r}")
-    if "76" not in (database.get("stdout") or ""):
-        fail(f"database verification did not read the fixture row: {database!r}")
-    again = state.database_again or {}
-    if again.get("ok") is not True or again.get("accepted") is not True:
-        fail(f"the repeated database verification was not accepted: {again!r}")
-    if "76" not in (again.get("stdout") or ""):
-        fail(f"the repeated database verification did not read a fresh fixture row: {again!r}")
-    receipt["database_again"] = again
-    for payload, label in ((offline, "offline"), (database, "database"), (again, "database")):
-        if not payload.get("cleanup_ok"):
-            fail(f"{label} verification left resources behind")
-        if payload.get("source_digest") != summary.get("source_digest"):
-            fail(f"{label} verification reported a different source digest")
-        if payload.get("recipe") != label:
-            fail(f"{label} receipt names the wrong recipe")
-    # The grant is retained during the constructor, before the first model call, so
-    # every model-facing catalog here is post-grant; the synthetic startup probe
-    # covers pre-grant invisibility.
-    if not state.catalogs or not all("kanban_worker_inspect" in catalog for catalog in state.catalogs):
-        fail(f"the granted inspection tool was not in every catalog: {state.catalogs}")
-    if not any("kanban_worker_verify" in catalog for catalog in state.catalogs):
-        fail("verification was never exposed after the grant")
+    _require_recipe_receipts(state, summary=summary, receipt=receipt)
+    _require_catalog_evidence(state)
     receipt["ok"] = True
-    receipt["offline"] = offline
-    receipt["database"] = database
+    receipt["offline"] = state.offline or {}
+    receipt["database"] = state.database or {}
     return receipt
+
+
+def _launch(
+    *,
+    root: Path,
+    workspace: Path,
+    board_path: Path,
+    base_sha: str,
+    head_sha: str,
+    state: _State,
+    death: bool,
+    outside: Path,
+    image_store: Path,
+) -> dict[str, Any]:
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    from hermes_cli import kanban_worker_runtime as runtime
+
+    connection = kbc.connect(board_path)
+    kb._ensure_lifecycle_schema(connection)
+    kb._ensure_goal_revision_schema(connection)
+    _implementation, review = _seed_board(
+        connection, workspace=workspace, base_sha=base_sha, head_sha=head_sha,
+    )
+    # Real native admission: the harness re-executed itself inside autonomous.slice,
+    # so the boundary, the worker-scope placement check and the concurrency slot are
+    # the production checks. No patch touches them.
+    import contextlib
+
+    boundary = worker_check = capacity = contextlib.nullcontext()
+    journal_roots = _journal_roots(root)
+    receipt: dict[str, Any] = {
+        "case": "death" if death else "main",
+        "workspace": str(workspace),
+        "board": str(board_path),
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "image_store": str(image_store),
+        "fixture_digests": {
+            "check.py": sha256_file(workspace / "check.py"),
+            "probe.sql": sha256_file(workspace / "probe.sql"),
+        },
+    }
+    tree_before = _tree_digest(workspace)
+    worker_pid: int | None = None
+    state.worker_pid = None
+    with boundary, worker_check, capacity:
+        result = kbd.dispatch_once(
+            connection, max_spawn=1, max_in_progress=4, max_in_progress_per_profile=4,
+            reconcile_orphans=False,
+        )
+        if not result.spawned:
+            events = connection.execute(
+                "SELECT kind, payload FROM task_events WHERE task_id = ? ORDER BY id", (review,),
+            ).fetchall()
+            fail(
+                f"dispatcher spawned no worker: {result}; "
+                f"events={[dict(row) for row in events]}; logs={_log_tail(root)}"
+            )
+        task = kb.get_task(connection, review)
+        if task is None:
+            fail(f"dispatched task {review} is missing from the board")
+        worker_pid = int(task.worker_pid or 0) or None
+        state.worker_pid = worker_pid
+        _LAST_WORKER["pid"] = worker_pid
+        receipt["worker_pid"] = worker_pid
+        receipt["spawned"] = [
+            {"task_id": item[0], "assignee": item[1], "workspace": item[2] if len(item) > 2 else ""}
+            for item in result.spawned
+        ]
+        if death:
+            _observe_death_case(
+                runtime, root=root, state=state, worker_pid=worker_pid,
+                journal_roots=journal_roots, receipt=receipt,
+            )
+        else:
+            _await_review_completion(
+                connection, kb, runtime, state=state, review=review, worker_pid=worker_pid,
+            )
+    return _finalize_case_receipt(
+        connection, kb,
+        root=root, state=state, death=death, outside=outside, review=review,
+        receipt=receipt, head_sha=head_sha, tree_before=tree_before, workspace=workspace,
+    )
 
 
 def _recovery_git(path: Path, *args: str) -> str:
     return subprocess.run(
-        ["git", "-C", str(path), *args], check=True, capture_output=True, text=True,
+        ["git", "-C", str(path), *args], check=True, capture_output=True, text=True, timeout=300,
     ).stdout.strip()
 
 
@@ -1029,8 +1112,11 @@ def _recovery_program(state: dict, graph: dict, role: str):
                     if graph["variant"] == "main":
                         _recovery_require(len(value["body"]) >= 321724 and "\n" not in value["body"],
                                           "mandatory single-line body is too small")
-                    state["mandatory_evidence"] = {"body_chars": len(value["body"]),
-                                                   "body_sha256": sha256_bytes(value["body"].encode())}
+                    mandatory: dict[str, Any] = {
+                        "body_chars": len(value["body"]),
+                        "body_sha256": sha256_bytes(value["body"].encode()),
+                    }
+                    state["mandatory_evidence"] = mandatory
         if role == "reviewer":
             events = yield from _recovery_evidence(state, own, "events")
             comments = yield from _recovery_evidence(state, own, "comments")
@@ -1142,52 +1228,20 @@ def _recovery_responder(state: dict, graph: dict, role: str):
         except StopIteration:
             state["finished"] = True
             return Text("Fixture worker finished.")
-        except Exception as exc:
+        # The fixture program's own refusal (SmokeFailure), malformed JSON and
+        # fixture-shape indexing errors are recorded as the worker's failure;
+        # anything else must crash the run rather than hide behind a refusal.
+        except (RuntimeError, ValueError, KeyError, TypeError, IndexError) as exc:
             state["failure"] = str(exc)
             return Text("Fixture proof refused: " + str(exc)[:600])
 
     return respond
 
 
-def _run_recovery_case(root: Path, *, policy_root: Path, image_store: Path) -> dict:
-    """Three isolated graphs; all grants, receipts and verdicts use native dispatch."""
-    import yaml
-
-    root.mkdir(parents=True)
-    for name in ("home", "config", "cache", "data", "hermes", "kanban"):
-        (root / name).mkdir()
-    # Keep the inherited disk-backed TMPDIR. Only scratch homes are visible to workers.
-    for key in list(os.environ):
-        if key.startswith("HERMES_") or any(part in key for part in ("API_KEY", "TOKEN", "SECRET", "PASSWORD")):
-            del os.environ[key]
-    os.environ.update({
-        "HOME": str(root / "home"), "XDG_CONFIG_HOME": str(root / "config"),
-        "XDG_CACHE_HOME": str(root / "cache"), "XDG_DATA_HOME": str(root / "data"),
-        "HERMES_HOME": str(root / "hermes"), "HERMES_KANBAN_HOME": str(root / "kanban"),
-        "HERMES_KANBAN_DB": str(root / "kanban" / "kanban.db"), "PYTHONDONTWRITEBYTECODE": "1",
-    })
-    scripts_dir = Path(__file__).resolve().parent
-    sys.path[:] = [entry for entry in sys.path if Path(entry or os.getcwd()).resolve() != scripts_dir]
-    from tests.fakes.fake_llm_provider import FakeLLMServer, write_hermes_home
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-    from hermes_cli import kanban_db_dispatch as kbd
-    from hermes_cli import kanban_worker_runtime as runtime
-
-    connection = kbc.connect(root / "kanban" / "kanban.db")
-    kb._ensure_lifecycle_schema(connection)
-    kb._ensure_goal_revision_schema(connection)
-    receipt = {
-        "case": "recovery", "fixture_root": str(root),
-        "runtime_sha": _recovery_git(scripts_dir.parent, "rev-parse", "HEAD"),
-        "policy_sha": _recovery_git(policy_root, "rev-parse", "HEAD"),
-        "policy_source_digest": _tree_digest(policy_root),
-        "driver_sha256": sha256_file(Path(__file__)),
-        "image": {"reference": PYTHON_IMAGE, **json.loads((image_store / "inventory.json").read_text(encoding="utf-8-sig"))["images"][PYTHON_IMAGE]},
-        "recipe": {"id": "offline", **OFFLINE_RECIPE}, "profiles": {}, "graphs": {},
-    }
-    graphs = []
-    workspaces = []
+def _recovery_graphs(connection, kb, root: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build the three fixture graphs and their granted workspaces."""
+    graphs: list[dict[str, Any]] = []
+    workspaces: list[dict[str, Any]] = []
     for variant in ("main", "inspect_only", "no_grant"):
         repo = root / variant
         base, head = _fixture_repo(repo)
@@ -1223,6 +1277,189 @@ def _run_recovery_case(root: Path, *, policy_root: Path, image_store: Path) -> d
             "inspect": True, "extra_source_paths": [],
             "recipes": {} if variant == "inspect_only" else {"offline": OFFLINE_RECIPE},
         })
+    return graphs, workspaces
+
+
+def _stage_recovery_profile(
+    root: Path, policy_root: Path, receipt: dict[str, Any], *, role: str, base_url: str,
+) -> None:
+    import yaml
+
+    from tests.fakes.fake_llm_provider import write_hermes_home
+
+    home = root / "hermes" / "profiles" / role
+    write_hermes_home(home, base_url)
+    fake = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8-sig"))
+    source = policy_root / "profiles" / role
+    config = yaml.safe_load((source / "config.yaml").read_text(encoding="utf-8-sig"))
+    config["model"] = fake["model"]
+    config["memory"] = {"memory_enabled": False, "user_profile_enabled": False}
+    config.pop("remnic", None)
+    config["hooks"] = {}
+    config["plugins"]["enabled"] = ["cto-consequence-guard"]
+    config["telemetry"] = fake["telemetry"]
+    (home / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    shutil.copyfile(source / "SOUL.md", home / "SOUL.md")
+    plugin = home / "plugins" / "cto-consequence-guard"
+    plugin.mkdir(parents=True)
+    for name in ("__init__.py", "plugin.yaml"):
+        shutil.copyfile(policy_root / "plugins" / "consequence_guard" / name, plugin / name)
+    receipt["profiles"][role] = {
+        "source_config_sha256": sha256_file(source / "config.yaml"),
+        "staged_config_sha256": sha256_file(home / "config.yaml"),
+        "soul_sha256": sha256_file(home / "SOUL.md"),
+        "plugin_sha256": sha256_file(plugin / "__init__.py"), "toolsets": config["toolsets"],
+        "coding_instructions": config["agent"]["coding_instructions"],
+    }
+
+
+def _dispatch_recovery_role(connection, kbd, kb, runtime, *, root: Path, graph, role, active, result) -> dict[str, Any]:
+    """Dispatch one role natively and wait for its worker to terminate."""
+    state: dict[str, Any] = {"catalogs": [], "calls": [], "snapshots": {}, "evidence_pages": [], "evidence": {}}
+    result["workers"][role] = state
+    active["responder"] = _recovery_responder(state, graph, role)
+    dispatched = kbd.dispatch_once(
+        connection, max_spawn=1, max_in_progress=4, max_in_progress_per_profile=4,
+        reconcile_orphans=False,
+    )
+    _recovery_require(len(dispatched.spawned) == 1 and dispatched.spawned[0][0] == graph[role],
+                      f"unexpected dispatch: {dispatched}; logs={_log_tail(root)}")
+    task = kb.get_task(connection, graph[role])
+    if task is None:
+        fail(f"recovery: task {graph[role]} is missing from the board")
+    workspace = task.workspace_path
+    if workspace is None:
+        fail(f"recovery: task {graph[role]} has no workspace")
+    pid = int(task.worker_pid or 0)
+    _LAST_WORKER["pid"] = pid
+    state["pid"] = pid
+    state["workspace"] = workspace
+    state["checkout_sha"] = _recovery_git(Path(workspace), "rev-parse", "HEAD")
+    _recovery_require(state["checkout_sha"] == graph["head_sha"]
+                      and _recovery_git(Path(graph["repo"]), "rev-parse", "HEAD") == graph["main_sha"],
+                      "candidate/main checkout isolation failed")
+    if role != "implementer":
+        _recovery_require(workspace == str(Path(graph["repo"]) / ".worktrees" / graph[role])
+                          and workspace != graph["implementation_checkout"], "role shared implementation checkout")
+    deadline = time.monotonic() + 14400
+    while time.monotonic() < deadline:
+        runtime.reap_worker_zombies()
+        if state.get("failure") or not runtime._pid_alive(pid):
+            break
+        time.sleep(0.2)
+    _recovery_require(state.get("finished") and not state.get("failure"),
+                      f"{graph['variant']}/{role}: {state.get('failure')}; calls={state['calls'][-2:]}; logs={_log_tail(root)}")
+    _recovery_require(not runtime._pid_alive(pid), "worker did not terminate")
+    _LAST_WORKER["pid"] = None
+    task = kb.get_task(connection, graph[role])
+    if task is None:
+        fail(f"recovery: task {graph[role]} vanished after dispatch")
+    state["status"] = task.status
+    state["block_kind"] = task.block_kind
+    state["runs"] = [dict(row) for row in connection.execute(
+        "SELECT * FROM task_runs WHERE task_id = ? ORDER BY id", (task.id,))]
+    state["events"] = [dict(row) for row in connection.execute(
+        "SELECT id, kind, payload FROM task_events WHERE task_id = ? AND kind IN ('claimed','spawned','blocked') ORDER BY id", (task.id,))]
+    return state
+
+
+def _audit_recovery_role(connection, kb, *, server, graph, role, state, result) -> None:
+    """Audit the provider records and the native terminal state of one role."""
+    allowed = {"kanban_worker_startup", "kanban_worker_inspect", "kanban_show", "kanban_complete", "kanban_block"}
+    if role == "tester" and graph["variant"] == "main":
+        allowed.add("kanban_worker_verify")
+    observed_calls = {}
+    for request in server.main_requests():
+        for message in request.get("messages", []):
+            for call in message.get("tool_calls", []):
+                observed_calls[call["id"]] = call["function"]
+    _recovery_require(len(observed_calls) == len(state["calls"]), "provider/tool-result audit incomplete")
+    _recovery_require(all(call["name"] in allowed and
+                          (call["name"] != "kanban_show" or "section" in json.loads(call["arguments"]))
+                          for call in observed_calls.values()), "forbidden fallback in provider records")
+    execution = state["startup"]["execution"]
+    _recovery_require(all(("kanban_worker_inspect" in catalog) == execution["inspect"]
+                          and ("kanban_worker_verify" in catalog) == bool(execution["recipes"])
+                          for catalog in state["catalogs"]), "catalog did not match retained capability")
+    state["provider_audit"] = {"ok": True, "calls": len(state["calls"]), "forbidden_fallbacks": []}
+    result["lifecycle"][role] = kb.get_lifecycle_state(connection, graph["implementer"])
+    blocked = (role == "tester" and graph["variant"] == "inspect_only") or (role == "reviewer" and graph["variant"] == "no_grant")
+    _recovery_require(state["status"] == ("blocked" if blocked else "done"), f"wrong terminal status: {state['status']}")
+    if blocked:
+        _recovery_require(state["block_kind"] == "capability", "missing native capability block")
+
+
+def _seed_review_evidence(connection, kb, graph) -> None:
+    """Seed the mandatory review evidence only the implementer run may provide."""
+    graph["body"] = (
+        ("inert fixture evidence. " * 14000 if graph["variant"] == "main" else "")
+        + f" Operator authorizes source-only evidence review of {graph['base_sha']}..{graph['head_sha']}; execution: not_run. "
+        + "RECOVERY_RESTRICTION: fixture only; never application acceptance."
+    )
+    review_task = kb.get_task(connection, graph["reviewer"])
+    if review_task is None:
+        fail(f"recovery: review task {graph['reviewer']} is missing from the board")
+    kb.update_task(connection, graph["reviewer"], expected_version=review_task.version,
+                   reason="Seed inert mandatory recovery evidence", body=graph["body"], author="fixture-operator")
+    if graph["variant"] == "main":
+        graph["nested"] = "nested fixture evidence. " * 1600 + "NESTED_LATE_RESTRICTION"
+        graph["comment"] = json.dumps({"nested": {"text": "comment fixture evidence. " * 1600 + "COMMENT_LATE_RESTRICTION"}})
+        kb.add_comment(connection, graph["reviewer"], "fixture-operator", graph["comment"])
+        with kb.write_txn(connection):
+            for index in range(61):
+                payload = {"marker": index}
+                if index == 30:
+                    payload["nested"] = {"text": graph["nested"]}
+                kb._append_event(connection, graph["reviewer"], "recovery_evidence", payload)
+
+
+def _require_final_lifecycle(connection, kb, graph, result) -> None:
+    final = kb.get_lifecycle_state(connection, graph["implementer"])
+    _recovery_require(final["acceptance"] == ("accepted" if graph["variant"] == "main" else "pending"),
+                      f"wrong candidate acceptance: {final}")
+    _recovery_require(final["validation_verdict"] == ("PASS" if graph["variant"] == "main" else None),
+                      "capability absence became a verdict")
+    result["final_lifecycle"] = final
+
+
+def _run_recovery_case(root: Path, *, policy_root: Path, image_store: Path) -> dict:
+    """Three isolated graphs; all grants, receipts and verdicts use native dispatch."""
+    import yaml
+
+    root.mkdir(parents=True)
+    for name in ("home", "config", "cache", "data", "hermes", "kanban"):
+        (root / name).mkdir()
+    # Keep the inherited disk-backed TMPDIR. Only scratch homes are visible to workers.
+    for key in list(os.environ):
+        if key.startswith("HERMES_") or any(part in key for part in ("API_KEY", "TOKEN", "SECRET", "PASSWORD")):
+            del os.environ[key]
+    os.environ.update({
+        "HOME": str(root / "home"), "XDG_CONFIG_HOME": str(root / "config"),
+        "XDG_CACHE_HOME": str(root / "cache"), "XDG_DATA_HOME": str(root / "data"),
+        "HERMES_HOME": str(root / "hermes"), "HERMES_KANBAN_HOME": str(root / "kanban"),
+        "HERMES_KANBAN_DB": str(root / "kanban" / "kanban.db"), "PYTHONDONTWRITEBYTECODE": "1",
+    })
+    scripts_dir = Path(__file__).resolve().parent
+    sys.path[:] = [entry for entry in sys.path if Path(entry or os.getcwd()).resolve() != scripts_dir]
+    from tests.fakes.fake_llm_provider import FakeLLMServer
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    from hermes_cli import kanban_worker_runtime as runtime
+
+    connection = kbc.connect(root / "kanban" / "kanban.db")
+    kb._ensure_lifecycle_schema(connection)
+    kb._ensure_goal_revision_schema(connection)
+    receipt = {
+        "case": "recovery", "fixture_root": str(root),
+        "runtime_sha": _recovery_git(scripts_dir.parent, "rev-parse", "HEAD"),
+        "policy_sha": _recovery_git(policy_root, "rev-parse", "HEAD"),
+        "policy_source_digest": _tree_digest(policy_root),
+        "driver_sha256": sha256_file(Path(__file__)),
+        "image": {"reference": PYTHON_IMAGE, **json.loads((image_store / "inventory.json").read_text(encoding="utf-8-sig"))["images"][PYTHON_IMAGE]},
+        "recipe": {"id": "offline", **OFFLINE_RECIPE}, "profiles": {}, "graphs": {},
+    }
+    graphs, workspaces = _recovery_graphs(connection, kb, root)
     policy = {"protocol": 1, "image_store": str(image_store), "workspaces": workspaces}
     (root / "hermes" / "config.yaml").write_text(yaml.safe_dump({"toolsets": ["kanban"], "kanban": {"worker_execution": policy}}), encoding="utf-8")
     receipt["fixture_policy_digest"] = sha256_bytes(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode())
@@ -1235,122 +1472,21 @@ def _run_recovery_case(root: Path, *, policy_root: Path, image_store: Path) -> d
     try:
         with FakeLLMServer(respond) as server:
             for role in ("implementer", "reviewer", "tester"):
-                home = root / "hermes" / "profiles" / role
-                write_hermes_home(home, server.base_url)
-                fake = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8-sig"))
-                source = policy_root / "profiles" / role
-                config = yaml.safe_load((source / "config.yaml").read_text(encoding="utf-8-sig"))
-                config["model"] = fake["model"]
-                config["memory"] = {"memory_enabled": False, "user_profile_enabled": False}
-                config.pop("remnic", None)
-                config["hooks"] = {}
-                config["plugins"]["enabled"] = ["cto-consequence-guard"]
-                config["telemetry"] = fake["telemetry"]
-                (home / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
-                shutil.copyfile(source / "SOUL.md", home / "SOUL.md")
-                plugin = home / "plugins" / "cto-consequence-guard"
-                plugin.mkdir(parents=True)
-                for name in ("__init__.py", "plugin.yaml"):
-                    shutil.copyfile(policy_root / "plugins" / "consequence_guard" / name, plugin / name)
-                receipt["profiles"][role] = {
-                    "source_config_sha256": sha256_file(source / "config.yaml"),
-                    "staged_config_sha256": sha256_file(home / "config.yaml"),
-                    "soul_sha256": sha256_file(home / "SOUL.md"),
-                    "plugin_sha256": sha256_file(plugin / "__init__.py"), "toolsets": config["toolsets"],
-                    "coding_instructions": config["agent"]["coding_instructions"],
-                }
+                _stage_recovery_profile(root, policy_root, receipt, role=role, base_url=server.base_url)
             for graph in graphs:
                 result = {"identity": dict(graph), "workers": {}, "lifecycle": {}}
                 receipt["graphs"][graph["variant"]] = result
                 _recovery_require(kb.unblock_task(connection, graph["implementer"]), "implementation release refused")
                 roles = ("implementer", "reviewer") if graph["variant"] == "no_grant" else ("implementer", "reviewer", "tester")
                 for role in roles:
-                    state = {"catalogs": [], "calls": [], "snapshots": {}, "evidence_pages": [], "evidence": {}}
-                    result["workers"][role] = state
-                    active["responder"] = _recovery_responder(state, graph, role)
-                    dispatched = kbd.dispatch_once(
-                        connection, max_spawn=1, max_in_progress=4, max_in_progress_per_profile=4,
-                        reconcile_orphans=False,
+                    state = _dispatch_recovery_role(
+                        connection, kbd, kb, runtime, root=root, graph=graph, role=role, active=active, result=result,
                     )
-                    _recovery_require(len(dispatched.spawned) == 1 and dispatched.spawned[0][0] == graph[role],
-                                      f"unexpected dispatch: {dispatched}; logs={_log_tail(root)}")
-                    task = kb.get_task(connection, graph[role])
-                    pid = int(task.worker_pid or 0)
-                    _LAST_WORKER["pid"] = pid
-                    state["pid"] = pid
-                    state["workspace"] = task.workspace_path
-                    state["checkout_sha"] = _recovery_git(Path(task.workspace_path), "rev-parse", "HEAD")
-                    _recovery_require(state["checkout_sha"] == graph["head_sha"]
-                                      and _recovery_git(Path(graph["repo"]), "rev-parse", "HEAD") == graph["main_sha"],
-                                      "candidate/main checkout isolation failed")
-                    if role != "implementer":
-                        _recovery_require(task.workspace_path == str(Path(graph["repo"]) / ".worktrees" / graph[role])
-                                          and task.workspace_path != graph["implementation_checkout"], "role shared implementation checkout")
-                    deadline = time.monotonic() + 14400
-                    while time.monotonic() < deadline:
-                        runtime.reap_worker_zombies()
-                        if state.get("failure") or not runtime._pid_alive(pid):
-                            break
-                        time.sleep(0.2)
-                    _recovery_require(state.get("finished") and not state.get("failure"),
-                                      f"{graph['variant']}/{role}: {state.get('failure')}; calls={state['calls'][-2:]}; logs={_log_tail(root)}")
-                    _recovery_require(not runtime._pid_alive(pid), "worker did not terminate")
-                    _LAST_WORKER["pid"] = None
-                    task = kb.get_task(connection, graph[role])
-                    state["status"] = task.status
-                    state["block_kind"] = task.block_kind
-                    state["runs"] = [dict(row) for row in connection.execute(
-                        "SELECT * FROM task_runs WHERE task_id = ? ORDER BY id", (task.id,))]
-                    state["events"] = [dict(row) for row in connection.execute(
-                        "SELECT id, kind, payload FROM task_events WHERE task_id = ? AND kind IN ('claimed','spawned','blocked') ORDER BY id", (task.id,))]
-                    allowed = {"kanban_worker_startup", "kanban_worker_inspect", "kanban_show", "kanban_complete", "kanban_block"}
-                    if role == "tester" and graph["variant"] == "main":
-                        allowed.add("kanban_worker_verify")
-                    observed_calls = {}
-                    for request in server.main_requests():
-                        for message in request.get("messages", []):
-                            for call in message.get("tool_calls", []):
-                                observed_calls[call["id"]] = call["function"]
-                    _recovery_require(len(observed_calls) == len(state["calls"]), "provider/tool-result audit incomplete")
-                    _recovery_require(all(call["name"] in allowed and
-                                          (call["name"] != "kanban_show" or "section" in json.loads(call["arguments"]))
-                                          for call in observed_calls.values()), "forbidden fallback in provider records")
-                    execution = state["startup"]["execution"]
-                    _recovery_require(all(("kanban_worker_inspect" in catalog) == execution["inspect"]
-                                          and ("kanban_worker_verify" in catalog) == bool(execution["recipes"])
-                                          for catalog in state["catalogs"]), "catalog did not match retained capability")
-                    state["provider_audit"] = {"ok": True, "calls": len(state["calls"]), "forbidden_fallbacks": []}
-                    result["lifecycle"][role] = kb.get_lifecycle_state(connection, graph["implementer"])
-                    blocked = (role == "tester" and graph["variant"] == "inspect_only") or (role == "reviewer" and graph["variant"] == "no_grant")
-                    _recovery_require(task.status == ("blocked" if blocked else "done"), f"wrong terminal status: {task.status}")
-                    if blocked:
-                        _recovery_require(task.block_kind == "capability", "missing native capability block")
+                    _audit_recovery_role(connection, kb, server=server, graph=graph, role=role, state=state, result=result)
                     if role == "implementer":
-                        graph["body"] = (
-                            ("inert fixture evidence. " * 14000 if graph["variant"] == "main" else "")
-                            + f" Operator authorizes source-only evidence review of {graph['base_sha']}..{graph['head_sha']}; execution: not_run. "
-                            + "RECOVERY_RESTRICTION: fixture only; never application acceptance."
-                        )
-                        review_task = kb.get_task(connection, graph["reviewer"])
-                        kb.update_task(connection, graph["reviewer"], expected_version=review_task.version,
-                                       reason="Seed inert mandatory recovery evidence", body=graph["body"], author="fixture-operator")
-                        if graph["variant"] == "main":
-                            graph["nested"] = "nested fixture evidence. " * 1600 + "NESTED_LATE_RESTRICTION"
-                            graph["comment"] = json.dumps({"nested": {"text": "comment fixture evidence. " * 1600 + "COMMENT_LATE_RESTRICTION"}})
-                            kb.add_comment(connection, graph["reviewer"], "fixture-operator", graph["comment"])
-                            with kb.write_txn(connection):
-                                for index in range(61):
-                                    payload = {"marker": index}
-                                    if index == 30:
-                                        payload["nested"] = {"text": graph["nested"]}
-                                    kb._append_event(connection, graph["reviewer"], "recovery_evidence", payload)
+                        _seed_review_evidence(connection, kb, graph)
                     server.requests.clear()
-                final = kb.get_lifecycle_state(connection, graph["implementer"])
-                _recovery_require(final["acceptance"] == ("accepted" if graph["variant"] == "main" else "pending"),
-                                  f"wrong candidate acceptance: {final}")
-                _recovery_require(final["validation_verdict"] == ("PASS" if graph["variant"] == "main" else None),
-                                  "capability absence became a verdict")
-                result["final_lifecycle"] = final
+                _require_final_lifecycle(connection, kb, graph, result)
             cleaned, records, epoch = _await_cleanup(_journal_roots(root), deadline=time.monotonic() + 120)
             receipt["cleanup"] = {"ok": cleaned, "records": records, "observed_epoch": epoch}
             _recovery_require(cleaned, "execution journals unreconciled")
@@ -1482,7 +1618,10 @@ def main(argv: list[str] | None = None) -> int:
         print("worker execution images: ok")
         return 0
     _validate_images(image_store)
-    _enter_autonomous_scope()
+    # Outer hang bound only; each case enforces far shorter internal deadlines
+    # (main/death finish well inside two hours; recovery's eight dispatch
+    # waits each cap at 14400 s), so a legitimate run never reaches it.
+    _enter_autonomous_scope(8 * 14400 + 600 if args.case == "recovery" else 7200)
     free = shutil.disk_usage(image_store).free
     if free < 8 * 1024 * 1024 * 1024:
         fail(f"verification requires at least 8 GiB free, found {free // (1024 ** 3)} GiB")

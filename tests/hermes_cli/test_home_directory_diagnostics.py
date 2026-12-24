@@ -1,10 +1,15 @@
 """Home initialization must respect operator-owned links and diagnose storage."""
 import stat
-from pathlib import Path
 
 import pytest
 
+import hermes_constants
 from hermes_cli import config
+
+
+@pytest.fixture(autouse=True)
+def _native_directory_permissions(monkeypatch):
+    monkeypatch.setattr(hermes_constants, "_detect_container", lambda: False)
 
 
 @pytest.mark.platforms("linux")
@@ -29,7 +34,8 @@ def test_unavailable_directory_links_are_diagnosed_without_creating_targets(tmp_
     assert not target.parent.exists()
     assert str(home) not in config._HERMES_HOME_ENSURED
 
-    target.mkdir(parents=True, mode=0o750)
+    target.mkdir(parents=True)
+    target.chmod(0o750)
     config.ensure_hermes_home()
     assert link.is_symlink() and target.stat().st_mode & 0o777 == 0o750
     assert str(home) in config._HERMES_HOME_ENSURED
@@ -40,13 +46,15 @@ def test_unavailable_directory_links_are_diagnosed_without_creating_targets(tmp_
 def test_initialization_preserves_external_directory_modes(tmp_path, monkeypatch, linked):
     home = tmp_path / "hermes"
     target = tmp_path / "shared"
-    target.mkdir(mode=0o750)
+    target.mkdir()
+    target.chmod(0o750)
     if linked == "home":
         home.symlink_to(target, target_is_directory=True)
     else:
         home.mkdir()
     curator = target / "curator"
-    curator.mkdir(mode=0o750)
+    curator.mkdir()
+    curator.chmod(0o750)
     if linked == "logs":
         (home / "logs").symlink_to(target, target_is_directory=True)
     monkeypatch.setattr(config, "get_hermes_home", lambda: home)
@@ -86,9 +94,12 @@ def test_symlinked_parent_above_home_is_not_an_operator_home_link(
     alias.symlink_to(real_root, target_is_directory=True)
     home = alias / "hermes"
     if existing:
-        home.mkdir(parents=True, mode=0o755)
+        home.mkdir(parents=True)
+        home.chmod(0o755)
         for name in config._HERMES_HOME_SUBDIRS:
-            (home / name).mkdir(mode=0o755)
+            directory = home / name
+            directory.mkdir()
+            directory.chmod(0o755)
         assert stat.S_IMODE(home.stat().st_mode) == 0o755
 
     monkeypatch.setattr(config, "get_hermes_home", lambda: home)
@@ -112,8 +123,10 @@ def test_aliased_parent_still_leaves_an_operator_home_link_alone(tmp_path, monke
     alias = tmp_path / "alias"
     alias.symlink_to(real_root, target_is_directory=True)
     shared = real_root / "shared"
-    shared.mkdir(mode=0o750)
-    (shared / "curator").mkdir(mode=0o750)
+    shared.mkdir()
+    shared.chmod(0o750)
+    (shared / "curator").mkdir()
+    (shared / "curator").chmod(0o750)
     home = alias / "hermes"
     home.symlink_to(shared, target_is_directory=True)
 

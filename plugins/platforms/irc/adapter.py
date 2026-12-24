@@ -24,20 +24,26 @@ from gateway.platforms._shared import (
     coerce_port, get_scoped_secret as _get_scoped_secret, seed_extra_from_env as _seed_extra_from_env, send_error
 )
 from agent.i18n import t
-from gateway.platforms.base import BasePlatformAdapter, SendResult
+from gateway.platforms.base import BasePlatformAdapter, ExtractedResponse, SendResult
 from gateway.platforms.helpers import cancel_task
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.config import Platform
 from gateway.irc_coordination import (
     AGENT_ACCOUNTS, ALLOWED_ACCOUNTS, COORDINATION_ENDPOINTS, DEDUPE_SECONDS, HELLO_REPLY_INTERVAL,
-    HOSTS, HUMAN_ACCOUNT, INBOX_LIMIT, INBOX_READ_LIMIT, REQUESTS_PER_MINUTE, REQUIRED_CAPS,
-    REQUEST_TIMEOUT, REPLY_TIMEOUT, TUNNEL_COORDINATION_ENDPOINT, ResponseAssembly,
-    coordination_state, format_hello, format_note, format_request, normalize_body,
+    HUMAN_ACCOUNT, INBOX_LIMIT, INBOX_READ_LIMIT, REQUESTS_PER_MINUTE, REQUIRED_CAPS,
+    REQUEST_TIMEOUT, REPLY_TIMEOUT, TUNNEL_COORDINATION_ENDPOINT, coordination_state,
+    irc_platform_config, record_irc_startup_route,
+)
+from gateway.irc_wire import (
+    HOSTS, ResponseAssembly, format_hello, format_note, format_request, normalize_body,
     parse_address, parse_hello, parse_note, parse_request, response_lines, settle_peer_result,
 )
 
 
 logger = logging.getLogger(__name__)
+
+# Consultations are retired; only offline historical tests replace this release constant.
+_CONSULTATIONS_ENABLED = False
 
 _TRUTHY = {"1", "true", "yes"}
 _EOF = object()  # _standalone_send: server closed the connection
@@ -102,9 +108,9 @@ def _server_channel(config) -> tuple:
     return _env_or_extra(extra, "IRC_SERVER", "server"), _env_or_extra(extra, "IRC_CHANNEL", "channel")
 
 
-def _chunk_paragraph(paragraph: str, limit: int) -> List[str]:
+def _chunk_paragraph(paragraph: str, limit: int) -> list[str]:
     """Split one line into UTF-8 chunks of at most ``limit`` bytes, preferring space boundaries."""
-    chunks: List[str] = []
+    chunks: list[str] = []
     while paragraph:
         if len(paragraph.encode("utf-8")) <= limit:
             chunks.append(paragraph)
@@ -127,10 +133,10 @@ def _chunk_paragraph(paragraph: str, limit: int) -> List[str]:
 
 def _privmsg_budget(target: str) -> int:
     """Payload bytes left in a 510-byte line after ``PRIVMSG <target> :`` and CRLF."""
-    return 510 - (len(f"PRIVMSG {target} :".encode("utf-8")) + 2)
+    return 510 - (len(f"PRIVMSG {target} :".encode()) + 2)
 
 
-def _split_lines(paragraphs, limit: int) -> List[str]:
+def _split_lines(paragraphs, limit: int) -> list[str]:
     return [chunk for paragraph in paragraphs for chunk in _chunk_paragraph(paragraph, limit)]
 
 
@@ -164,7 +170,7 @@ async def _open_connection(server: str, port: int, use_tls: bool, proxy_url: str
             raise ConnectionError("proxy-upstream-unavailable")
         if code != 200:
             raise ValueError("proxy-connect-failed")
-        await writer.start_tls(_ssl_ctx(True), server_hostname=server)
+        await writer.start_tls(ssl.create_default_context(), server_hostname=server)
         return reader, writer
     except BaseException:
         # Preserve the original rejection/TLS classification even if tunnel cleanup fails.
@@ -240,6 +246,8 @@ class _SASLRegistration:
 class IRCAdapter(BasePlatformAdapter):
     """Async IRC adapter implementing the BasePlatformAdapter interface."""
 
+    serial_receive_loop = True  # the read loop awaits each PRIVMSG before reading the next line
+
     def __init__(self, config, **kwargs):
         super().__init__(config=config, platform=Platform("irc"))
         extra = getattr(config, "extra", {}) or {}
@@ -296,12 +304,11 @@ class IRCAdapter(BasePlatformAdapter):
         self._host = _local_host() if self.coordination else ""
         self._session_id: Optional[str] = None
         self._address: Optional[str] = None
-        self._peers: Dict[str, Dict[str, str]] = {}
+        self._peers: dict[str, dict[str, str]] = {}
         self._inbox = deque(maxlen=INBOX_LIMIT)
-        self._hello_replies: Dict[str, float] = {}
-        self._hello_reply_tasks: Dict[str, asyncio.Task] = {}
-        from hermes_cli.gateway_startup_inputs import record_gateway_startup_route
-        record_gateway_startup_route("irc", self.startup_route())
+        self._hello_replies: dict[str, float] = {}
+        self._hello_reply_tasks: dict[str, asyncio.Task] = {}
+        record_irc_startup_route(self.startup_route())
 
     def startup_route(self) -> dict:
         """Transport inputs only; never persist proxy credentials or SASL material."""
@@ -418,7 +425,7 @@ class IRCAdapter(BasePlatformAdapter):
         self._recv_task = asyncio.create_task(self._receive_loop())
         try:  # wait for registration (001 RPL_WELCOME)
             await asyncio.wait_for(self._registration_event.wait(), timeout=30.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.error("IRC: registration timed out")
             await self.disconnect()
             return self._fail("registration_timeout", "IRC registration timed out", retryable=True)
@@ -433,7 +440,7 @@ class IRCAdapter(BasePlatformAdapter):
         await self._send_raw(f"JOIN {self.channel}")
         try:
             await asyncio.wait_for(self._joined.wait(), timeout=15.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             await self.disconnect()
             if self.has_fatal_error:
                 return False
@@ -543,7 +550,7 @@ class IRCAdapter(BasePlatformAdapter):
             self._request_dedupe.is_duplicate(key)
         return True
 
-    def status_payload(self) -> Dict[str, Any]:
+    def status_payload(self) -> dict[str, Any]:
         return {
             "connected": self.is_connected,
             "account": self.sasl_account,
@@ -556,14 +563,14 @@ class IRCAdapter(BasePlatformAdapter):
             "peers": sorted(self._peers.values(), key=lambda peer: (peer["account"], peer["address"])),
         }
 
-    def read_inbox(self, limit: int = 10) -> Dict[str, Any]:
+    def read_inbox(self, limit: int = 10) -> dict[str, Any]:
         if not self.coordination or not self.is_connected:
             return {"error": "not-connected"}
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= INBOX_READ_LIMIT:
             return {"error": "invalid-limit"}
         return {"untrusted": True, "entries": list(self._inbox)[-limit:]}
 
-    async def send_note(self, target, text, *, note_id=None) -> Dict[str, Any]:
+    async def send_note(self, target, text, *, note_id=None) -> dict[str, Any]:
         """Queue one advisory note; it is never a model turn, tool call or task change."""
         note_id = note_id or str(uuid.uuid4())
         error = lambda reason: {"noteId": note_id, "error": reason}
@@ -661,7 +668,7 @@ class IRCAdapter(BasePlatformAdapter):
         self._joined.clear()
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
-                   metadata: Optional[Dict[str, Any]] = None):
+                   metadata: Optional[dict[str, Any]] = None):
         if self.coordination:
             metadata = metadata or {}
             request_id = metadata.get("thread_id")
@@ -686,12 +693,13 @@ class IRCAdapter(BasePlatformAdapter):
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         """IRC has no typing indicator — no-op."""
 
-    async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
+    async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         return {"name": chat_id, "type": "group" if chat_id.startswith(("#", "&")) else "dm"}
 
-    def _split_message(self, content: str, target: str) -> List[str]:
+    def _split_message(self, content: str, target: str) -> list[str]:
         """Split a long message into IRC-safe chunks (510-byte line limit minus PRIVMSG overhead)."""
-        paragraphs = [p for p in self._strip_markdown(content).split("\n") if p.strip()]
+        # Per-paragraph CR/NUL stripping, as in _standalone_send: a bare CR would end the line early.
+        paragraphs = [q for p in self._strip_markdown(content).split("\n") if (q := _strip_irc_control_chars(p)).strip()]
         return _split_lines(paragraphs, min(self.max_message_length, _privmsg_budget(target))) or [""]
 
     @staticmethod
@@ -770,41 +778,7 @@ class IRCAdapter(BasePlatformAdapter):
         if {fold(channel) for channel in self.channel.split(",")} <= self._joined_channels:
             self._joined.set()
         if self.coordination:
-            if command == "CAP" and len(params) >= 3 and params[1] == "DEL":
-                removed = {cap.lstrip("-").split("=", 1)[0] for cap in params[-1].split()}
-                if removed & REQUIRED_CAPS:
-                    self._registration_error = "required-capability-removed"
-                    self._set_fatal_error("capability_removed", "IRC required capability removed", retryable=False)
-                    await self.disconnect()
-                    await self._notify_fatal_error()
-            elif command == "BATCH" and params:
-                if params[0].startswith("+"):
-                    self._batches.add(params[0][1:])
-                elif params[0].startswith("-"):
-                    self._batches.discard(params[0][1:])
-            elif command == "NICK" and _extract_nick(msg["prefix"]) == self._current_nick:
-                self._set_fatal_error("identity_changed", "IRC identity changed", retryable=False)
-                await self.disconnect()
-                await self._notify_fatal_error()
-            elif ((command == "PART" and params and params[0] == self.channel) or command == "QUIT"):
-                account = _extract_nick(msg["prefix"])
-                if account == self._current_nick:
-                    self._set_fatal_error("channel_left", "IRC coordination channel membership lost", retryable=False)
-                    await self.disconnect()
-                    await self._notify_fatal_error()
-                else:
-                    self._drop_peer(account)
-            elif command == "KICK" and len(params) >= 2 and params[0] == self.channel:
-                if params[1] == self._current_nick:
-                    self._set_fatal_error("channel_kicked", "IRC coordination channel membership lost", retryable=False)
-                    await self.disconnect()
-                    await self._notify_fatal_error()
-                else:
-                    self._drop_peer(params[1])
-            elif command == "NICK":
-                self._drop_peer(_extract_nick(msg["prefix"]))
-            elif command == "PRIVMSG" and len(params) == 2 and self.is_connected:
-                await self._handle_coordination(msg)
+            await self._handle_coordination_line(msg)
             return
         if command == "001":  # RPL_WELCOME — registration complete
             self._registered = True
@@ -822,6 +796,46 @@ class IRCAdapter(BasePlatformAdapter):
         elif command == "NICK" and params and _extract_nick(msg["prefix"]).lower() == self._current_nick.lower():
             self._current_nick = params[0]  # track our own nick changes
 
+    async def _handle_coordination_line(self, msg) -> None:
+        """Coordination-mode protocol handling: capability/batch bookkeeping, membership and identity
+        supervision, and authenticated PRIVMSG handoff. Ordinary chat dispatch never runs here."""
+        command, params = msg["command"], msg["params"]
+        if command == "CAP" and len(params) >= 3 and params[1] == "DEL":
+            removed = {cap.lstrip("-").split("=", 1)[0] for cap in params[-1].split()}
+            if removed & REQUIRED_CAPS:
+                self._registration_error = "required-capability-removed"
+                self._set_fatal_error("capability_removed", "IRC required capability removed", retryable=False)
+                await self.disconnect()
+                await self._notify_fatal_error()
+        elif command == "BATCH" and params:
+            if params[0].startswith("+"):
+                self._batches.add(params[0][1:])
+            elif params[0].startswith("-"):
+                self._batches.discard(params[0][1:])
+        elif command == "NICK" and _extract_nick(msg["prefix"]) == self._current_nick:
+            self._set_fatal_error("identity_changed", "IRC identity changed", retryable=False)
+            await self.disconnect()
+            await self._notify_fatal_error()
+        elif ((command == "PART" and params and params[0] == self.channel) or command == "QUIT"):
+            account = _extract_nick(msg["prefix"])
+            if account == self._current_nick:
+                self._set_fatal_error("channel_left", "IRC coordination channel membership lost", retryable=False)
+                await self.disconnect()
+                await self._notify_fatal_error()
+            else:
+                self._drop_peer(account)
+        elif command == "KICK" and len(params) >= 2 and params[0] == self.channel:
+            if params[1] == self._current_nick:
+                self._set_fatal_error("channel_kicked", "IRC coordination channel membership lost", retryable=False)
+                await self.disconnect()
+                await self._notify_fatal_error()
+            else:
+                self._drop_peer(params[1])
+        elif command == "NICK":
+            self._drop_peer(_extract_nick(msg["prefix"]))
+        elif command == "PRIVMSG" and len(params) == 2 and self.is_connected:
+            await self._handle_coordination(msg)
+
     def _warn_timestamp(self, account, category):
         now = time.monotonic()
         if now - self._timestamp_warning_at.get(category, float("-inf")) >= 60:
@@ -835,87 +849,120 @@ class IRCAdapter(BasePlatformAdapter):
                 or "!" not in msg["prefix"] or "batch" in tags or self._batches
                 or destination not in {self.channel, self.sasl_account} or "\x01" in text):
             return
+        server_time = self._admit_server_time(tags, account)
+        if server_time is None:
+            return
+        if text.startswith("!res"):
+            self._accept_peer_response(account, destination, text)
+            return  # even a malformed/unsolicited response is never work
+        if text.startswith("!hello"):
+            await self._accept_peer_hello(account, msg, destination, text)
+            return
+        if text.startswith("!note"):
+            await self._accept_peer_note(account, destination, text, tags, server_time)
+            return
+        await self._admit_consultation_request(account, nick, destination, text, tags, server_time)
+
+    def _admit_server_time(self, tags, account):
+        """Server-time envelope check; the timestamp string when admissible, else None."""
         if "time" not in tags:
             self._warn_timestamp(account, "missing")
-            return
+            return None
         try:
-            stamp = datetime.datetime.fromisoformat(tags["time"].replace("Z", "+00:00"))
+            stamp = datetime.datetime.fromisoformat(tags["time"])
             if stamp.tzinfo is None:
                 self._warn_timestamp(account, "naive")
-                return
+                return None
             sent = stamp.timestamp()
         except (ValueError, TypeError, OverflowError, OSError):
             self._warn_timestamp(account, "malformed")
-            return
+            return None
         now = time.time()
         if sent > now + 5:
             self._warn_timestamp(account, "future")
-            return
+            return None
         if sent < self._connection_started:
             self._warn_timestamp(account, "before-connection-start")
-            return
+            return None
         if sent < now - DEDUPE_SECONDS:
+            return None
+        return tags["time"]
+
+    def _accept_peer_response(self, account, destination, text):
+        """Fold a ``!res`` fragment into the pending outbound consultation, if it matches."""
+        if _CONSULTATIONS_ENABLED and self._outbound is not None:
+            assembly, future = self._outbound
+            if not future.done() and assembly.account == account and assembly.destination == destination:
+                peer = self._peers.get(account)
+                if peer is None or peer["address"] != assembly.address:
+                    future.set_result({"requestId": assembly.request_id, "error": "peer-changed"})
+                else:
+                    try:
+                        result = assembly.add(account, destination, text)
+                    except ValueError as exc:
+                        result = {"requestId": assembly.request_id, "error": str(exc)}
+                    if result is not None:
+                        future.set_result(settle_peer_result(result))
+
+    async def _accept_peer_hello(self, account, msg, destination, text):
+        """Record an authenticated peer hello; answer it only on the coordination channel."""
+        hello = parse_hello(text)
+        if hello is None or account == HUMAN_ACCOUNT:
             return
-        server_time = tags["time"]
-        if text.startswith("!res"):
-            if self._outbound is not None:
-                assembly, future = self._outbound
-                if not future.done() and assembly.account == account and assembly.destination == destination:
-                    peer = self._peers.get(account)
-                    if peer is None or peer["address"] != assembly.address:
-                        future.set_result({"requestId": assembly.request_id, "error": "peer-changed"})
-                    else:
-                        try:
-                            result = assembly.add(account, destination, text)
-                        except ValueError as exc:
-                            result = {"requestId": assembly.request_id, "error": str(exc)}
-                        if result is not None:
-                            future.set_result(settle_peer_result(result))
-            return  # even a malformed/unsolicited response is never work
-        if text.startswith("!hello"):
-            hello = parse_hello(text)
-            if hello is None or account == HUMAN_ACCOUNT:
-                return
-            if not re.fullmatch(r"[^!\s]+![^@\s]+@\S+", msg["prefix"]):
-                return
-            try:
-                format_hello(hello["runtime"], hello["host"], hello["sessionId"], destination)
-            except ValueError:
-                return
-            self._record_peer(account, hello)
-            if destination == self.channel:
-                await self._reply_hello(account)  # A DM hello is recorded but never answered.
+        if not re.fullmatch(r"[^!\s]+![^@\s]+@\S+", msg["prefix"]):
             return
-        if text.startswith("!note"):
-            note = parse_note(text)
-            if note is None or destination != self.channel or account not in self._peers:
-                return
-            if note["target"] != "*" and note["target"] != self._address:
-                return
-            try:
-                format_note(note["id"], note["target"], note["text"], destination)
-            except ValueError:
-                return
-            if not self._admit_note(account, note["id"], tags.get("msgid")):
-                return
-            self._inbox.append({
-                "kind": "note", "id": note["id"], "account": account, "target": note["target"],
-                "serverTime": server_time, "text": note["text"], "untrusted": True})
-            logger.info("IRC advisory from %s; use irc_read", account)
+        try:
+            format_hello(hello["runtime"], hello["host"], hello["sessionId"], destination)
+        except ValueError:
             return
+        self._record_peer(account, hello)
+        if destination == self.channel:
+            await self._reply_hello(account)  # A DM hello is recorded but never answered.
+
+    async def _accept_peer_note(self, account, destination, text, tags, server_time):
+        """Admit a validated advisory note into the untrusted inbox."""
+        note = parse_note(text)
+        if note is None or destination != self.channel or account not in self._peers:
+            return
+        if note["target"] != "*" and note["target"] != self._address:
+            return
+        try:
+            format_note(note["id"], note["target"], note["text"], destination)
+        except ValueError:
+            return
+        if not self._admit_note(account, note["id"], tags.get("msgid")):
+            return
+        self._inbox.append({
+            "kind": "note", "id": note["id"], "account": account, "target": note["target"],
+            "serverTime": server_time, "text": note["text"], "untrusted": True})
+        logger.info("IRC advisory from %s; use irc_read", account)
+
+    def _parse_consultation_request(self, account, destination, text):
+        """A structured request from a present peer, or synthesized prose from the human;
+        None when neither is admissible. Structured requests require agent presence; only
+        human prose may use DMs."""
         request = parse_request(text)
         if request is None:
             if account != HUMAN_ACCOUNT or text.startswith("!"):
-                return
+                return None
             question = text
             if destination == self.channel:
                 mention = re.match(rf"^(?:@{re.escape(self.nickname)}(?=\s|$)|{re.escape(self.nickname)}[:,])\s*(.*)$", text)
                 if not mention:
-                    return
+                    return None
                 question = mention[1]
-            request = (str(uuid.uuid4()), self._address or "", normalize_body(question))
-        elif destination != self.channel or account not in self._peers:
-            return  # Structured requests require agent presence; only human prose may use DMs.
+            return (str(uuid.uuid4()), self._address or "", normalize_body(question))
+        if destination != self.channel or account not in self._peers:
+            return None
+        return request
+
+    async def _admit_consultation_request(self, account, nick, destination, text, tags, server_time):
+        """Budget, dedupe, rate-limit and dispatch one admitted consultation request."""
+        if not _CONSULTATIONS_ENABLED:
+            return  # Coordination is advisory-only; do not fall through to human chat.
+        request = self._parse_consultation_request(account, destination, text)
+        if request is None:
+            return
         request_id, target, question = request
         if target != self._address or not question:
             return
@@ -959,6 +1006,8 @@ class IRCAdapter(BasePlatformAdapter):
     async def handle_message(self, event: MessageEvent) -> None:
         if self.coordination:
             event._gateway_accepted = False
+            if not _CONSULTATIONS_ENABLED:
+                return
             request_id = (event.metadata or {}).get("irc_request_uuid")
             request = self._active_requests.get(request_id)
             if (not self.is_connected or not request
@@ -1016,17 +1065,16 @@ class IRCAdapter(BasePlatformAdapter):
                         await asyncio.shield(task)
                     except asyncio.CancelledError:
                         continue
-                    except Exception:
-                        break  # A failed base task is finished; its worker has already unwound.
+                    except Exception:  # health: allow BLE001 -- the base task already unwound; the reap loop must finish teardown accounting, not raise
+                        break
 
-    async def _extract_response_content(self, response, event, session_key, *, is_ephemeral_response):
+    async def _extract_response_content(self, response, event, session_key, *, is_ephemeral_response, cleanup=None):
         if not self.coordination:
             return await super()._extract_response_content(
-                response, event, session_key, is_ephemeral_response=is_ephemeral_response)
-        from gateway.platforms.base import _ExtractedResponse
+                response, event, session_key, is_ephemeral_response=is_ephemeral_response, cleanup=cleanup)
         # Peer output is text, not MEDIA/file/TTS directives with host-side effects.
-        return _ExtractedResponse(text_content=response, images=[], media_files=[], local_files=[],
-                                  force_document_attachments=False, pre_extract=response)
+        return ExtractedResponse(text_content=response, images=[], media_files=[], local_files=[],
+                                 force_document_attachments=False, pre_extract=response)
 
     def _should_auto_tts_for_chat(self, chat_id):
         return False if self.coordination else super()._should_auto_tts_for_chat(chat_id)
@@ -1040,7 +1088,7 @@ class IRCAdapter(BasePlatformAdapter):
                     await self._send_raw(line)
             logger.info("IRC coordination request=%s outcome=%s", request_id, status)
             return SendResult(success=True, message_id=request_id)
-        except (OSError, ValueError, asyncio.TimeoutError):
+        except (TimeoutError, OSError, ValueError):
             return SendResult(success=False, error="unavailable")
 
     async def _finish_request(self, request_id, status, body):
@@ -1053,7 +1101,7 @@ class IRCAdapter(BasePlatformAdapter):
     async def request_peer(self, target, question, *, request_id=None):
         request_id = request_id or str(uuid.uuid4())
         error = lambda reason: {"requestId": request_id, "error": reason}
-        if not self.coordination:
+        if not _CONSULTATIONS_ENABLED or not self.coordination:
             return error("unavailable")
         if not self.is_connected:
             return error("not-connected")
@@ -1079,7 +1127,7 @@ class IRCAdapter(BasePlatformAdapter):
             async with asyncio.timeout(REQUEST_TIMEOUT):
                 await self._send_raw(line)
                 return await future
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return error("timeout")
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
@@ -1121,8 +1169,9 @@ class IRCAdapter(BasePlatformAdapter):
             return
         source = self.build_source(
             chat_id=chat_id, chat_name=chat_id, chat_type=chat_type, user_id=user_id, user_name=user_name)
+        # Native admission deduplicates by message ID; distinct lines can arrive in one millisecond.
         await self.handle_message(MessageEvent(text=text, message_type=MessageType.TEXT, source=source,
-                                               message_id=_ms_id(), timestamp=datetime.datetime.now()))
+                                               message_id=uuid.uuid4().hex, timestamp=datetime.datetime.now()))
 
 
 # ── Plugin registration ──────────────────────────────────────────────────────
@@ -1132,16 +1181,10 @@ def check_requirements() -> bool:
     if _get_scoped_secret("IRC_SERVER", "") and _get_scoped_secret("IRC_CHANNEL", ""):
         return True
     try:
-        from hermes_cli.config import load_config_readonly
-        from gateway.config import PlatformConfig
-        from gateway.config_loader import merge_platform_sections
-
-        config = load_config_readonly() or {}
-        platforms = merge_platform_sections(config, config.get("gateway"), {}, also=frozenset({"irc"}))
-        irc = PlatformConfig.from_dict(platforms.get("irc") or {})
+        irc = irc_platform_config()
         server, channel = _server_channel(irc)
         return irc.enabled is True and bool(server and channel)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- requirements probe must answer bool for plugin discovery; any config-read failure means "not enabled"
         return False
 
 
@@ -1259,7 +1302,7 @@ def _is_irc_channel(target: str) -> bool:
     return bool(target) and target[0] in "#&+!"
 
 
-def _sa_error(detail: str) -> Dict[str, Any]:
+def _sa_error(detail: str) -> dict[str, Any]:
     return send_error(f"IRC standalone send: {detail}")
 
 
@@ -1280,7 +1323,7 @@ class _StandaloneConn:
         while (remaining := deadline - self._loop.time()) > 0:
             try:
                 raw_line = await asyncio.wait_for(self.reader.readuntil(b"\r\n"), timeout=remaining)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 return None
             except asyncio.IncompleteReadError:
                 return _EOF
@@ -1298,8 +1341,8 @@ class _StandaloneConn:
 
 
 async def _sa_register(conn: _StandaloneConn, nick_base: str, server_password: str, *,
-                       sasl_account="", sasl_password="") -> Optional[Dict[str, Any]]:
-    """Shared SASL handshake when configured, otherwise preserve legacy cron registration."""
+                       sasl_account="", sasl_password="") -> Optional[dict[str, Any]]:
+    """Use SASL when configured; otherwise wait for 001 and retry nick collisions."""
     nick_attempts = 0
     standalone_nick = f"{nick_base}-cron"[:30]
     if sasl_account:
@@ -1339,7 +1382,7 @@ async def _sa_register(conn: _StandaloneConn, nick_base: str, server_password: s
     return None if registered is True else registered
 
 
-async def _sa_join(conn: _StandaloneConn, target: str) -> Optional[Dict[str, Any]]:
+async def _sa_join(conn: _StandaloneConn, target: str) -> Optional[dict[str, Any]]:
     """JOIN a channel target (+n channels drop PRIVMSG from non-members); error dict only on explicit rejection."""
     async def _on_join(cmd: str):
         if cmd in {"403", "405", "471", "473", "474", "475"}:
@@ -1352,7 +1395,7 @@ async def _sa_join(conn: _StandaloneConn, target: str) -> Optional[Dict[str, Any
 
 
 async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Optional[str] = None,
-                           media_files: Optional[List[str]] = None, force_document: bool = False) -> Dict[str, Any]:
+                           media_files: Optional[list[str]] = None, force_document: bool = False) -> dict[str, Any]:
     """Open an ephemeral IRC connection, send a PRIVMSG, and quit (out-of-process cron delivery via
     ``send_message_tool``). Uses a distinct ``-cron`` nick so it never collides with the live gateway adapter.
     ``thread_id``/``media_files`` are accepted for signature parity only."""
@@ -1425,6 +1468,8 @@ def register(ctx):
     """Plugin entry point: called by the Hermes plugin system."""
     ctx.register_platform(
         name="irc",
+        dashboard_description="Relay messages between an IRC channel (or DMs) and Hermes.",
+        docs_url="https://hermes-agent.nousresearch.com/docs/user-guide/messaging/irc",
         label="IRC",
         adapter_factory=IRCAdapter,
         check_fn=check_requirements,

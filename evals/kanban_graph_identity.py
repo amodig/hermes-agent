@@ -62,10 +62,13 @@ def main():
         out["three_dispatch_ticks_stable"] = ids == list(conn.execute("SELECT id FROM tasks ORDER BY id"))
         ingress_root = kb.create_task(conn, title="ingress", tenant="business-a", triage=True)
         routing = _Routing("default", "default", True, [], {"default"})
-        assert _apply_fanout(ingress_root, {"tasks": specs}, routing, "probe").ok
+        assert _apply_fanout(ingress_root, {"tasks": specs}, routing, "probe",
+                             expected_goal_revision_id=None, expected_goal_revision_version=None).ok
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status='triage' WHERE id=?", (ingress_root,))
-        out["fanout_ingress_repeat_refused"] = not _apply_fanout(ingress_root, {"tasks": specs}, routing, "probe").ok
+        out["fanout_ingress_repeat_refused"] = not _apply_fanout(
+            ingress_root, {"tasks": specs}, routing, "probe",
+            expected_goal_revision_id=None, expected_goal_revision_version=None).ok
         race_root = kb.create_task(conn, title="race", tenant="business-a", triage=True)
     barrier = threading.Barrier(2)
     def race():

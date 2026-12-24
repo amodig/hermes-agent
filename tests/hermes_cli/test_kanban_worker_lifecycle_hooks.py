@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch
+
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
@@ -56,6 +58,8 @@ def captured_hooks(monkeypatch):
         mgr._hooks = saved
 
 def test_dispatch_spawn_fires_worker_spawned(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
+    fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, captured_hooks,
 ):
     """A dispatched spawn fires the hook AFTER the PID is durably persisted."""
@@ -95,6 +99,21 @@ def test_dispatch_spawn_fires_worker_spawned(
     assert "profile_name" in kw
     assert "board" in kw
     assert pid_at_fire_time == [4242]
+
+# health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
+def test_failed_spawn_callback_is_not_replayed(fake_executor_dispatch, kanban_home, all_assignees_spawnable):
+    seen = []
+
+    def spawn(task, workspace, **kwargs):
+        seen.append((task.id, kwargs.get("board")))
+        raise TypeError("failure after launch")
+
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="t", assignee="alice")
+        result = kbd.dispatch_once(conn, board="default", spawn_fn=spawn)
+        assert not result.spawned and seen == [(tid, "default")]
+        assert kb.get_task(conn, tid).consecutive_failures == 1
+
 
 def test_crash_reclaim_fires_worker_exited(kanban_home, captured_hooks, monkeypatch):
     """A dead-PID reclaim fires the exit observer with the exit facts."""
@@ -150,6 +169,8 @@ def test_stale_claim_reclaim_fires_hook(kanban_home, captured_hooks):
     assert "board" in kw
 
 def test_raising_callbacks_never_break_worker_lifecycle(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
+    fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
     """Raising subscribers must not break spawn, crash reclaim, or stale reclaim."""

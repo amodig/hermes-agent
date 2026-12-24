@@ -9,11 +9,9 @@ import time
 from typing import Any, Callable, Iterable, Optional
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_workflow
 
-_STATUS_ICONS = {
-    "todo": "◻", "ready": "▶", "running": "●", "scheduled": "⏱",
-    "blocked": "⊘", "done": "✓", "archived": "—",
-}
+_STATUS_ICONS = {c.key: c.icon for c in kanban_workflow.DEFAULT_WORKFLOW} | {kanban_workflow.ARCHIVED: "—"}
 
 _TASK_DICT_FIELDS = (
     "id", "title", "body", "assignee", "status", "priority", "tenant",
@@ -23,6 +21,7 @@ _TASK_DICT_FIELDS = (
     "reasoning_effort",
     "session_id", "workflow_template_id", "current_step_key", "completion_contract", "last_failure_error",
     "version", "goal_revision_id", "lifecycle_contract", "candidate_run_id",
+    "scheduled_until",
 )
 _SHOW_RUN_FIELDS = (
     "id", "profile", "step_key", "status", "outcome", "summary", "error",

@@ -48,7 +48,10 @@ from tools.autonomous_resources import (
     live_contract,
     process_cgroup,
 )
-from tools.environments.base_output import _BoundedOutputCollector, _start_drain_thread
+from terminal_backends.environment_output import _BoundedOutputCollector, _start_drain_thread
+from gateway.systemd_scope import systemd_user_bus_env
+from hermes_cli._startup_fast import project_root_str
+from hermes_platform.resolver import locate_command
 from tools.registry import registry, tool_error
 
 TOOL_NAME = "bounded_control"
@@ -77,7 +80,7 @@ _MAX_BODY = 20_000
 _MAX_LIMIT = 50
 _DEFAULT_LIMIT = 20
 
-_OPERATIONS: Dict[str, Mapping[str, frozenset]] = {
+_OPERATIONS: dict[str, Mapping[str, frozenset]] = {
     "github_issue_list": {"required": frozenset({"repo"}), "optional": frozenset({"state", "limit"})},
     "github_issue_view": {"required": frozenset({"repo", "number"}), "optional": frozenset()},
     "github_issue_create": {"required": frozenset({"repo", "title"}), "optional": frozenset({"body"})},
@@ -147,7 +150,7 @@ def _repo(value: Any) -> str:
     return text
 
 
-def _validate(args: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
+def _validate(args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     if not isinstance(args, Mapping):
         raise _Refuse("arguments must be an object")
     operation = args.get("operation")
@@ -167,7 +170,7 @@ def _validate(args: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
     if missing:
         raise _Refuse(f"{operation}: missing required parameter(s): {', '.join(missing)}")
 
-    clean: Dict[str, Any] = {"operation": operation}
+    clean: dict[str, Any] = {"operation": operation}
     if "repo" in args:
         clean["repo"] = _repo(args["repo"])
     if "number" in args:
@@ -219,7 +222,7 @@ def _wrapper() -> Path:
     return path
 
 
-def _operation_argv(operation: str, clean: Mapping[str, Any], wrapper: Path) -> List[str]:
+def _operation_argv(operation: str, clean: Mapping[str, Any], wrapper: Path) -> list[str]:
     """The exact argv for *operation*; every element is fixed by the table."""
     w = str(wrapper)
     if operation == "github_issue_list":
@@ -250,7 +253,7 @@ def _operation_argv(operation: str, clean: Mapping[str, Any], wrapper: Path) -> 
     raise _Refuse(f"{operation}: no fixed execution")
 
 
-def _payload_env(home: Path) -> Dict[str, str]:
+def _payload_env(home: Path) -> dict[str, str]:
     """The child's entire environment. Nothing inherited: no tokens, proxy or shell setup."""
     return {
         "HOME": str(home),
@@ -262,9 +265,7 @@ def _payload_env(home: Path) -> Dict[str, str]:
     }
 
 
-def _resolve(name: str) -> List[str]:
-    from hermes_platform.resolver import locate_command
-
+def _resolve(name: str) -> list[str]:
     command = list(locate_command(name).command or ())
     if not command:
         raise _Refuse(f"{name} could not be resolved on this host")
@@ -279,12 +280,15 @@ _EFFECTIVE_KEYS = {
 }
 
 
-def _memory_bounds(workers_effective: Mapping[str, Any]) -> Tuple[int, int]:
+def _memory_bounds(workers_effective: Mapping[str, Any]) -> tuple[int, int]:
     """512MiB, clamped down to whatever finite bound the worker slice already carries."""
     bound = MEMORY_BYTES
     for systemd_key in ("MemoryHigh", "MemoryMax"):
+        raw = workers_effective.get(_EFFECTIVE_KEYS[systemd_key])
+        if raw is None:  # an unset kernel limit cannot clamp: keep the reviewed bound
+            continue
         try:
-            numeric = int(workers_effective.get(_EFFECTIVE_KEYS[systemd_key]))
+            numeric = int(raw)
         except (TypeError, ValueError):
             continue
         bound = min(bound, numeric)
@@ -292,8 +296,8 @@ def _memory_bounds(workers_effective: Mapping[str, Any]) -> Tuple[int, int]:
 
 
 def _service_argv(
-    payload: List[str], *, slice_unit: str, memory_high: int, memory_max: int, home: Path,
-) -> List[str]:
+    payload: list[str], *, slice_unit: str, memory_high: int, memory_max: int, home: Path,
+) -> list[str]:
     return [
         *_resolve("systemd-run"),
         "--user", "--quiet", "--pipe", "--wait", "--collect",
@@ -319,19 +323,17 @@ def _service_argv(
 # Launch: readiness gate, placement proof, then the grant
 # --------------------------------------------------------------------------
 
-def _systemctl(argv: List[str]) -> Optional[subprocess.CompletedProcess]:
-    from tools.process_registry import systemd_user_bus_env
-
+def _systemctl(argv: list[str]) -> Optional[subprocess.CompletedProcess]:
     try:
         return subprocess.run(
-            argv, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
+            argv, check=False, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
             env=systemd_user_bus_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
 
 
-def _unit_properties() -> Optional[Dict[str, str]]:
+def _unit_properties() -> Optional[dict[str, str]]:
     """One read of the control service's own properties, or None when unreadable."""
     completed = _systemctl([
         *_resolve("systemctl"), "--user", "show", CONTROL_UNIT,
@@ -385,11 +387,12 @@ def _verify_launch(
     pid = readiness.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return "readiness did not report a usable PID"
-    from hermes_cli.kanban_runtime import process_start_time
+    # health: allow PLC0415 -- kanban_runtime pulls the worker runtime stack; discovery must not import it
+    from hermes_cli.kanban_runtime import RuntimeIdentityError, process_start_time
 
     try:
         actual_start = process_start_time(pid)
-    except Exception as exc:  # noqa: BLE001 - unreadable identity is a refusal
+    except RuntimeIdentityError as exc:  # unreadable identity is a refusal
         return f"service PID {pid} start time is unreadable ({exc})"
     if int(readiness.get("start_time") or 0) != int(actual_start):
         return f"service PID {pid} start time changed after readiness"
@@ -419,7 +422,7 @@ def _verify_launch(
             Path("/sys/fs/cgroup"), expected_group,
             {"MemoryHigh": memory_high, "MemoryMax": memory_max, "MemorySwapMax": 0},
         )["effective_limits"]
-    except Exception as exc:  # noqa: BLE001 - unreadable limits are a refusal, not a crash
+    except AutonomousResourceUnavailable as exc:  # unreadable limits are a refusal, not a crash
         return f"effective limits for {expected_group} are unreadable ({exc})"
     for key, expected in (("MemoryHigh", memory_high), ("MemoryMax", memory_max),
                           ("MemorySwapMax", 0)):
@@ -432,30 +435,32 @@ def _verify_launch(
     return None
 
 
-def _runtime_fields() -> Dict[str, Any]:
+def _runtime_fields() -> dict[str, Any]:
     """Code/generation identity of the running runtime. Never environment or secrets."""
-    generation = os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION")
-    fields: Dict[str, Any] = {"module_root": str(Path(__file__).resolve().parent.parent)}
+    generation = os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION")  # health: allow HX002 -- launcher-pinned generation identity (read-only evidence), never a user setting
+    fields: dict[str, Any] = {"module_root": project_root_str()}
     if generation:
         try:
+            # health: allow PLC0415 -- generation_manifest pulls the launcher generation stack; discovery must not import it
             from hermes_cli.kanban_runtime_generation import generation_manifest
 
             identity = generation_manifest(Path(generation), verify=False)["identity"]
             fields["code"] = identity.get("code_sha")
             fields["generation"] = identity.get("generation")
             return fields
-        except Exception:  # noqa: BLE001 - identity is evidence, never a launch gate
+        except Exception:  # health: allow BLE001 -- identity is evidence, never a launch gate; any failure falls back to the raw generation id
             fields["generation"] = generation
     try:
+        # health: allow PLC0415 -- kanban_runtime pulls the worker runtime stack; discovery must not import it
         from hermes_cli.kanban_runtime import _git_sha
 
         fields["code"] = _git_sha(Path(fields["module_root"]))
-    except Exception:  # noqa: BLE001
+    except Exception:  # health: allow BLE001 -- a failed code probe reports no code identity rather than failing the inventory
         fields["code"] = None
     return fields
 
 
-def _run_operation(operation: str, clean: Mapping[str, Any]) -> Dict[str, Any]:
+def _run_operation(operation: str, clean: Mapping[str, Any]) -> dict[str, Any]:
     wrapper = _wrapper()
     home = Path.home()
     try:
@@ -477,8 +482,6 @@ def _run_operation(operation: str, clean: Mapping[str, Any]) -> Dict[str, Any]:
         payload, slice_unit=live_contract().aggregate_unit,
         memory_high=memory_high, memory_max=memory_max, home=home,
     )
-    from tools.process_registry import systemd_user_bus_env
-
     try:
         proc = subprocess.Popen(
             service, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -486,6 +489,9 @@ def _run_operation(operation: str, clean: Mapping[str, Any]) -> Dict[str, Any]:
         )
     except OSError as exc:
         raise _Refuse(f"{CONTROL_UNIT} could not be started ({exc})") from exc
+    stdin = proc.stdin
+    if stdin is None:  # stdin=PIPE above; without the grant pipe nothing may run
+        raise _Refuse(f"{CONTROL_UNIT} was started without its grant pipe")
 
     deadline = time.monotonic() + CLIENT_DEADLINE_SECONDS
     output = _BoundedOutputCollector(OUTPUT_CHARS, spill_path=None)
@@ -510,19 +516,19 @@ def _run_operation(operation: str, clean: Mapping[str, Any]) -> Dict[str, Any]:
                     # pipe is a refusal -- not an exception that would skip the
                     # drains and the reap below.
                     try:
-                        proc.stdin.write(b"1")
-                        proc.stdin.flush()
+                        stdin.write(b"1")
+                        stdin.flush()
                         granted = True
                     except (BrokenPipeError, OSError) as exc:
                         refusal = f"the readiness grant could not be delivered ({exc})"
     finally:
         try:
-            proc.stdin.close()
+            stdin.close()
         except OSError:
             pass
 
     drain = _start_drain_thread(proc, output)
-    errors: List[bytes] = []
+    errors: list[bytes] = []
 
     stderr_kept = 0
 
@@ -559,7 +565,7 @@ def _run_operation(operation: str, clean: Mapping[str, Any]) -> Dict[str, Any]:
     stderr = b"".join(errors)
     text = output.render()
     truncated = getattr(output, "_total_chars", 0) > output.max_chars
-    result: Dict[str, Any] = {
+    result: dict[str, Any] = {
         "ok": exit_code == 0 and refusal is None,
         "operation": operation,
         "unit": CONTROL_UNIT,
@@ -587,22 +593,23 @@ def _run_operation(operation: str, clean: Mapping[str, Any]) -> Dict[str, Any]:
 # Read-only diagnostics
 # --------------------------------------------------------------------------
 
-def _diagnostics() -> Dict[str, Any]:
+def _diagnostics() -> dict[str, Any]:
     """Inventory the boundary and the control service; never mutate, never dispatch."""
-    payload: Dict[str, Any] = {
+    caller: dict[str, Any] = {"pid": os.getpid()}
+    payload: dict[str, Any] = {
         "operation": "runtime_diagnostics",
         "unit": None,
-        "caller": {"pid": os.getpid()},
+        "caller": caller,
         "reads": {},
     }
     try:
-        payload["caller"]["cgroup"] = process_cgroup(Path("/proc"), os.getpid())
-    except Exception as exc:  # noqa: BLE001 - per-read error, never a hard failure
+        caller["cgroup"] = process_cgroup(Path("/proc"), os.getpid())
+    except Exception as exc:  # health: allow BLE001 -- read-only inventory: a per-read failure is reported in the reads map, never a hard failure
         payload["reads"]["caller_cgroup"] = str(exc)
     try:
         placement = check_autonomous_placement(pid=os.getpid())
-        payload["caller"]["placement_ok"] = True
-        payload["caller"]["cgroup"] = placement.get("launcher_cgroup")
+        caller["placement_ok"] = True
+        caller["cgroup"] = placement.get("launcher_cgroup")
         payload["aggregate"] = placement["aggregate"]
         payload["worker_slot_occupied"] = placement["worker_slot_occupied"]
         payload["concurrency_hard_max"] = placement["concurrency_hard_max"]
@@ -611,8 +618,8 @@ def _diagnostics() -> Dict[str, Any]:
             "aggregate": placement["aggregate_effective_limits"],
             "workers": placement["workers_effective_limits"],
         }
-    except Exception as exc:  # noqa: BLE001
-        payload["caller"]["placement_ok"] = False
+    except Exception as exc:  # health: allow BLE001 -- placement failure degrades the inventory row, it must not fail the whole read
+        caller["placement_ok"] = False
         payload["reads"]["placement"] = str(exc)
         try:
             inventory = check_autonomous_placement(pid=None)
@@ -626,7 +633,7 @@ def _diagnostics() -> Dict[str, Any]:
                 "aggregate": inventory["aggregate_effective_limits"],
                 "workers": inventory["workers_effective_limits"],
             }
-        except Exception as inventory_error:  # noqa: BLE001
+        except Exception as inventory_error:  # health: allow BLE001 -- the inventory fallback reports its own failure in the reads map, never a hard failure
             payload["reads"]["inventory"] = str(inventory_error)
 
     properties = _unit_properties()
@@ -667,8 +674,8 @@ def _diagnostics() -> Dict[str, Any]:
 BOUNDED_CONTROL_SCHEMA = {
     "name": TOOL_NAME,
     "description": (
-        "Run one bounded, typed control operation from a fixed table in its own transient "
-        "systemd service inside the autonomous boundary. It never consumes a heavy-worker "
+        "Run one fixed, typed control operation in a transient systemd service. "
+        "It stays inside the autonomous boundary, never consumes a heavy-worker "
         "slot (workers stay capped), never runs arbitrary commands, and never accepts an "
         "executable, argv, environment, cwd, timeout, URL, unit or shell. Use it for the "
         "bounded GitHub issue read/comment operations and for read-only runtime inventory "
@@ -721,6 +728,7 @@ BOUNDED_CONTROL_SCHEMA = {
 
 def _handle(args: Mapping[str, Any], **_kwargs) -> str:
     try:
+        # health: allow PLC0415 -- kanban_tools registers later in discovery order; importing it here would reorder tool registration
         from tools.kanban_tools import (
             _reject_delegated_child_mutation,
             _require_orchestrator_tool,
@@ -736,7 +744,7 @@ def _handle(args: Mapping[str, Any], **_kwargs) -> str:
         return json.dumps(_run_operation(operation, clean), ensure_ascii=False)
     except _Refuse as exc:
         return tool_error(f"{TOOL_NAME}: {exc}")
-    except Exception as exc:  # noqa: BLE001 - tool results never raise
+    except Exception as exc:  # health: allow BLE001 -- tool results never raise; the exception text becomes the operator's error
         return tool_error(f"{TOOL_NAME}: {exc}")
 
 

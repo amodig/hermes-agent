@@ -13,7 +13,7 @@ def _isolate_venv_holders(monkeypatch):
     """The update flow's venv-holder guard sees the live gateway processes on
     a dev machine and aborts with SystemExit 2 before reaching the branch
     logic under test.  Isolate it so the test exercises the intended path."""
-    monkeypatch.setattr("hermes_cli.update_cmd_windows._detect_venv_python_processes", lambda: [])
+    monkeypatch.setattr("hermes_cli.update_cmd_windows._detect_venv_python_processes", list)
 
 
 class TestGitTrampolineSelfHeal:
@@ -121,6 +121,7 @@ class TestGitTrampolineSelfHeal:
         monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: profile)
         local_app_data = tmp_path / "LocalAppData"
         monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+        monkeypatch.setenv("ProgramFiles", r"C:\Program Files")
         base = {
             "standard": Path(ntpath.join(r"C:\Program Files", "Git")),
             "user": Path(ntpath.join(str(local_app_data), "Programs", "Git")),
@@ -141,6 +142,8 @@ class TestGitTrampolineSelfHeal:
         profile = root / "profiles" / "foo"
         monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: root)
         monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: profile)
+        for var in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            monkeypatch.setenv(var, str(tmp_path))
         shared = root / "git" / "mingw64" / "libexec" / "git-core" / "git.exe"
         scoped = profile / "git" / "ucrt64" / "libexec" / "git-core" / "git.exe"
         for binary in (shared, scoped):
@@ -149,3 +152,35 @@ class TestGitTrampolineSelfHeal:
         monkeypatch.setattr(update_cmd_git.subprocess, "run", self._fake_run_healthy)
 
         assert update_cmd_git._locate_real_git() == shared
+
+    def test_locator_tries_only_git_store_entries_in_numeric_version_order(self, tmp_path, monkeypatch):
+        from pathlib import Path
+
+        import hermes_constants
+        from hermes_cli import update_cmd_git
+
+        store = tmp_path / "tools"
+        monkeypatch.setattr("pm.paths.store_root", lambda: store)
+        monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: tmp_path)
+        monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: tmp_path)
+        for var in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            monkeypatch.setenv(var, str(tmp_path))
+        binaries = []
+        for entry, arch in (("git-2.56.9+1-win32-x64", "mingw64"),
+                            ("git-2.56.10+1-win32-x64", "ucrt64"),
+                            ("git-2.56.10+2-win32-arm64", "clangarm64"),
+                            ("python-3.14-win32-x64", "ucrt64")):
+            candidate = store / entry / arch / "libexec/git-core/git.exe"
+            candidate.parent.mkdir(parents=True)
+            candidate.touch()
+            binaries.append(candidate)
+        probed = []
+
+        def trampoline(argv):
+            candidate = Path(argv[0])
+            probed.append(candidate)
+            return candidate != binaries[0]
+
+        monkeypatch.setattr(update_cmd_git, "_probe_fork_bomb", trampoline)
+        assert update_cmd_git._locate_real_git() == binaries[0]
+        assert probed == binaries[2::-1]

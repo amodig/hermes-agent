@@ -1,4 +1,4 @@
-"""Authenticated live IRC consultations: wire, admission, cancellation and zero-control delivery."""
+"""Release advisory behavior and explicitly offline historical consultation tests."""
 import asyncio
 import datetime
 import json
@@ -13,12 +13,13 @@ from pathlib import Path
 
 from gateway.config import PlatformConfig
 
-from gateway.irc_coordination import (
-    ALLOWED_ACCOUNTS, REQUIRED_CAPS, ResponseAssembly, format_hello, format_note, format_request,
+from gateway.irc_coordination import ALLOWED_ACCOUNTS, REQUIRED_CAPS
+from gateway.irc_wire import (
+    ResponseAssembly, format_hello, format_note, format_request,
     normalize_body, parse_address, parse_hello, parse_note, parse_request, parse_response, response_lines,
     truncate_body,
 )
-from gateway.platforms.helpers import carry_inbound_dedup, inbound_dedup_caches
+from gateway.platforms.helpers import carry_inbound_dedup
 from tests.gateway._plugin_adapter_loader import load_plugin_adapter
 
 irc = load_plugin_adapter("irc")
@@ -81,8 +82,14 @@ def adapter(monkeypatch):
     return seed(adapter)
 
 
+@pytest.fixture
+def offline_consultations(monkeypatch):
+    """Exercise dormant helpers in-process using only fake transports and handlers."""
+    monkeypatch.setattr(irc, "_CONSULTATIONS_ENABLED", True)
+
+
 def frame(body, *, account=PEER, nick=None, destination="#agents", tags="", stamp=None):
-    stamp = stamp or datetime.datetime.now(datetime.timezone.utc).isoformat()
+    stamp = stamp or datetime.datetime.now(datetime.UTC).isoformat()
     return f"@account={account};time={stamp}{tags} :{nick or account}!u@host PRIVMSG {destination} :{body}"
 
 
@@ -93,6 +100,43 @@ def request(question="hello", *, target=OWN_ADDRESS, request_id=None):
 
 def hello(session=PEER_SESSION, *, account=PEER, runtime="hermes", host="z300", destination="#agents"):
     return frame(f"!hello 1 {runtime} {host} {session}", account=account, destination=destination)
+
+
+@pytest.mark.asyncio
+async def test_release_drops_consultations_but_keeps_advisory_notes(adapter):
+    from gateway.platforms.event import MessageEvent, MessageType
+
+    handler = AsyncMock()
+    adapter.set_message_handler(handler)
+    dispatch = AsyncMock()
+    adapter._dispatch_coordination = dispatch
+    # All were admissible on the old release: a discovered peer and authenticated human prose.
+    request_id, body = request()
+    await adapter._handle_line(frame(body))
+    await adapter._handle_line(frame("human question", account="amodig", destination=OWN))
+    for mention in (f"@{OWN}", f"{OWN}:", f"{OWN},"):
+        await adapter._handle_line(frame(f"{mention} human question", account="amodig"))
+
+    source = adapter.build_source(chat_id="#agents", chat_type="group", user_id=PEER, thread_id=request_id)
+    event = MessageEvent(text="injected question", message_type=MessageType.TEXT, source=source,
+                         message_id=request_id, metadata={"irc_request_uuid": request_id},
+                         allow_gateway_control=False)
+    await adapter.handle_message(event)
+    assert event._gateway_accepted is False
+    assert (await adapter.request_peer(PEER_ADDRESS, "outbound question"))["error"] == "unavailable"
+    dispatch.assert_not_called()
+    handler.assert_not_called()
+    assert not adapter._active_requests and adapter._coord_dispatch_task is None
+    assert adapter._outbound is None and not adapter._writer.lines
+
+    note_id = str(uuid.uuid4())
+    await adapter._handle_line(frame(f"!note {note_id} {OWN_ADDRESS} advisory only"))
+    entries = adapter.read_inbox()["entries"]
+    assert [(entry["id"], entry["kind"], entry["text"], entry["untrusted"]) for entry in entries] == [
+        (note_id, "note", "advisory only", True)]
+    dispatch.assert_not_called()
+    handler.assert_not_called()
+    assert not adapter._writer.lines
 
 
 def test_wire_roundtrip_budgets_and_conflicts():
@@ -167,7 +211,8 @@ def test_fixture_conformance_all_four_wire_families():
 
 
 @pytest.mark.asyncio
-async def test_verified_request_runs_base_dispatch_once_without_gateway_control(adapter):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_verified_request_runs_base_dispatch_once_without_gateway_control(adapter):
     seen = []
 
     async def handler(event):
@@ -200,7 +245,8 @@ async def test_verified_request_runs_base_dispatch_once_without_gateway_control(
 
 
 @pytest.mark.asyncio
-async def test_ingress_gate_rejects_spoofs_history_and_nonrequests(adapter):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_ingress_gate_rejects_spoofs_history_and_nonrequests(adapter):
     adapter.handle_message = AsyncMock()
     _, body = request()
     bad = [
@@ -230,7 +276,8 @@ async def test_ingress_gate_rejects_spoofs_history_and_nonrequests(adapter):
     ("amodig", OWN, False), ("amodig", "#agents", False),
     (PEER, OWN, True), (PEER, OWN, False), (PEER, "#agents", False),
 ])
-async def test_structured_requests_require_channel_and_agent_presence(adapter, account, destination, present):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_structured_requests_require_channel_and_agent_presence(adapter, account, destination, present):
     adapter.handle_message = AsyncMock()
     if not present:
         adapter._peers.clear()
@@ -244,7 +291,8 @@ async def test_structured_requests_require_channel_and_agent_presence(adapter, a
 
 
 @pytest.mark.asyncio
-async def test_human_exact_mentions_and_dm_get_unique_sessions(adapter):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_human_exact_mentions_and_dm_get_unique_sessions(adapter):
     events = []
 
     async def handler(event):
@@ -270,7 +318,8 @@ async def test_human_exact_mentions_and_dm_get_unique_sessions(adapter):
     ("@" + OWN + " hello", "#agents"), (OWN + ": hi", "#agents"),
     (OWN + ", hello", "#agents"), ("hello", OWN),
 ])
-async def test_human_busy_replies_use_sender_nick(adapter, text, destination):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_human_busy_replies_use_sender_nick(adapter, text, destination):
     from collections import deque
     import time
 
@@ -284,7 +333,8 @@ async def test_human_busy_replies_use_sender_nick(adapter, text, destination):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exit_mode", ["normal", "cancelled", "inactivity", "disconnect", "shutdown"])
-async def test_watchdog_holds_admission_until_executor_worker_finishes(adapter, monkeypatch, exit_mode):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_watchdog_holds_admission_until_executor_worker_finishes(adapter, monkeypatch, exit_mode):
     import threading
     import gateway.run_turn as turn_module
     from unittest.mock import Mock
@@ -356,7 +406,7 @@ async def test_watchdog_holds_admission_until_executor_worker_finishes(adapter, 
             assert not worker_done.is_set() and not adapter._active_requests
             release_lock.assert_not_called()
             receiver = irc.IRCAdapter(adapter.config)
-            carry_inbound_dedup(inbound_dedup_caches(adapter), receiver)
+            carry_inbound_dedup(adapter, receiver)
             open_connection = AsyncMock()
             monkeypatch.setattr(irc, "_open_connection", open_connection)
             assert not await receiver.connect(is_reconnect=True)
@@ -385,7 +435,7 @@ async def test_watchdog_holds_admission_until_executor_worker_finishes(adapter, 
     if exit_mode in {"disconnect", "shutdown"}:
         release_lock.assert_called_once()
     replacement = irc.IRCAdapter(adapter.config)
-    carry_inbound_dedup(inbound_dedup_caches(adapter), replacement)
+    carry_inbound_dedup(adapter, replacement)
     assert replacement._request_dedupe.contains("req:" + request_id)
     adapter = receiver
     monkeypatch.setattr(irc, "REPLY_TIMEOUT", 55.0)  # The fresh turn is not a timeout probe.
@@ -397,7 +447,8 @@ async def test_watchdog_holds_admission_until_executor_worker_finishes(adapter, 
 
 
 @pytest.mark.asyncio
-async def test_rate_limit_errors_and_disconnect(adapter):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_rate_limit_errors_and_disconnect(adapter):
     async def fail(event):
         raise RuntimeError("private-provider-detail")
 
@@ -420,7 +471,8 @@ async def test_rate_limit_errors_and_disconnect(adapter):
 
 
 @pytest.mark.asyncio
-async def test_outbound_correlation_full_coverage_partial_and_duplicate(adapter, monkeypatch):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_outbound_correlation_full_coverage_partial_and_duplicate(adapter, monkeypatch):
     monkeypatch.setattr(irc, "REQUEST_TIMEOUT", 0.04)
     pending = asyncio.create_task(adapter.request_peer(PEER_ADDRESS, "hello"))
     await asyncio.sleep(0)
@@ -449,6 +501,19 @@ async def test_outbound_correlation_full_coverage_partial_and_duplicate(adapter,
     assert (await adapter.request_peer(PEER_ADDRESS, "unanswered"))["error"] == "timeout"
 
 
+def test_release_advisory_client_refuses_legacy_request_before_socket_lookup(monkeypatch):
+    from unittest.mock import Mock
+    from gateway.irc_coordination import query_irc_advisory
+
+    profile = Mock(return_value="default")
+    socket = Mock()
+    monkeypatch.setattr("hermes_cli.profiles.current_profile_name", profile)
+    monkeypatch.setattr("gateway.control_socket.query_gateway_control", socket)
+    assert query_irc_advisory("irc-request", {"target": PEER_ADDRESS, "question": "retired"}) is None
+    profile.assert_not_called()
+    socket.assert_not_called()
+
+
 def test_tool_uses_runtime_profile_and_owner_socket_only(tmp_path, monkeypatch):
     from plugins.platforms.irc import tools
     from hermes_cli import gateway, profiles
@@ -466,25 +531,31 @@ def test_tool_uses_runtime_profile_and_owner_socket_only(tmp_path, monkeypatch):
 
     def query(home, verb, *, params, timeout):
         calls.append((home, verb, params, timeout))
-        return {"requestId": str(uuid.uuid4()), "account": PEER, "status": "ok", "text": "untrusted"}
+        return {"untrusted": True, "entries": []}
 
     monkeypatch.setattr(control_socket, "query_gateway_control", query)
     for profile in ("alpha", "beta", "alpha"):
         token = set_hermes_home_override(str(tmp_path / "profiles" / profile))
         try:
-            assert json.loads(tools.irc_request({"target": PEER_ADDRESS, "question": "hi", "profile": "other"}))["status"] == "ok"
+            assert json.loads(tools.irc_read({"limit": 2, "profile": "other"})) == {"untrusted": True, "entries": []}
         finally:
             reset_hermes_home_override(token)
     assert [call[2]["profile"] for call in calls] == ["alpha", "beta", "alpha"]
-    assert all(call[0] == owner_home and call[1] == "irc-request" and call[3] == 65 for call in calls)
+    assert all(call[0] == owner_home and call[1] == "irc-read" and call[2]["limit"] == 2
+               and call[3] == 15 for call in calls)
     monkeypatch.setattr(control_socket, "resolve_client_socket_path", lambda home: None)
     monkeypatch.setattr(control_socket, "query_gateway_control", original_query)
-    assert json.loads(tools.irc_request({"target": PEER_ADDRESS, "question": "hi"}))["error"] == "unavailable"
+    token = set_hermes_home_override(str(tmp_path / "profiles" / "alpha"))
+    try:
+        assert json.loads(tools.irc_read({})) == {"error": "unavailable"}
+    finally:
+        reset_hermes_home_override(token)
     assert len(calls) == 3
 
 
 @pytest.mark.asyncio
-async def test_outbound_deadline_includes_blocked_transport_write(adapter, monkeypatch):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_outbound_deadline_includes_blocked_transport_write(adapter, monkeypatch):
     monkeypatch.setattr(irc, "REQUEST_TIMEOUT", 0.02)
     async def blocked():
         await asyncio.Event().wait()
@@ -521,7 +592,7 @@ async def test_required_capability_withdrawal_disconnects_and_stops_admission(ad
 @pytest.mark.asyncio
 async def test_timestamp_warnings_are_bounded_and_private(adapter, monkeypatch, caplog):
     adapter.handle_message = AsyncMock()
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     clock = [100.0]
     monkeypatch.setattr(irc, "time", SimpleNamespace(time=lambda: now.timestamp(), monotonic=lambda: clock[0]))
     adapter._connection_started = now.timestamp() - 1
@@ -569,7 +640,7 @@ async def test_timestamp_conversion_failures_warn_without_dispatch(adapter, monk
     def timestamp():
         raise error("private-platform-diagnostic")
 
-    stamp = SimpleNamespace(tzinfo=datetime.timezone.utc, timestamp=timestamp)
+    stamp = SimpleNamespace(tzinfo=datetime.UTC, timestamp=timestamp)
     monkeypatch.setattr(irc, "datetime", SimpleNamespace(
         datetime=SimpleNamespace(fromisoformat=lambda value: stamp)))
     await adapter._handle_line(raw)
@@ -578,15 +649,19 @@ async def test_timestamp_conversion_failures_warn_without_dispatch(adapter, monk
     assert adapter._coord_dispatch_task is None and adapter._writer.lines == []
 
 
-def test_tool_availability_merges_mixed_platform_sections(monkeypatch):
+def test_tool_availability_merges_mixed_platform_sections(monkeypatch, tmp_path):
     from plugins.platforms.irc import tools
     config = {"platforms": {"telegram": {"enabled": True}},
               "gateway": {"platforms": {"irc": {"enabled": True, "extra": {"coordination": True}}}}}
-    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: config)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    path = tmp_path / "config.yaml"
+    path.write_text(json.dumps(config), encoding="utf-8")
     assert tools._available()
     config["platforms"]["irc"] = {"enabled": False}
+    path.write_text(json.dumps(config), encoding="utf-8")
     assert not tools._available()  # Same top-level precedence as gateway configuration.
     config["platforms"]["irc"] = {"enabled": True}
+    path.write_text(json.dumps(config), encoding="utf-8")
     assert tools._available()  # Nested extra survives the top-level override.
 
 
@@ -606,17 +681,19 @@ def test_tool_reaches_windows_pipe_without_unix_socket(tmp_path, monkeypatch):
     def pipe_query(home, payload, timeout):
         calls.append((home, json.loads(payload), timeout))
         return json.dumps({"ok": True, "result": {
-            "requestId": str(uuid.uuid4()), "account": PEER, "status": "ok", "text": "peer data"}}).encode()
+            "untrusted": True, "entries": []}}).encode()
 
     monkeypatch.setattr(control_socket, "resolve_client_socket_path", no_unix_socket)
-    monkeypatch.setattr(control_socket, "_query_windows_pipe", pipe_query)
-    assert json.loads(tools.irc_request({"target": PEER_ADDRESS, "question": "hello"}))["status"] == "ok"
-    assert len(calls) == 1 and calls[0][0] == tmp_path and calls[0][2] == 65
-    assert calls[0][1]["params"] == {"profile": "default", "target": PEER_ADDRESS, "question": "hello"}
+    monkeypatch.setattr("gateway.runtime_bootstrap_windows.query_runtime_control", pipe_query)
+    assert json.loads(tools.irc_read({"limit": 2})) == {"untrusted": True, "entries": []}
+    assert len(calls) == 1 and calls[0][0] == tmp_path and calls[0][2] == 15
+    assert calls[0][1]["verb"] == "irc-read"
+    assert calls[0][1]["params"] == {"profile": "default", "limit": 2}
 
 
 @pytest.mark.asyncio
-async def test_gateway_proxy_refuses_coordination_without_model_or_tools(adapter, monkeypatch):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_gateway_proxy_refuses_coordination_without_model_or_tools(adapter, monkeypatch):
     from unittest.mock import Mock
     from gateway.run_turn import GatewayTurnMixin
 
@@ -664,7 +741,8 @@ async def test_gateway_proxy_refuses_coordination_without_model_or_tools(adapter
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interim_enabled", [False, True])
-async def test_streaming_previews_never_consume_coordination_response(adapter, monkeypatch, interim_enabled):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_streaming_previews_never_consume_coordination_response(adapter, monkeypatch, interim_enabled):
     from unittest.mock import Mock
     from gateway.config import StreamingConfig
     from gateway.run_turn import GatewayTurnMixin
@@ -685,7 +763,7 @@ async def test_streaming_previews_never_consume_coordination_response(adapter, m
         ctx = TurnContext(
             source=event.source, user_config={}, resolve_display_setting=lambda *args: True,
             interim_assistant_messages_enabled=interim_enabled, _run_still_current=lambda: True,
-            _status_adapter=adapter, _status_chat_id=event.source.chat_id,
+            _status_adapter_pinned=adapter, _status_chat_id=event.source.chat_id,
             _status_thread_metadata={"thread_id": event.message_id})
         contexts.append(ctx)
         assert TurnRunner(runner, ctx)._setup_stream_consumer("irc") == (None, None, None, False)
@@ -713,7 +791,8 @@ async def test_streaming_previews_never_consume_coordination_response(adapter, m
 @pytest.mark.asyncio
 @pytest.mark.parametrize("voice_mode", [None, "all"])
 @pytest.mark.parametrize("voice_input", [False, True])
-async def test_auto_tts_cannot_replace_coordination_answer(adapter, monkeypatch, voice_mode, voice_input):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_auto_tts_cannot_replace_coordination_answer(adapter, monkeypatch, voice_mode, voice_input):
     from unittest.mock import Mock
     from gateway.run_turn import GatewayTurnMixin
     from gateway.run_voice import GatewayVoiceMixin
@@ -723,12 +802,10 @@ async def test_auto_tts_cannot_replace_coordination_answer(adapter, monkeypatch,
     monkeypatch.setattr("tools.tts_tool.text_to_speech_tool", synthesis)
     adapter._auto_tts_default = True
     adapter._auto_tts_enabled_chats.add("#agents")
-    runner = SimpleNamespace(
-        _voice_mode={"irc:#agents": voice_mode} if voice_mode else {},
-        _voice_key_for_source=lambda source: "irc:#agents",
-        _delivery_adapter_for=lambda source: adapter)
-    runner._should_send_voice_reply = lambda *args, **kwargs: (
-        GatewayVoiceMixin._should_send_voice_reply(runner, *args, **kwargs))
+    runner = GatewayVoiceMixin()
+    runner._voice_mode = {"irc:#agents": voice_mode} if voice_mode else {}
+    runner._adapter_profile_for_source = lambda source: None
+    runner._delivery_adapter_for = lambda source: adapter
 
     async def send_voice(*args):
         return await GatewayVoiceMixin._send_voice_reply(runner, *args)
@@ -760,7 +837,8 @@ async def test_auto_tts_cannot_replace_coordination_answer(adapter, monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_coordination_reference_payload_stays_literal_without_io(adapter, monkeypatch, tmp_path):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_coordination_reference_payload_stays_literal_without_io(adapter, monkeypatch, tmp_path):
     from unittest.mock import Mock
     import agent.context_references as references
     import gateway.run_inbound as inbound
@@ -780,17 +858,19 @@ async def test_coordination_reference_payload_stays_literal_without_io(adapter, 
     monkeypatch.setattr(references, "_fetch_url_content", fetch)
     monkeypatch.setattr(references, "preprocess_context_references_async", expand)
     monkeypatch.setattr(inbound, "rehome_inbound_media", rehome)
-    monkeypatch.setattr("tools.terminal_scope.terminal_env",
+    monkeypatch.setattr("terminal_backends.terminal_scope.terminal_env",
                         lambda key, default=None: str(tmp_path) if key == "TERMINAL_CWD" else default)
     runner = SimpleNamespace(
         _session_key_for_source=lambda source: "synthetic-session",
         _consume_pending_native_image_paths=Mock(),
         _prefix_inbound_sender_context=lambda event, source, text: text,
         _classify_inbound_media=lambda *args: ([], [], [], []),
+        _inbound_original_names=inbound.GatewayInboundMixin._inbound_original_names,
         _prepend_inbound_media_file_notes=lambda text, *args: text,
         _prepend_inbound_document_notes=lambda event, text: text,
         _prepend_inbound_reply_context=lambda event, source, text: text,
         _inbound_model_context_length=AsyncMock(return_value=128000))
+    runner._route_inbound_native_media = inbound.GatewayInboundMixin._route_inbound_native_media.__get__(runner)
     runner._expand_inbound_context_references = lambda *args: (
         inbound.GatewayInboundMixin._expand_inbound_context_references(runner, *args))
     question = "@file:literal.txt @folder:folder @url:https://example.invalid/doc @git:1 git@example.invalid:repo.git"
@@ -827,7 +907,9 @@ async def test_coordination_reference_payload_stays_literal_without_io(adapter, 
 
 
 @pytest.mark.asyncio
-async def test_lifecycle_notices_cannot_seal_coordination_response(adapter, monkeypatch):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_lifecycle_notices_cannot_seal_coordination_response(adapter, monkeypatch):
+    from dataclasses import replace
     from unittest.mock import Mock
     from gateway.run_turn_runner import TurnRunner
     from gateway.turn_context import TurnContext
@@ -837,7 +919,7 @@ async def test_lifecycle_notices_cannot_seal_coordination_response(adapter, monk
 
     status_sink = AsyncMock(side_effect=status_send)
     monkeypatch.setattr("gateway.run._send_or_update_status_coro", status_sink)
-    monkeypatch.setattr("gateway.run._prepare_gateway_status_message", lambda platform, kind, text: text)
+    monkeypatch.setattr("gateway.run._prepare_gateway_status_message", lambda platform, kind, text, chat_type: text)
     monkeypatch.setattr("gateway.run.render_notice_line", lambda notice: notice)
     monkeypatch.setattr("gateway.warning_notifications.render_notification", lambda present, **kwargs: present())
     monkeypatch.setattr("gateway.warning_notifications.is_diagnostic_notice", lambda notice: False)
@@ -851,11 +933,12 @@ async def test_lifecycle_notices_cannot_seal_coordination_response(adapter, monk
             return await current.send(source.chat_id, text, metadata={"thread_id": source.thread_id})
 
         runner = SimpleNamespace(_service_tier=None, _consume_pending_turn_sidecar_notes=lambda key: [],
+                                 _reply_will_be_spoken=lambda source, message_type: False,
                                  _deliver_platform_notice=AsyncMock(side_effect=notice_send))
         ctx = TurnContext(
             source=event.source, user_config={}, session_key=current._event_session_key(event),
             _hooks_ref=SimpleNamespace(loaded_hooks=[]), _run_still_current=lambda: True,
-            _status_adapter=current, _status_chat_id=event.source.chat_id,
+            _status_adapter_pinned=current, _status_chat_id=event.source.chat_id,
             _status_thread_metadata={"thread_id": event.message_id})
         turn = TurnRunner(runner, ctx)
         ctx._status_callback_sync = turn._status_callback_sync
@@ -893,7 +976,8 @@ async def test_lifecycle_notices_cannot_seal_coordination_response(adapter, monk
     assert adapter._writer.lines == [f"PRIVMSG #agents :!res {request_id} ok 1/1 complete model answer"]
     ordinary = irc.IRCAdapter(PlatformConfig(extra={"server": "irc.example", "channel": "#ordinary"}))
     ordinary._writer = Writer()
-    runner = await emit(events[0], ordinary)  # Reusing the same agent restores its normal callbacks.
+    human_event = replace(events[0], source=replace(events[0].source, is_bot=False))
+    runner = await emit(human_event, ordinary)  # Reusing the same agent restores its normal callbacks.
     status_sink.assert_awaited_once()
     runner._deliver_platform_notice.assert_awaited_once()
     assert sorted(ordinary._writer.lines) == sorted(
@@ -901,7 +985,7 @@ async def test_lifecycle_notices_cannot_seal_coordination_response(adapter, monk
 
 
 def test_request_boundary_reserves_relay_prefix_headroom():
-    from gateway.irc_coordination import IRC_BYTES, PREFIX_HEADROOM
+    from gateway.irc_wire import IRC_BYTES, PREFIX_HEADROOM
 
     request_id = str(uuid.uuid4())
     envelope = f"PRIVMSG #agents :!req {request_id} {OWN_ADDRESS} "
@@ -918,7 +1002,8 @@ def test_request_boundary_reserves_relay_prefix_headroom():
 
 
 @pytest.mark.asyncio
-async def test_only_explicit_final_response_can_close_request(adapter, monkeypatch):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_only_explicit_final_response_can_close_request(adapter, monkeypatch):
     from unittest.mock import Mock
     import gateway.run_turn as turn_module
 
@@ -963,7 +1048,8 @@ async def test_only_explicit_final_response_can_close_request(adapter, monkeypat
 @pytest.mark.asyncio
 @pytest.mark.parametrize("coordination", [True, False])
 @pytest.mark.parametrize("outcome", ["success", "provider-failure", "exception", "overflow-exception"])
-async def test_handled_turn_failures_are_errors_not_successes(adapter, coordination, outcome):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_handled_turn_failures_are_errors_not_successes(adapter, coordination, outcome):
     from dataclasses import replace
     from gateway.run_turn import GatewayTurnMixin
 
@@ -974,6 +1060,7 @@ async def test_handled_turn_failures_are_errors_not_successes(adapter, coordinat
         adapter._writer = Writer()
     runner = SimpleNamespace(
         _delivery_adapter_for=lambda source: adapter, _should_send_voice_reply=lambda *args, **kwargs: False,
+        _voice_realtime_controller_for_event=lambda event: None,
         _hmwa_stop_typing_for_turn=AsyncMock(), _STATUS_HINTS=GatewayTurnMixin._STATUS_HINTS)
     runner._hmwa_add_failed_turn_notice = lambda *args: GatewayTurnMixin._hmwa_add_failed_turn_notice(runner, *args)
     returned = []
@@ -1017,14 +1104,15 @@ async def test_handled_turn_failures_are_errors_not_successes(adapter, coordinat
 
 @pytest.mark.parametrize("shape", ["flat", "extra"])
 @pytest.mark.parametrize("enabled,coordination", [(True, True), (False, True), (True, False)])
-def test_tool_catalog_matches_normalized_gateway_config(adapter, monkeypatch, shape, enabled, coordination):
+def test_tool_catalog_matches_normalized_gateway_config(adapter, monkeypatch, tmp_path, shape, enabled, coordination):
     from plugins.platforms.irc import tools
     from tools.registry import ToolRegistry, invalidate_check_fn_cache
 
     settings = {**adapter.config.extra, "coordination": coordination}
     block = {"enabled": enabled, **(settings if shape == "flat" else {"extra": settings})}
     config = {"gateway": {"platforms": {"irc": block}}, "platform_toolsets": {"cli": ["irc_coord"]}}
-    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: config)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
     normalized = PlatformConfig.from_dict(block)
     gateway_adapter = irc.IRCAdapter(normalized)
     expected = normalized.enabled and gateway_adapter.coordination
@@ -1036,14 +1124,15 @@ def test_tool_catalog_matches_normalized_gateway_config(adapter, monkeypatch, sh
         selected = set(catalog.get_tool_names_for_toolset(config["platform_toolsets"]["cli"][0]))
         definitions = catalog.get_definitions(selected)
         assert {item["function"]["name"] for item in definitions} == (
-            {"irc_status", "irc_read", "irc_request", "irc_send"} if expected else set())
+            {"irc_status", "irc_read", "irc_send"} if expected else set())
         assert tools._available() is expected
     finally:
         invalidate_check_fn_cache()
 
 
 @pytest.mark.asyncio
-async def test_admission_window_survives_adapter_replacement(adapter, monkeypatch):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_admission_window_survives_adapter_replacement(adapter, monkeypatch):
     import time
 
     now = [1000.0]
@@ -1057,10 +1146,9 @@ async def test_admission_window_survives_adapter_replacement(adapter, monkeypatc
         await adapter._handle_line(frame(body))
         await asyncio.wait_for(adapter._coord_dispatch_task, 3)
     assert handler.await_count == 6
-    caches = inbound_dedup_caches(adapter)
     await adapter.disconnect()
     replacement = irc.IRCAdapter(adapter.config)
-    carry_inbound_dedup(caches, replacement)
+    carry_inbound_dedup(adapter, replacement)
     replacement._writer = Writer()
     replacement._registered = True
     replacement._mark_connected()
@@ -1086,7 +1174,8 @@ async def test_admission_window_survives_adapter_replacement(adapter, monkeypatc
 @pytest.mark.asyncio
 @pytest.mark.parametrize("coordination", [True, False])
 @pytest.mark.parametrize("runtime_failure", [True, False])
-async def test_coordination_refuses_unsafe_or_unavailable_runtime(adapter, coordination, runtime_failure):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_coordination_refuses_unsafe_or_unavailable_runtime(adapter, coordination, runtime_failure):
     from unittest.mock import MagicMock, Mock
     from gateway.run_turn import GatewayTurnMixin
     from gateway.run_turn_runner import TurnRunner
@@ -1121,7 +1210,7 @@ async def test_coordination_refuses_unsafe_or_unavailable_runtime(adapter, coord
         runner._resolve_session_agent_runtime.side_effect = RuntimeError("synthetic private credential failure")
     runner._resolve_session_reasoning_config.return_value = None
     runner._resolve_session_service_tier.return_value = None
-    runner._resolve_turn_agent_config.side_effect = lambda *args: GatewayTurnMixin._resolve_turn_agent_config(runner, *args)
+    runner._resolve_turn_agent_config.side_effect = GatewayTurnMixin._resolve_turn_agent_config.__get__(runner)
     runner._agent_config_signature.return_value = ("synthetic-signature",)
     runner._extract_cache_busting_config.return_value = {}
     runner._refresh_fallback_model.return_value = None
@@ -1132,6 +1221,8 @@ async def test_coordination_refuses_unsafe_or_unavailable_runtime(adapter, coord
     runner._is_relay_discord_channel_lane.return_value = False
     runner._delivery_adapter_for.return_value = adapter
     runner._should_send_voice_reply.return_value = False
+    runner._voice_realtime_controller_for_event.return_value = None
+    runner._reply_will_be_spoken.return_value = False
     runner._hmwa_stop_typing_for_turn = AsyncMock()
     runner._STATUS_HINTS = GatewayTurnMixin._STATUS_HINTS
     runner._hmwa_add_failed_turn_notice.side_effect = lambda *args: GatewayTurnMixin._hmwa_add_failed_turn_notice(runner, *args)
@@ -1231,7 +1322,8 @@ async def test_restart_discards_consultations_but_resumes_ordinary_sessions(adap
 
 
 @pytest.mark.asyncio
-async def test_synthetic_or_replayed_events_cannot_bypass_live_admission(adapter):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_synthetic_or_replayed_events_cannot_bypass_live_admission(adapter):
     from dataclasses import replace
     from gateway.platforms.event import MessageEvent
 
@@ -1264,8 +1356,8 @@ async def test_synthetic_or_replayed_events_cannot_bypass_live_admission(adapter
 
 
 @pytest.fixture
-def reload_irc_adapter(monkeypatch, tmp_path):
-    import sys
+def reload_irc_adapter(monkeypatch, tmp_path, request):
+    from importlib import import_module
     from pathlib import Path
     from hermes_cli.plugins import PluginManager, PluginManifest
     from hermes_cli.plugins_loader import _evict_modules
@@ -1275,11 +1367,13 @@ def reload_irc_adapter(monkeypatch, tmp_path):
     namespace = "hermes_plugins.irc_coordination_reload_test"
 
     def load(config):
-        # Production loader evicts the package AND adapter submodule before executing both again.
+        # Discovery evicts the old package tree; activation then loads a fresh adapter.
         package = manager._load_directory_module(manifest, module_name=namespace)
-        module = sys.modules[package.__name__ + ".adapter"]
+        module = import_module(package.__name__ + ".adapter")
         monkeypatch.setattr(module, "_get_scoped_secret", lambda *args: "")
         monkeypatch.setattr(module, "_local_host", lambda: "loota")
+        if "offline_consultations" in request.fixturenames:
+            monkeypatch.setattr(module, "_CONSULTATIONS_ENABLED", True)
         instance = module.IRCAdapter(config)
         instance.config.typing_indicator = False
         instance._writer = Writer()
@@ -1294,7 +1388,8 @@ def reload_irc_adapter(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_plugin_reload_preserves_worker_lease_and_expired_response(adapter, reload_irc_adapter, monkeypatch):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_plugin_reload_preserves_worker_lease_and_expired_response(adapter, reload_irc_adapter, monkeypatch):
     first, first_module = reload_irc_adapter(adapter.config)
     started, release = asyncio.Event(), asyncio.Event()
     events = []
@@ -1361,7 +1456,8 @@ async def test_plugin_reload_preserves_worker_lease_and_expired_response(adapter
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replace_adapter", [False, True])
-async def test_question_buckets_survive_reconnect_and_reload_per_sender(
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_question_buckets_survive_reconnect_and_reload_per_sender(
         adapter, reload_irc_adapter, monkeypatch, replace_adapter):
     import time
 
@@ -1564,7 +1660,8 @@ async def test_presence_invalidation_and_disconnect_clear_inbox(adapter):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("victim", [OWN, PEER])
-async def test_kick_ends_local_coordination_but_only_removes_remote_peer(adapter, victim):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_kick_ends_local_coordination_but_only_removes_remote_peer(adapter, victim):
     other = "agent-omp-loota-01"
     await adapter._handle_line(hello(account=other))
     await adapter._handle_line(frame(f"!note {uuid.uuid4()} * retained until local kick"))
@@ -1609,7 +1706,8 @@ async def test_kick_ends_local_coordination_but_only_removes_remote_peer(adapter
 
 
 @pytest.mark.asyncio
-async def test_exact_session_targeting_rejects_stale_and_account_only(adapter, monkeypatch):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_exact_session_targeting_rejects_stale_and_account_only(adapter, monkeypatch):
     monkeypatch.setattr(irc, "REQUEST_TIMEOUT", 0.02)
     adapter.handle_message = AsyncMock()
     stale, account_only = OWN_ADDRESS.replace("3f2a", "9f2a"), OWN
@@ -1733,7 +1831,8 @@ async def test_send_note_target_validation_and_status(adapter):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status,error", [("err", "peer-error"), ("busy", "busy")])
-async def test_peer_failure_body_is_untrusted_data_not_local_error(adapter, status, error):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_peer_failure_body_is_untrusted_data_not_local_error(adapter, status, error):
     pending = asyncio.create_task(adapter.request_peer(PEER_ADDRESS, "hello"))
     await asyncio.sleep(0)
     rid = adapter._outbound[0].request_id
@@ -1747,7 +1846,8 @@ async def test_peer_failure_body_is_untrusted_data_not_local_error(adapter, stat
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command_bytes", [399, 400, 401])
 @pytest.mark.parametrize("prefix", ["ASCII", "λ🙂"])
-async def test_received_response_command_budget_preserves_verbatim_body(adapter, command_bytes, prefix):
+@pytest.mark.usefixtures("offline_consultations")
+async def test_historical_received_response_command_budget_preserves_verbatim_body(adapter, command_bytes, prefix):
     pending = asyncio.create_task(adapter.request_peer(PEER_ADDRESS, "hello"))
     await asyncio.sleep(0)
     assembly = adapter._outbound[0]

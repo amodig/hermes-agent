@@ -78,7 +78,9 @@ def _junit_id(case: ET.Element) -> str:
 
 
 def failures_from_junit(text: str) -> set[str]:
-    root = ET.fromstring(text)
+    from defusedxml import ElementTree
+
+    root = ElementTree.fromstring(text)
     found: set[str] = set()
     for case in root.iter("testcase"):
         if case.find("failure") is not None or case.find("error") is not None:
@@ -137,7 +139,7 @@ def main(argv: list[str]) -> int:
 
     try:
         failures = collect_failures(args.report)
-    except ET.ParseError as exc:
+    except (ET.ParseError, ValueError) as exc:
         print(f"check_known_failures: unreadable junit report: {exc}", file=sys.stderr)
         return 2
 

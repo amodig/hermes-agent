@@ -73,11 +73,11 @@ def supports_concurrency_hard_max() -> bool:
 
 def require_user_bus() -> None:
     """Skip (never pass) when the real-kernel fixture cannot run here."""
-    from tools import process_registry
+    from gateway import systemd_scope
 
-    if not process_registry._IS_LINUX:
+    if not systemd_scope._IS_LINUX:
         pytest.skip("disposable systemd slices require Linux")
-    if not process_registry._systemd_run_user_scope_available():
+    if not systemd_scope._systemd_run_user_scope_available():
         pytest.skip("systemd-run --user --scope is unavailable on this host")
     if not supports_concurrency_hard_max():
         pytest.skip(
@@ -122,20 +122,20 @@ def require_free_boundary() -> None:
         )
 
 
-def user_bus_env() -> Dict[str, str]:
+def user_bus_env() -> dict[str, str]:
     """Environment reaching the user manager, derived exactly as the runtime does."""
-    from tools import process_registry
+    from gateway import systemd_scope
 
-    return process_registry.systemd_user_bus_env()
+    return systemd_scope.systemd_user_bus_env()
 
 
-def _run(argv: List[str], **kwargs) -> subprocess.CompletedProcess:
+def _run(argv: list[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(
-        argv, capture_output=True, text=True, timeout=60, env=user_bus_env(), **kwargs,
+        argv, check=False, capture_output=True, text=True, timeout=60, env=user_bus_env(), **kwargs,
     )
 
 
-def _start_transient_slice(name: str, properties: List[Tuple[str, str, str]]) -> None:
+def _start_transient_slice(name: str, properties: list[tuple[str, str, str]]) -> None:
     """``StartTransientUnit`` for a slice, with D-Bus-correct property types.
 
     ``MemoryHigh``/``MemoryMax``/``MemorySwapMax`` are ``t`` (uint64);
@@ -167,7 +167,7 @@ def _start_transient_slice(name: str, properties: List[Tuple[str, str, str]]) ->
         time.sleep(0.05)
 
 
-def show(unit: str) -> Dict[str, str]:
+def show(unit: str) -> dict[str, str]:
     completed = _run([
         "systemctl", "--user", "show", unit, "--property=" + ",".join(UNIT_PROPERTIES),
     ])
@@ -196,7 +196,7 @@ class DisposableBoundary:
     max_bytes: int = MAX_BYTES
     swap_bytes: int = SWAP_BYTES
 
-    def contract_kwargs(self) -> Dict[str, object]:
+    def contract_kwargs(self) -> dict[str, object]:
         limits = {
             "MemoryHigh": self.high_bytes,
             "MemoryMax": self.max_bytes,
@@ -240,7 +240,7 @@ class DisposableBoundary:
     def workers_group(self) -> str:
         return show(self.workers_unit)["ControlGroup"]
 
-    def launcher_argv(self, argv: List[str], *, unit_suffix: str) -> List[str]:
+    def launcher_argv(self, argv: list[str], *, unit_suffix: str) -> list[str]:
         """Run *argv* inside the fixture aggregate, as a real systemd scope."""
         unit = f"fixture-launcher-{self.token}-{unit_suffix}.scope"
         return [
@@ -249,13 +249,13 @@ class DisposableBoundary:
             "--", *argv,
         ]
 
-    def launch(self, argv: List[str], **kwargs) -> subprocess.Popen:
+    def launch(self, argv: list[str], **kwargs) -> subprocess.Popen:
         return subprocess.Popen(
             self.launcher_argv(argv, unit_suffix=uuid.uuid4().hex[:8]),
             start_new_session=True, env=user_bus_env(), **kwargs,
         )
 
-    def _worker_scope_units(self) -> List[str]:
+    def _worker_scope_units(self) -> list[str]:
         """Worker scopes currently living directly inside the fixture worker slice."""
         try:
             group = self.workers_group

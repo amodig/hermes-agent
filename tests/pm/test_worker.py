@@ -13,13 +13,13 @@ from pm import paths
 from pm.package import InstallError
 from pm.plugin_inputs import Members, Selection
 from pm.runtime import runtime_python
-from tests.pm._range_server import RangeHandler, dl_server, url  # noqa: F401
-from tests.pm.test_runtime_wheelhouse import locked_wheelhouse  # noqa: F401
+from tests.pm._range_server import RangeHandler, dl_server, url
+from tests.pm.test_runtime_wheelhouse import locked_wheelhouse
 from tests.pm._fixtures import (
     _wheel,
-    build_worker as build_worker,
-    client as client,
-    isolated_python as isolated_python,
+    build_worker as build_worker,  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
+    client as client,  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
+    isolated_python as isolated_python,  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 )
 
 # Spawns children with a home it builds itself; the parent's must stay real.
@@ -70,6 +70,40 @@ def _current_environment(tmp_path, monkeypatch, members):
     return repo
 
 
+@pytest.mark.parametrize("operation", ["ensure", "venv_is_current"])
+def test_worker_leases_before_context_and_package_loading(client, tmp_path, monkeypatch, isolated_python, operation):
+    repo = _current_environment(tmp_path, monkeypatch, [])
+    worker = Path(client.__file__).with_name("worker.py")
+    code = f"""
+import runpy, sys
+from pathlib import Path
+sys.path.insert(0, {str(worker.parent.parent)!r})
+from pm import paths, runtime, registry
+initial_root = paths.repo_root()
+events = []
+original_lease = runtime.lease_current_runtime
+def lease():
+    assert paths.repo_root() == initial_root, 'lease followed context rebinding'
+    events.append('lease')
+    original_lease()
+runtime.lease_current_runtime = lease
+original_load = registry.load_package_definitions
+def load(packages):
+    assert events == {[] if operation == 'venv_is_current' else ['lease']!r}, 'lease ordering changed'
+    assert paths.repo_root() == Path({str(repo)!r})
+    return original_load(packages)
+registry.load_package_definitions = load
+runpy.run_path({str(worker)!r}, run_name='__main__')
+"""
+    monkeypatch.setattr(client, "runtime_command",
+                        lambda *a, **kw: [str(isolated_python), "-I", "-B", "-c", code])
+    if operation == "venv_is_current":
+        assert client.venv_is_current(project_root=repo, plugins=Members([]))
+    else:
+        with pytest.raises(InstallError, match="not in the lockfile"):
+            client.ensure("node", explicit=True)
+
+
 @pytest.mark.parametrize("member_shape", ["paths", "sources"])
 @pytest.mark.parametrize("route", ["worker", "direct", "foreign-runtime"])
 def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, monkeypatch, isolated_python,
@@ -98,8 +132,8 @@ def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, m
     root_args = {"project_root": repo} if route != "worker" else {}
     acquisitions = []
 
-    def ready_runtime(*, bootstrap, cache):
-        assert bootstrap is False, "currency probe attempted to bootstrap PM"
+    def ready_runtime(*, bootstrap, cache, read_only):
+        assert bootstrap is False and read_only is True, "currency probe attempted to acquire PM"
         acquisitions.append(bootstrap)
         return isolated_python
 
@@ -159,6 +193,55 @@ def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, m
     with pytest.raises(ValueError, match="invalid recorded dependency state"):
         client.venv_is_current(extras=[], plugins=Members(members), **root_args)
     assert snapshot() == malformed
+
+
+def test_currency_worker_never_takes_a_generation_lease(client, tmp_path, monkeypatch, isolated_python, capfd):
+    repo = _current_environment(tmp_path, monkeypatch, [])
+    source = Path(__file__).resolve().parents[2]
+    script = (
+        f"import sys, runpy; sys.path.insert(0, {str(source)!r}); "
+        "import pm.runtime; "
+        "pm.runtime.lease_current_runtime = lambda: (_ for _ in ()).throw(RuntimeError('forbidden lease')); "
+        f"runpy.run_path({str(source / 'pm/worker.py')!r}, run_name='__main__')"
+    )
+    monkeypatch.setattr(client, "runtime_command",
+                        lambda *a, **kw: [str(isolated_python), "-I", "-B", "-c", script])
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.rglob("*") if p.is_file()}
+    assert client.venv_is_current(project_root=repo, plugins=Members([]))
+    assert "forbidden lease" not in capfd.readouterr().err
+    # Staging also forbids bootstrap, but still needs the ordinary worker lease.
+    with pytest.raises(InstallError, match="worker exited without a result") as caught:
+        client.stage_tools([], source_store=tmp_path / "source", out=tmp_path / "out", target="any")
+    assert caught.value.package == "pm"
+    assert "RuntimeError: forbidden lease" in capfd.readouterr().err
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("changed", ["reselected", "disappeared"])
+def test_currency_query_refuses_a_changed_checker(client, tmp_path, monkeypatch, isolated_python, changed):
+    repo = _current_environment(tmp_path, monkeypatch, [])
+    selections = 0
+    def select(**kwargs):
+        nonlocal selections
+        selections += 1
+        if selections == 1:
+            return isolated_python
+        if changed == "disappeared":
+            raise InstallError("pm-runtime", "selected checker disappeared")
+        return Path(sys.executable)
+    monkeypatch.setattr("pm.runtime.runtime_python", select)
+    assert not client.venv_is_current(project_root=repo, plugins=Members([]))
+    assert selections == 2
+
+
+@pytest.mark.parametrize("failure", [
+    FileNotFoundError("checker disappeared before exec"),
+    InstallError("pm", "worker exited without a result"),
+    InstallError("pm", "worker exited unsuccessfully"),
+])
+def test_currency_query_refuses_disappearing_process(client, monkeypatch, failure):
+    monkeypatch.setattr(client, "_request", lambda *a, **kw: (_ for _ in ()).throw(failure))
+    assert client.venv_is_current() is False
 
 
 def _assert_worker_holds_lock(repo):
@@ -504,6 +587,28 @@ def test_worker_death_reports_transport_failure(client, monkeypatch, isolated_py
         client.ensure("node", explicit=True)
 
 
+@pytest.mark.parametrize("shared", [False, True], ids=["own-worker", "shared-worker"])
+def test_worker_dead_before_the_request_write_reports_transport_failure(client, monkeypatch, isolated_python, shared):
+    """A worker already gone when the request is written fails as the transport, not BrokenPipeError."""
+    marker = "import os; os._exit(7)"
+    monkeypatch.setattr(client, "runtime_command", lambda path, **kwargs: [str(isolated_python), "-I", "-c", marker])
+    real_popen = subprocess.Popen
+
+    def popen_after_worker_exit(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        if kwargs.get("stdin") is subprocess.PIPE and marker in args[0]:
+            process.wait()  # the worker's death lands before the request is written
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", popen_after_worker_exit)
+    with pytest.raises(InstallError, match="worker.*result"):
+        if shared:
+            with client.one_worker():
+                client.ensure("node", explicit=True)
+        else:
+            client.ensure("node", explicit=True)
+
+
 def test_foreign_checkout_sync_uses_its_own_pm_generation(client, tmp_path, monkeypatch, isolated_python):
     from pm import venv_is_current
     from pm.environments import selected_venv, runtime_facts_path
@@ -528,6 +633,7 @@ def test_foreign_checkout_sync_uses_its_own_pm_generation(client, tmp_path, monk
     assert not runtime_facts_path(original_root).exists()
 
 
+@pytest.mark.allow_network  # locked_wheelhouse downloads real wheels from PyPI
 def test_cold_manager_build_does_not_bootstrap_a_worker(client, tmp_path, monkeypatch, locked_wheelhouse):
     import pm
 
@@ -542,7 +648,7 @@ def test_cold_manager_build_does_not_bootstrap_a_worker(client, tmp_path, monkey
     python = pm.stage_manager_runtime(python=Path(sys.executable), destination=tmp_path / "manager",
                                      project=project, wheelhouse=wheels, offline=True)
     result = subprocess.run([str(python), "-I", "-c", "import packaging, tomli_w, truststore; from ruamel.yaml import YAML"],
-                            capture_output=True, text=True, timeout=30)
+                            capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
     with pytest.raises(FileExistsError):
         pm.stage_manager_runtime(python=Path(sys.executable), destination=python.parent.parent)
@@ -563,7 +669,7 @@ def test_worker_side_environment_reuses_and_keeps_selection_on_failed_tool(clien
     assert environment_python("proof", root=root) is None
     executable = client.ensure_python_tool("proof", requirements, "side-proof", root=root, explicit=True)
     assert python_tool("proof", "side-proof", root=root) == executable
-    result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=30)
+    result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "real side dependency"
     selected = environment_python("proof", root=root)
@@ -599,9 +705,55 @@ def test_unknown_worker_operation_is_not_dispatched(client, monkeypatch, tmp_pat
         worker = Path(client.__file__).with_name("worker.py")
         result = subprocess.run(client.runtime_command(worker), input=json.dumps(request) + "\n",
                                 capture_output=True, text=True, encoding="utf-8", timeout=30,
-                                env=client.runtime_environment())
+                                env=client.runtime_environment(), check=False)
         assert result.returncode == 0, result.stderr
         response = json.loads(result.stdout)
         assert response["error"]["type"] == "KeyError", response
         assert operation in response["error"]["message"]
     assert not paths.facts_path().exists()
+
+
+def test_one_worker_replaces_a_dead_worker_and_a_concurrent_request_gets_its_own(client, tmp_path, monkeypatch,
+                                                                                isolated_python):
+    """Inside ``one_worker()`` requests share a worker; one that dies mid-request is replaced for the next, and a
+    request made while the shared worker is busy (another thread in the same block) runs in a worker of its own."""
+    import contextvars
+    import threading
+    import time
+    from tests.pm._fixtures import worker_toolchain
+
+    worker_toolchain(client, monkeypatch, isolated_python,
+        "import os, time\nfrom pm import build_operations\n"
+        "def probe(cache, ci=False):\n"
+        "    if cache.endswith('die'):\n        os._exit(3)\n"
+        "    if cache.endswith('hold'):\n"
+        "        open(cache + '.started', 'w').close()\n"
+        "        while not os.path.exists(cache + '.go'):\n            time.sleep(0.01)\n"
+        "    return os.getpid()\n"
+        "build_operations.prune_cache = probe\n")
+    monkeypatch.setattr(client, "is_runtime", lambda: False)
+
+    def worker_pid(name):
+        return client._python_operation("prune_cache", {"cache": tmp_path / name})
+
+    with client.one_worker():
+        first = worker_pid("a")
+        assert worker_pid("b") == first, "a second request started a new worker"
+        with pytest.raises(InstallError, match="without a result"):
+            worker_pid("die")
+        replacement = worker_pid("c")
+        assert replacement != first
+
+        held: list = []
+        busy = threading.Thread(target=contextvars.copy_context().run, args=(lambda: held.append(worker_pid("hold")),))
+        busy.start()
+        deadline = time.monotonic() + 30
+        while not (tmp_path / "hold.started").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert (tmp_path / "hold.started").exists(), "the held request never reached the shared worker"
+        concurrent = worker_pid("d")
+        (tmp_path / "hold.go").touch()
+        busy.join(timeout=30)
+
+    assert held == [replacement], "the held request did not run in the shared worker"
+    assert concurrent not in (first, replacement), "a request ran in a worker busy with another"

@@ -101,7 +101,7 @@ def test_concurrent_first_category_loads_share_the_managers_host(tmp_path, monke
             # The unfixed accessor skips the lock and enters a second constructor instead.
             second_arrived.set()
 
-    monkeypatch.setattr(manager, "_plugin_host_lock", ObservedInitLock(), raising=False)
+    monkeypatch.setattr(plugins_loader, "_PLUGIN_HOST_CREATE_LOCK", ObservedInitLock())
     monkeypatch.setattr(plugin_host.PluginHost, "__init__", paused_init)
 
     def load(name):

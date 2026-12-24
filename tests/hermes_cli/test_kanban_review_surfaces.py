@@ -91,7 +91,7 @@ def test_review_tools_redact_handoff_and_route_changes(
 
 
 def test_kanban_link_remains_registered() -> None:
-    import tools.kanban_tools  # noqa: F401 - registers the tools
+    import tools.kanban_tools  # registers the tools
     from tools.registry import registry
 
     entry = registry.get_entry("kanban_link")
@@ -103,9 +103,9 @@ def test_kanban_link_remains_registered() -> None:
 def test_review_tools_are_gated_and_visible_to_kanban_workers(
     review_worker: str,
 ) -> None:
-    import tools.kanban_tools  # noqa: F401 - registers the tools
+    import tools.kanban_tools
     from tools.registry import invalidate_check_fn_cache, registry
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
 
     invalidate_check_fn_cache()
     definitions = registry.get_definitions(
@@ -332,9 +332,8 @@ def test_goal_mode_review_handoff_cannot_bypass_judge(
     monkeypatch.setenv("HERMES_KANBAN_TASK", cli_task)
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(cli_claimed.current_run_id))
 
-    import agent.auxiliary_client as auxiliary_client
+    from agent import auxiliary_client
     from hermes_cli import goals
-
     monkeypatch.setattr(
         auxiliary_client,
         "get_text_auxiliary_client",
@@ -356,16 +355,15 @@ def test_goal_mode_review_handoff_cannot_bypass_judge(
 def test_goal_loop_stops_after_reviewer_requests_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from hermes_cli import goals
-
+    from hermes_cli.goals import kanban_loop as kanban_goal_loop
     monkeypatch.setattr(
-        goals,
+        kanban_goal_loop,
         "judge_goal",
         lambda *args, **kwargs: pytest.fail(
             "a terminal review verdict must not be judged"
         ),
     )
-    result = goals.run_kanban_goal_loop(
+    result = kanban_goal_loop.run_kanban_goal_loop(
         task_id="t_review",
         goal_text="review the change",
         run_turn=lambda prompt: pytest.fail("must not run another reviewer turn"),

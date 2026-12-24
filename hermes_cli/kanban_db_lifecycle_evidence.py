@@ -437,29 +437,71 @@ def _parent_handoff_context(
             return handoff
     return None
 
-def _prepare_completion_handoff(
+def _merge_same_card_review_handoff(
     conn: sqlite3.Connection,
     task_id: str,
-    metadata: Optional[dict],
-    *,
-    phase: Optional[str] = None,
-) -> tuple[Optional[dict], dict[str, Any]]:
-    task = _kb.get_task(conn, task_id)
-    if task is None:
-        return metadata, {}
-    updated = dict(metadata) if isinstance(metadata, dict) else {}
-    supplied = _kb._handoff_fields(updated)
-    dependent_children = _handoff_children(conn, task_id)
-    effective_goal = _kb.get_effective_goal(conn, task_id)
-    task_contract = task.lifecycle_contract or {}
-    is_review_card = task_contract.get("kind") == "review" or (
-        not task_contract
-        and str(task.assignee or "").strip().casefold() == "reviewer"
-    )
-    handoff_phase = phase or ("review" if is_review_card else None)
+    updated: dict[str, Any],
+    supplied: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A same-card reviewer inherits the implementation handoff verbatim."""
+    implementation_handoff = _kb.bound_handoff(conn, task_id)
+    if not implementation_handoff.get("head_sha"):
+        raise _kb.HandoffValidationError(
+            task_id, "implementation handoff head_sha is required"
+        )
+    for key in _kb.HANDOFF_KEYS:
+        if (
+            supplied.get(key)
+            and implementation_handoff.get(key)
+            and supplied[key] != implementation_handoff[key]
+        ):
+            raise _kb.HandoffValidationError(
+                task_id, f"{key} does not match the implementation handoff"
+            )
+    updated.update(implementation_handoff)
+    return updated, _kb._handoff_fields(updated)
+
+
+def _merge_reviewed_parent_handoff(
+    conn: sqlite3.Connection,
+    task_id: str,
+    updated: dict[str, Any],
+    supplied: dict[str, Any],
+    effective_goal: Any,
+    dependent_children: Any,
+    task_contract: dict[str, Any],
+    handoff_phase: Optional[str],
+) -> Optional[tuple[dict[str, Any], dict[str, Any]]]:
+    """A review card with dependents inherits the reviewed parent's handoff."""
+    parent_handoff = _parent_handoff_context(conn, task_id)
+    if not (parent_handoff and parent_handoff.get("head_sha")):
+        return None
+    for key in ("base_sha", "head_sha"):
+        if supplied.get(key) and supplied[key] != parent_handoff.get(key):
+            raise _kb.HandoffValidationError(
+                task_id, f"{key} does not match the reviewed parent"
+            )
+    for key in (
+        "base_sha",
+        "head_sha",
+        "changed_files",
+        "branch_name",
+        "workspace_path",
+        "dirty_state",
+        "patch_artifact",
+        "patch_sha256",
+    ):
+        if key in parent_handoff:
+            updated[key] = parent_handoff[key]
+    updated["handoff_provenance"] = {
+        "kind": "reviewed_parent",
+        "parent_task_id": parent_handoff["parent_task_id"],
+        "parent_provenance": parent_handoff.get("provenance"),
+    }
+    merged_handoff = _kb._handoff_fields(updated)
     contract_reason = _kb._completion_contract_reason(
         effective_goal,
-        supplied.get("changed_files"),
+        merged_handoff.get("changed_files"),
         dependent_children,
         lifecycle_contract=task_contract,
         phase=handoff_phase,
@@ -468,94 +510,22 @@ def _prepare_completion_handoff(
         raise _kb.CompletionContractError(
             task_id,
             contract_reason,
-            changed_files=supplied.get("changed_files"),
+            changed_files=merged_handoff.get("changed_files"),
         )
-    if (
-        task.workflow_template_id == "kanban_swarm_v1"
-        and task_contract.get("kind") != "code"
-    ):
-        return metadata, supplied
-    if phase in {"review", "validation"}:
-        handoff_error = _parent_handoff_start_error(conn, task_id, phase=phase)
-        if handoff_error is not None:
-            raise _kb.HandoffValidationError(task_id, handoff_error["reason"])
-    # A reviewer handing off to a tester reviews the implementation's exact
-    # commit; do not require a second commit in the reviewer's scratch workspace.
-    if (
-        phase == "review"
-        and task_contract.get("kind") == "code"
-        and task_contract.get("review_mode") == "same_card"
-    ):
-        implementation_handoff = _kb.bound_handoff(conn, task_id)
-        if not implementation_handoff.get("head_sha"):
-            raise _kb.HandoffValidationError(
-                task_id, "implementation handoff head_sha is required"
-            )
-        for key in _kb.HANDOFF_KEYS:
-            if (
-                supplied.get(key)
-                and implementation_handoff.get(key)
-                and supplied[key] != implementation_handoff[key]
-            ):
-                raise _kb.HandoffValidationError(
-                    task_id, f"{key} does not match the implementation handoff"
-                )
-        updated.update(implementation_handoff)
-        return updated, _kb._handoff_fields(updated)
-    if dependent_children and is_review_card:
-        parent_handoff = _parent_handoff_context(conn, task_id)
-        if parent_handoff and parent_handoff.get("head_sha"):
-            for key in ("base_sha", "head_sha"):
-                if supplied.get(key) and supplied[key] != parent_handoff.get(key):
-                    raise _kb.HandoffValidationError(
-                        task_id, f"{key} does not match the reviewed parent"
-                    )
-            for key in (
-                "base_sha",
-                "head_sha",
-                "changed_files",
-                "branch_name",
-                "workspace_path",
-                "dirty_state",
-                "patch_artifact",
-                "patch_sha256",
-            ):
-                if key in parent_handoff:
-                    updated[key] = parent_handoff[key]
-            updated["handoff_provenance"] = {
-                "kind": "reviewed_parent",
-                "parent_task_id": parent_handoff["parent_task_id"],
-                "parent_provenance": parent_handoff.get("provenance"),
-            }
-            merged_handoff = _kb._handoff_fields(updated)
-            contract_reason = _kb._completion_contract_reason(
-                effective_goal,
-                merged_handoff.get("changed_files"),
-                dependent_children,
-                lifecycle_contract=task_contract,
-                phase=handoff_phase,
-            )
-            if contract_reason:
-                raise _kb.CompletionContractError(
-                    task_id,
-                    contract_reason,
-                    changed_files=merged_handoff.get("changed_files"),
-                )
-            return updated, merged_handoff
+    return updated, merged_handoff
 
-    requires_immutable = (
-        task_contract.get("kind") == "code"
-        or task.workspace_kind == "worktree"
-        or any(
-            supplied.get(key)
-            for key in ("base_sha", "head_sha", "changed_files", "patch_artifact")
-        )
-    )
-    if (
-        (not dependent_children and task_contract.get("kind") != "code")
-        or not requires_immutable
-    ):
-        return metadata, supplied
+
+def _bind_immutable_handoff(
+    conn: sqlite3.Connection,
+    task_id: str,
+    task: Any,
+    updated: dict[str, Any],
+    supplied: dict[str, Any],
+    effective_goal: Any,
+    dependent_children: Any,
+    task_contract: dict[str, Any],
+) -> None:
+    """Validate and bind the immutable git handoff fields onto ``updated``."""
     base = str(supplied.get("base_sha") or "").strip()
     head = str(supplied.get("head_sha") or "").strip()
     if not base:
@@ -632,6 +602,82 @@ def _prepare_completion_handoff(
         "workspace_path": workspace,
         "dirty_state": "clean",
     })
+
+def _prepare_completion_handoff(
+    conn: sqlite3.Connection,
+    task_id: str,
+    metadata: Optional[dict],
+    *,
+    phase: Optional[str] = None,
+) -> tuple[Optional[dict], dict[str, Any]]:
+    task = _kb.get_task(conn, task_id)
+    if task is None:
+        return metadata, {}
+    updated = dict(metadata) if isinstance(metadata, dict) else {}
+    supplied = _kb._handoff_fields(updated)
+    dependent_children = _handoff_children(conn, task_id)
+    effective_goal = _kb.get_effective_goal(conn, task_id)
+    task_contract = task.lifecycle_contract or {}
+    is_review_card = task_contract.get("kind") == "review" or (
+        not task_contract
+        and str(task.assignee or "").strip().casefold() == "reviewer"
+    )
+    handoff_phase = phase or ("review" if is_review_card else None)
+    contract_reason = _kb._completion_contract_reason(
+        effective_goal,
+        supplied.get("changed_files"),
+        dependent_children,
+        lifecycle_contract=task_contract,
+        phase=handoff_phase,
+    )
+    if contract_reason:
+        raise _kb.CompletionContractError(
+            task_id,
+            contract_reason,
+            changed_files=supplied.get("changed_files"),
+        )
+    if (
+        task.workflow_template_id == "kanban_swarm_v1"
+        and task_contract.get("kind") != "code"
+    ):
+        return metadata, supplied
+    if phase in {"review", "validation"}:
+        handoff_error = _parent_handoff_start_error(conn, task_id, phase=phase)
+        if handoff_error is not None:
+            raise _kb.HandoffValidationError(task_id, handoff_error["reason"])
+    # A reviewer handing off to a tester reviews the implementation's exact
+    # commit; do not require a second commit in the reviewer's scratch workspace.
+    if (
+        phase == "review"
+        and task_contract.get("kind") == "code"
+        and task_contract.get("review_mode") == "same_card"
+    ):
+        return _merge_same_card_review_handoff(conn, task_id, updated, supplied)
+    if dependent_children and is_review_card:
+        merged = _merge_reviewed_parent_handoff(
+            conn, task_id, updated, supplied, effective_goal,
+            dependent_children, task_contract, handoff_phase,
+        )
+        if merged is not None:
+            return merged
+
+    requires_immutable = (
+        task_contract.get("kind") == "code"
+        or task.workspace_kind == "worktree"
+        or any(
+            supplied.get(key)
+            for key in ("base_sha", "head_sha", "changed_files", "patch_artifact")
+        )
+    )
+    if (
+        (not dependent_children and task_contract.get("kind") != "code")
+        or not requires_immutable
+    ):
+        return metadata, supplied
+    _bind_immutable_handoff(
+        conn, task_id, task, updated, supplied, effective_goal,
+        dependent_children, task_contract,
+    )
     recovery = conn.execute(
         "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'handoff_requeued' "
         "ORDER BY id DESC LIMIT 1",

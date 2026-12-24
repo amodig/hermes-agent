@@ -1,11 +1,8 @@
 """Authenticated, read-only startup metadata for a dispatcher-owned worker.
 
 The ONLY authority this module accepts is the dispatcher's final runtime grant,
-retained in-process by :func:`_retain_worker_grant` at the one point a worker has
-proved its identity (``hermes_cli.kanban_runtime``: the post-import grant and the
-validated direct ``grant=True`` release). There is deliberately no tool, CLI,
-config or environment surface that can populate that grant: environment values
-are only cross-checked for consistency against it, never used as its source.
+retained after its native handshake or its sealed managed activation. Environment
+values are cross-checked against that grant, never used as its source.
 
 ``worker_startup_snapshot`` reads this worker's own task/run/event rows through a
 read-only SQLite connection at the exact board path the dispatcher pinned and
@@ -80,11 +77,13 @@ class WorkerGrantContext:
     run_id: int
     preparation_id: str
     claim_lock: str
-    runtime_identity: "RuntimeIdentity"
+    runtime_identity: RuntimeIdentity
     #: Frozen explicit execution authority, when the dispatcher granted one.
     execution: Any = None
     #: Why the dispatcher withheld execution authority; descriptive, never authority.
     execution_refusal: Optional[str] = None
+    # Exact public reservation receipt and one-way frame digest, never the adoption secret.
+    dispatch: tuple[str, str] | None = None
 
 
 _GRANT: Optional[WorkerGrantContext] = None
@@ -137,7 +136,7 @@ def _require_path(value: Any, label: str, *, directory: bool) -> str:
     return text
 
 
-def _retain_worker_grant(grant: dict, actual: "RuntimeIdentity") -> None:
+def _retain_worker_grant(grant: dict, actual: RuntimeIdentity, *, dispatch=None) -> None:
     """Keep the dispatcher's final grant as this process's only startup authority.
 
     Called by the worker bootstrap AFTER its final identity checks and BEFORE it
@@ -171,6 +170,7 @@ def _retain_worker_grant(grant: dict, actual: "RuntimeIdentity") -> None:
         preparation_id=_require_text(grant.get("preparation_id"), "preparation"),
         claim_lock=_require_text(grant.get("claim_lock"), "claim lock"),
         runtime_identity=actual,
+        dispatch=dispatch,
     )
     section = grant.get("worker_execution")
     refusal = _execution_refusal_field(grant)
@@ -224,7 +224,7 @@ def worker_startup_available() -> bool:
         # capability from supported workers. The authenticated grant is the
         # boundary, and ``_authorize`` re-checks it against the current process.
         return True
-    except Exception:
+    except Exception:  # health: allow BLE001 -- unreadable startup authority must not enable execution
         return False
 
 
@@ -252,13 +252,13 @@ def _authorize() -> WorkerGrantContext:
         raise WorkerStartupUnavailable("loaded runtime no longer matches the grant")
     try:
         assert_runtime_import_root(expected=grant.runtime_identity, identity=frozen)
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- a failed runtime probe must deny startup
         raise WorkerStartupUnavailable(f"loaded runtime is not the granted runtime: {exc}")
     from agent.delegation_context import is_delegated_child_process_context, is_dispatcher_owned_worker_context
 
     if is_delegated_child_process_context() or not is_dispatcher_owned_worker_context():
         raise WorkerStartupUnavailable("not a dispatcher-owned worker context")
-    if os.environ.get("HERMES_KANBAN_RUNTIME_GRANTED") != "1":
+    if os.environ.get("HERMES_KANBAN_RUNTIME_GRANTED") != "1":  # health: allow HX002 -- parent-to-child grant signal, not profile configuration
         raise WorkerStartupUnavailable("runtime grant flag is not set")
     if os.environ.get("HERMES_KANBAN_RUN_ID", "") != str(grant.run_id):
         raise WorkerStartupUnavailable("current run does not match the grant")
@@ -377,32 +377,46 @@ def _execution_summary(grant: WorkerGrantContext) -> dict[str, Any]:
     }
 
 
-def _read_startup(connection: sqlite3.Connection, grant: WorkerGrantContext) -> dict:
+def _dispatch_receipt(connection, grant, task, run, metadata):
+    """The native spawn receipt names the submitter here. Only the reserved child may use the grant."""
+    import time
+    reserved_json, digest = grant.dispatch
+    reserved = json.loads(reserved_json)
+    identity = grant.runtime_identity
+    witness = metadata.get("dispatch_executor")
+    assignment = {k: reserved[k] for k in ("execution_id", "epoch", "generation", "session_id", "profile_id")}
+    try:
+        info = Path(grant.db_path).stat()
+        submitter, fingerprint = reserved["submitter"]
+        proc = Path(f"/proc/{submitter}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        live = (proc[0] not in (b"Z", b"X") and fingerprint.rsplit("|", 1)[-1] == proc[19].decode())
+    except (OSError, ValueError, AttributeError, IndexError) as exc:
+        raise WorkerStartupUnavailable("dispatch submitter or board unavailable") from exc
+    if (not live or reserved["board_file"] != [info.st_dev, info.st_ino]
+            or any([row["worker_pid"], row["worker_started_at"]] != reserved["submitter"]
+                   or type(row["claim_expires"]) is not int or row["claim_expires"] <= time.time() for row in (task, run))
+            or not isinstance(witness, dict) or witness | assignment != reserved
+            or submitter == identity.pid or reserved["pid"] != identity.pid
+            or reserved["birth"] != identity.start_time / os.sysconf("SC_CLK_TCK")
+            or reserved["runtime_identity"] != identity.as_dict() or reserved["claim_lock"] != grant.claim_lock
+            or reserved["attempt_id"] != grant.preparation_id or metadata.get("dispatch_attempt") != grant.preparation_id
+            or metadata.get("dispatch_activation") != digest or metadata.get("reserved_execution") != assignment["execution_id"]
+            or grant.execution is None or reserved.get("execution_digest") != grant.execution.bound_digest
+            or "execution_refusal" in reserved):
+        raise WorkerStartupUnavailable("dispatch executor witness no longer matches the grant")
+    for kind, expected in (("executor_prepared", witness), ("executor_reserved", reserved)):
+        rows = connection.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind=? LIMIT 2",
+            (grant.task_id, grant.run_id, kind)).fetchall()
+        if len(rows) != 1 or json.loads(rows[0][0]) != expected:
+            raise WorkerStartupUnavailable("dispatch executor receipt does not match the grant")
+    return "verified"
+
+
+def _native_receipt(connection, grant, task, metadata):
     from hermes_cli import kanban_db
     from hermes_cli.kanban_runtime import same_runtime_identity
-
     identity = grant.runtime_identity
-    task = connection.execute(_TASK_SQL, (grant.task_id,)).fetchone()
-    if task is None:
-        raise WorkerStartupUnavailable("worker task is not on the retained board")
-    run = connection.execute(_RUN_SQL, (grant.run_id, grant.task_id)).fetchone()
-    if run is None:
-        raise WorkerStartupUnavailable("worker run is not on the retained board")
-
-    if task["status"] != "running" or run["status"] != "running" or run["ended_at"] is not None:
-        raise WorkerStartupUnavailable("worker run is no longer running")
-    for row, label in ((task, "task"), (run, "run")):
-        if not row["claim_lock"] or str(row["claim_lock"]) != grant.claim_lock:
-            raise WorkerStartupUnavailable(f"{label} claim is no longer owned by this grant")
-        if row["worker_pid"] != identity.pid:
-            raise WorkerStartupUnavailable(f"{label} pid no longer matches the grant")
-    if task["current_run_id"] != grant.run_id or run["id"] != grant.run_id:
-        raise WorkerStartupUnavailable("worker run is no longer the claimed run")
-    if str(task["assignee"] or "") != grant.profile or str(run["profile"] or "") != grant.profile:
-        raise WorkerStartupUnavailable("worker profile no longer matches the grant")
-    if not _same_existing_path(task["workspace_path"], grant.workspace):
-        raise WorkerStartupUnavailable("worker workspace no longer matches the grant")
-    metadata = _run_metadata(run)
     if not same_runtime_identity(identity, metadata.get("runtime_identity") or {}):
         raise WorkerStartupUnavailable("claim-time runtime identity does not match the grant")
     if (
@@ -416,10 +430,36 @@ def _read_startup(connection: sqlite3.Connection, grant: WorkerGrantContext) -> 
     # recycled PID refuses instead of being repaired here.
     try:
         live = bool(kanban_db._claim_is_live(task))
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- unknown liveness must deny startup
         raise WorkerStartupUnavailable(f"worker liveness is unavailable: {exc}")
     if not live:
         raise WorkerStartupUnavailable("worker claim is not live")
+    return _spawn_receipt(connection, grant)
+
+
+def _read_startup(connection: sqlite3.Connection, grant: WorkerGrantContext) -> dict:
+    identity = grant.runtime_identity
+    task = connection.execute(_TASK_SQL, (grant.task_id,)).fetchone()
+    if task is None:
+        raise WorkerStartupUnavailable("worker task is not on the retained board")
+    run = connection.execute(_RUN_SQL, (grant.run_id, grant.task_id)).fetchone()
+    if run is None:
+        raise WorkerStartupUnavailable("worker run is not on the retained board")
+
+    if task["status"] != "running" or run["status"] != "running" or run["ended_at"] is not None:
+        raise WorkerStartupUnavailable("worker run is no longer running")
+    for row, label in ((task, "task"), (run, "run")):
+        if not row["claim_lock"] or str(row["claim_lock"]) != grant.claim_lock:
+            raise WorkerStartupUnavailable(f"{label} claim is no longer owned by this grant")
+        if grant.dispatch is None and row["worker_pid"] != identity.pid:
+            raise WorkerStartupUnavailable(f"{label} pid no longer matches the grant")
+    if task["current_run_id"] != grant.run_id or run["id"] != grant.run_id:
+        raise WorkerStartupUnavailable("worker run is no longer the claimed run")
+    if str(task["assignee"] or "") != grant.profile or str(run["profile"] or "") != grant.profile:
+        raise WorkerStartupUnavailable("worker profile no longer matches the grant")
+    if not _same_existing_path(task["workspace_path"], grant.workspace):
+        raise WorkerStartupUnavailable("worker workspace no longer matches the grant")
+    metadata = _run_metadata(run)
 
     snapshot = {
         "task_id": grant.task_id,
@@ -431,7 +471,8 @@ def _read_startup(connection: sqlite3.Connection, grant: WorkerGrantContext) -> 
         "branch_name": str(task["branch_name"] or ""),
         "preparation_id": grant.preparation_id,
         "runtime_identity": identity.as_dict(),
-        "spawn_receipt": _spawn_receipt(connection, grant),
+        "spawn_receipt": (_native_receipt(connection, grant, task, metadata) if grant.dispatch is None
+                          else _dispatch_receipt(connection, grant, task, run, metadata)),
         # Why this worker can or cannot execute: the only finite diagnostic route a
         # withdrawn capability has. Descriptive; never a grant.
         "execution": _execution_summary(grant),

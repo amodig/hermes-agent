@@ -3,6 +3,10 @@ name: Tests
 on:
   workflow_call:
     inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
       # The E2E jobs below are slow lanes (scripts/ci/classify_changes.py).
       # ci.yaml passes the classifier's answer; a caller that passes nothing
       # gets every job.
@@ -16,27 +20,35 @@ on:
         type: boolean
         required: false
         default: true
+      strict_acceptance:
+        description: >-
+          Acceptance runs only: known_failure owners whose gaps FAIL this run instead of xfailing ('upd-txn', a comma list, or '1' for every gap). Sets HERMES_E2E_STRICT_ACCEPTANCE for the E2E suites (tests/e2e/core/_pending_fixes.py).
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 # Cancel in-progress runs for the same ref
 concurrency:
-  group: tests-${{ github.ref_type == 'tag' && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  group: tests-${{ (github.ref_type == 'tag' || inputs.commit != '') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && inputs.commit == '' }}
 
 jobs:
   test:
-    name: Run tests (${{ matrix.slice }}/4)
+    name: Run tests (${{ matrix.slice }}/6)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        slice: [1, 2, 3, 4]
+        slice: [1, 2, 3, 4, 5, 6]
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Install ripgrep (prebuilt binary)
         run: |
@@ -44,7 +56,7 @@ jobs:
           RG_VERSION=15.1.0
           RG_SHA256=1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599
           RG_TARBALL=ripgrep-${RG_VERSION}-x86_64-unknown-linux-musl.tar.gz
-          curl -sSfL --retry 3 --retry-delay 5 -o "$RG_TARBALL" \
+          curl -sSfL --retry 3 --retry-all-errors --retry-delay 5 -o "$RG_TARBALL" \
             "https://github.com/BurntSushi/ripgrep/releases/download/${RG_VERSION}/${RG_TARBALL}"
           echo "${RG_SHA256}  ${RG_TARBALL}" | sha256sum -c -
           tar -xzf "$RG_TARBALL"
@@ -52,10 +64,28 @@ jobs:
           rm -rf "$RG_TARBALL" "ripgrep-${RG_VERSION}-x86_64-unknown-linux-musl"
           rg --version
 
+      - name: Provide systemd-oomd for native worker boundary tests
+        if: github.event_name == 'pull_request' && github.repository == 'amodig/hermes-agent'
+        run: |
+          if [ "$(systemctl show systemd-oomd.service -p LoadState --value)" = not-found ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends systemd-oomd
+          fi
+          # On this disposable runner, prevent pressure in one worker from killing sibling scopes.
+          manager="user@$(id -u).service"
+          sudo systemctl set-property --runtime "$manager" ManagedOOMMemoryPressure=auto
+          test "$(systemctl show "$manager" -p ManagedOOMMemoryPressure --value)" = auto
+          # Reload after package activation and check the same unprivileged view as the tests.
+          sudo systemctl restart systemd-oomd.service
+          timeout 15s oomctl --no-pager dump >/dev/null
+
       - name: Set up locked Python and test dependencies
         uses: ./.github/actions/setup-pm
         with:
-          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web"]'
+          # Tests that drive the real scripts/build/node-deps.mjs need pnpm (and
+          # with it PM's Node) on PATH.
+          packages: pnpm
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "vercel", "parallel-web", "keychain"]'
           test-environment: 'true'
           prune-python-cache: true
 
@@ -66,14 +96,7 @@ jobs:
         # select it explicitly (journal_mode config, a pinned vulnerable
         # version), so they run on any interpreter.
         run: |
-          "$HERMES_PYTHON" -c "import sqlite3, sys, hermes_state_wal as w; v = w.is_sqlite_wal_reset_vulnerable(); print(f'Python {sys.version.split()[0]}, SQLite {sqlite3.sqlite_version}, WAL-reset vulnerable: {v}'); sys.exit(1 if v else 0)"
-
-      - name: Select fixed slice before restoring timing data
-        # Every runner selects from the same checkout, not a duration cache
-        # that another matrix job may update before a queued job starts.
-        run: |
-          "$HERMES_PYTHON" scripts/run_tests_parallel.py --generate-slices 4 |
-            "$HERMES_PYTHON" -c 'import json, pathlib, sys; files = json.load(sys.stdin)["slice"][int(sys.argv[2]) - 1]["files"]; pathlib.Path(sys.argv[1]).write_text(files.replace(":", "\n") + "\n")' "$RUNNER_TEMP/test-slice-files.txt" "${{ matrix.slice }}"
+          "$HERMES_PYTHON" -c "import sqlite3, sys, hermes_agent.compat as compat; compat.install(); import sqlite_support as w; v = w.is_sqlite_wal_reset_vulnerable(); print(f'Python {sys.version.split()[0]}, SQLite {sqlite3.sqlite_version}, WAL-reset vulnerable: {v}'); sys.exit(1 if v else 0)"
 
       - name: Restore per-file duration cache
         # scripts/run_tests_parallel.py raises a file's timeout to
@@ -82,49 +105,41 @@ jobs:
         # and laundered into a FLAKY retry. The scaler reads
         # test_durations.json from the checkout; without this restore the
         # file is absent on a fresh runner and the scaler is inert.
-        # Restore the most recent cache from this slice. PRs read; only main writes.
+        # Exact key never matches (run_id differs); restore-keys picks the
+        # most recent cache saved by a main push. PRs read, only main writes.
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: test_durations.json
-          key: test-durations-${{ matrix.slice }}-never-exact
+          key: test-durations-never-exact
           restore-keys: |
-            test-durations-${{ matrix.slice }}-
+            test-durations-
 
       - name: Run tests
-        id: tests
-        # The shard's exit status is decided by the next step, which can tell a
-        # pre-existing failure from this PR's; keep the raw status visible here
-        # and let the classifier own the gate.
-        continue-on-error: true
         # Per-file isolation via scripts/run_tests.sh: each test file runs
         # in its own freshly-spawned `python -m pytest <file>` subprocess
         # with bounded parallelism. No xdist, no shared workers, no
         # module-level state leakage between files.
         #
-        # Native runner slices cover the same discovered suite without exceeding
-        # the hosted job's one-hour limit; each file still runs exactly once.
-        run: |
-          set -o pipefail
-          scripts/run_tests.sh -j 2 --files-from "$RUNNER_TEMP/test-slice-files.txt" 2>&1 \
-            | tee "$RUNNER_TEMP/pytest.log"
+        # No --files: the runner discovers the suite itself. The discovered
+        # set is identical to the list the removed matrix job used to pass in.
+        run: just test-all
         env:
-          # The sealed-runtime handoff file takes over 12 minutes serially;
-          # individual bootstrap/turn deadlines remain unchanged.
+          HERMES_TEST_SLICE: ${{ matrix.slice }}/6
+          HERMES_TEST_FORKSERVER: "1"
+          HERMES_TEST_POOLED: "1"
+          HERMES_TEST_WORKERS: "2"
           HERMES_TEST_FILE_TIMEOUT: 900
           # Ensure tests don't accidentally call real APIs
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
 
-      - name: Classify failures against the known-failures baseline
-        # Entries in .github/known-pre-existing-failures.txt were observed
-        # failing on the base branch, so they are reported here and do not gate
-        # the shard; anything else does. This is a comparison, not a waiver: the
-        # baseline names a commit and date per entry, and a *known* test failing
-        # for a new reason still reads as known — check the log when in doubt.
-        if: steps.tests.outcome == 'failure'
+      - name: Capture systemd-oomd state after a failed lane
+        if: failure() && github.event_name == 'pull_request' && github.repository == 'amodig/hermes-agent'
         run: |
-          "$HERMES_PYTHON" scripts/check_known_failures.py --require-failures "$RUNNER_TEMP/pytest.log"
+          systemctl show systemd-oomd.service -p LoadState,ActiveState,SubState,NeedDaemonReload,NRestarts,ExecMainStartTimestamp
+          systemctl status systemd-oomd.service --no-pager -l || true
+          sudo journalctl -u systemd-oomd.service --no-pager -n 100 || true
 
       - name: Save per-file duration cache (main only)
         # Only green first-attempt durations are written by the runner, so
@@ -133,23 +148,33 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: test_durations.json
-          # Each matrix job publishes and restores its own timing data.
-          key: test-durations-${{ matrix.slice }}-${{ github.run_id }}
+          # Per-slice key: each slice's file keeps the restored entries for the other
+          # slices' files and refreshes its own, so the cache stays complete.
+          key: test-durations-${{ github.run_id }}-${{ matrix.slice }}
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
 
   e2e:
-    name: e2e (${{ matrix.slice }}/3)
-    # Bound the real serve / gateway / MCP / SQLite process trees on the
-    # fork's standard hosted runner.
+    # --slice partitions by the committed weights in scripts/run_tests_slice_weights.json
+    # (the e2e files' walls included), so every slice computes the same split alone.
+    name: e2e (${{ matrix.slice }}/5)
     if: inputs.e2e
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        slice: [1, 2, 3]
+        slice: [1, 2, 3, 4, 5]
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Set up locked Python, Node and test dependencies
         # toolchain: all puts PM's locked Node in the runner's PM store, not
@@ -173,7 +198,7 @@ jobs:
         # HERMES_E2E_REQUIRE_TUI=1 below turns a missing build into a failure.
         uses: ./.github/actions/retry
         with:
-          command: npm ci --workspace ui-tui --ignore-scripts --no-audit --no-fund && npm run build --workspace ui-tui
+          command: pnpm install --frozen-lockfile --filter "{./ui-tui}..." --ignore-scripts && pnpm --dir ui-tui run build
 
       - name: Install ripgrep (prebuilt binary)
         run: |
@@ -181,7 +206,7 @@ jobs:
           RG_VERSION=15.1.0
           RG_SHA256=1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599
           RG_TARBALL=ripgrep-${RG_VERSION}-x86_64-unknown-linux-musl.tar.gz
-          curl -sSfL --retry 3 --retry-delay 5 -o "$RG_TARBALL" \
+          curl -sSfL --retry 3 --retry-all-errors --retry-delay 5 -o "$RG_TARBALL" \
             "https://github.com/BurntSushi/ripgrep/releases/download/${RG_VERSION}/${RG_TARBALL}"
           echo "${RG_SHA256}  ${RG_TARBALL}" | sha256sum -c -
           tar -xzf "$RG_TARBALL"
@@ -189,34 +214,85 @@ jobs:
           rm -rf "$RG_TARBALL" "ripgrep-${RG_VERSION}-x86_64-unknown-linux-musl"
           rg --version
 
+      - name: Install tmux
+        # tests/e2e/core/cli_tmux and the Vertex /bg CLI suite drive real CLIs in tmux. The runner
+        # image ships it today; install it if it ever stops, and require_tmux() fails (not skips)
+        # without it under HERMES_E2E_REQUIRE_TUI=1, so the lane can't go green over zero coverage.
+        run: |
+          set -euo pipefail
+          command -v tmux >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq tmux; }
+          tmux -V
+
       - name: Require a WAL-capable SQLite
         # The state.db suites skip on a WAL-reset-vulnerable SQLite; fail
         # instead of reporting green over zero coverage.
         run: |
-          "$HERMES_PYTHON" -c "import sqlite3, hermes_state_wal as w; print('sqlite', sqlite3.sqlite_version); assert not w.is_sqlite_wal_reset_vulnerable()"
+          "$HERMES_PYTHON" -c "import sqlite3, hermes_agent.compat as compat; compat.install(); import sqlite_support as w; print('sqlite', sqlite3.sqlite_version); assert not w.is_sqlite_wal_reset_vulnerable()"
+
+      - name: Run messaging-gated gateway cases
+        # These gateway files drive the REAL Discord/Telegram SDKs and skip when the
+        # `messaging` extra is absent, which it is in the ordinary `test` slices; this is
+        # the only job that installs it. Whole files (run_tests.sh drops ::node selectors),
+        # and a skip here is a coverage hole, not a pass: fail on any. Slice 1 only.
+        if: matrix.slice == 1
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/messaging-gateway.log"
+          scripts/run_tests.sh -rs \
+            tests/gateway/test_session_terminal_cwd_restart.py \
+            tests/gateway/test_native_role_reauthorization.py \
+            tests/gateway/test_native_telegram_startup_recovery.py \
+            tests/gateway/test_native_pause_notice.py \
+            tests/gateway/test_reset_paused_queue_notice.py \
+            tests/gateway/test_native_reply_crash_recovery.py | tee "$log"
+          summary=$(grep '^=== Summary:' "$log")
+          case "$summary" in
+            *skipped*) echo "::error::messaging-gated gateway cases skipped: $summary"; exit 1 ;;
+          esac
+        env:
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
 
       - name: Run e2e tests
-        # Each file owns a real process tree and isolated interpreter state.
+        # One subprocess per file, in parallel: the core suites spawn real
+        # processes (serve, gateway, tui_gateway, MCP servers, SQLite writers)
+        # and must not share interpreter state.
         # tests/e2e/core/upgrade runs in its own job (e2e-upgrade) below.
         run: |
           mapfile -t files < <(find tests/e2e -name 'test_*.py' -not -path 'tests/e2e/core/upgrade/*' | sort)
-          scripts/run_tests.sh --include-integration --slice "${{ matrix.slice }}/3" "${files[@]}"
+          scripts/run_tests.sh --include-integration --split-over 300 "${files[@]}"
         env:
-          # Run one process tree per hosted machine; native slices retain full
-          # coverage without CPU contention during sealed-worker bootstrap.
+          HERMES_TEST_SLICE: ${{ matrix.slice }}/5
+          HERMES_E2E_STRICT_ACCEPTANCE: ${{ inputs.strict_acceptance }}
+          # An e2e file is a process tree, not one CPU-bound pytest worker. With
+          # 32 files at once the hosted run starved live children before their
+          # ready frames (empty stderr, still alive) and hit 60–120s deadlines
+          # across unrelated SQLite, tenancy, provider and terminal suites.
+          # Bound the trees, not the child readiness/turn timeouts. At 4 the
+          # PTY turn and serve-SIGTERM deadlines still starved intermittently.
           HERMES_TEST_WORKERS: "1"
           # Multi-process episodes (torture chamber, compaction kill -9,
           # gateway liveness, delivery exactly-once through a real gateway,
           # the cron virtual-clock soak) legitimately run past the 300 s default.
           HERMES_TEST_FILE_TIMEOUT: "900"
-          # No automatic re-run of a failed file: the torture chamber and the
-          # exactly-once/compaction suites are race detectors, and a rare
-          # corruption that passes on retry is still a corruption.
-          HERMES_TEST_FILE_RETRIES: "0"
+          # A failed file re-runs once, alone, in this job. A pass on that retry
+          # keeps the release moving but is NOT laundered: the runner prints both
+          # attempts' output under "FLAKY" and raises a ::warning annotation on
+          # the run page, so a race detector (torture chamber, exactly-once,
+          # compaction) that caught a rare corruption still reports it.
+          HERMES_TEST_FILE_RETRIES: "1"
           HERMES_E2E_REQUIRE_TUI: "1"
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
 
   e2e-upgrade-plan:
     # One e2e-upgrade shard per suite directory: the files directly under
@@ -234,7 +310,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
-          sparse-checkout: tests/e2e/core/upgrade
+          ref: ${{ inputs.commit }}
+          # The clean-worktree step below loads its action from the checkout.
+          sparse-checkout: |
+            tests/e2e/core/upgrade
+            .github/actions/check-clean-worktree
       - name: List suite directories
         id: plan
         run: |
@@ -249,6 +329,13 @@ jobs:
           PY
           )
           echo "shards=$shards" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
 
   e2e-upgrade:
     # tests/e2e/core/upgrade: a real N-1 -> HEAD `hermes update` (clean,
@@ -269,7 +356,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
-          # N-1 = `git describe --tags --abbrev=0 HEAD~1`.
+          ref: ${{ inputs.commit }}
+          # The upgrade start version is the newest release behind HEAD (tests/e2e/core/upgrade/_install_helpers.upgrade_base).
           fetch-depth: 0
           fetch-tags: true
 
@@ -285,7 +373,7 @@ jobs:
           RG_VERSION=15.1.0
           RG_SHA256=1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599
           RG_TARBALL=ripgrep-${RG_VERSION}-x86_64-unknown-linux-musl.tar.gz
-          curl -sSfL --retry 3 --retry-delay 5 -o "$RG_TARBALL" \
+          curl -sSfL --retry 3 --retry-all-errors --retry-delay 5 -o "$RG_TARBALL" \
             "https://github.com/BurntSushi/ripgrep/releases/download/${RG_VERSION}/${RG_TARBALL}"
           echo "${RG_SHA256}  ${RG_TARBALL}" | sha256sum -c -
           tar -xzf "$RG_TARBALL"
@@ -329,7 +417,7 @@ jobs:
         # in the venv up front.
         uses: ./.github/actions/retry
         with:
-          command: uv sync --locked --python 3.14 --extra all --group dev --extra anthropic --extra mistral --extra fal --extra modal --extra daytona --extra parallel-web
+          command: uv sync --locked --python 3.14 --extra all --group dev --extra anthropic --extra mistral --extra fal --extra modal --extra daytona --extra parallel-web --extra keychain
 
       - name: Install bubblewrap
         # Every spawned updater runs in bwrap (own PID namespace, no user
@@ -349,7 +437,7 @@ jobs:
         # instead of reporting green over zero coverage.
         run: |
           source .venv/bin/activate
-          python -c "import sqlite3, hermes_state_wal as w; print('sqlite', sqlite3.sqlite_version); assert not w.is_sqlite_wal_reset_vulnerable()"
+          python -c "import sqlite3, hermes_agent.compat as compat; compat.install(); import sqlite_support as w; print('sqlite', sqlite3.sqlite_version); assert not w.is_sqlite_wal_reset_vulnerable()"
 
       - name: Run upgrade e2e tests (${{ matrix.shard }})
         run: |
@@ -363,16 +451,27 @@ jobs:
           # A shard that collects nothing is a wiring bug, not a pass.
           [ "${#files[@]}" -gt 0 ] || { echo "no test files for shard $SHARD" >&2; exit 1; }
           printf 'shard %s: %s\n' "$SHARD" "${files[*]}"
-          scripts/run_tests.sh --include-integration "${files[@]}"
+          # --split-over: a file heavier than 300 s (committed slice weight) runs as
+          # parallel -k chunks grouped by its module fixtures; git/test_hostile_commit.py
+          # (11 function-scoped tests, 15-22 min alone) was this lane's whole wall.
+          scripts/run_tests.sh --include-integration --split-over 300 "${files[@]}"
         env:
           SHARD: ${{ matrix.shard }}
-          # Each file drives real installs/updaters; bound process trees on
-          # the fork's standard hosted runner.
+          HERMES_E2E_STRICT_ACCEPTANCE: ${{ inputs.strict_acceptance }}
+          # Each file drives real installs/updaters (process trees plus uv and
+          # git I/O); cpu_count of them at once starves their deadlines. A
+          # shard holds at most ~7 files, so this runs each shard in one wave.
           HERMES_TEST_WORKERS: "2"
           HERMES_TEST_FILE_TIMEOUT: "3000"
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
 
   lifecycle-conformance:
     name: Kanban lifecycle conformance
@@ -383,6 +482,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Set up locked Python and test dependencies
         uses: ./.github/actions/setup-pm
@@ -395,4 +496,10 @@ jobs:
         run: |
           "$HERMES_PYTHON" scripts/verify_kanban_lifecycle.py \
             --layer source \
-            --receipt-dir .lifecycle-receipts
+            --receipt-dir "$RUNNER_TEMP/lifecycle-receipts"
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree

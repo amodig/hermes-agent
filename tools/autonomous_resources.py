@@ -34,12 +34,15 @@ verifier imports it by file path without booting Hermes.  It must not import
 from __future__ import annotations
 
 import os
+import re
+import selectors
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional
+from typing import Dict, List, Mapping, NoReturn, Optional
 
 GIB = 1024 ** 3
 PROC_ROOT = Path("/proc")
@@ -77,6 +80,7 @@ WORKER_SCOPE_SUFFIX = ".scope"
 GATEWAY_OOMPOLICY = "kill"
 
 UNIT_PROPERTIES = (
+    "Id",
     *LIMITS,
     "LoadState",
     "ActiveState",
@@ -115,7 +119,7 @@ class AutonomousWorkerBusy(AutonomousResourceUnavailable):
     """
 
 
-def _fail(detail: str, *, slot: bool = False) -> None:
+def _fail(detail: str, *, slot: bool = False) -> NoReturn:
     prefix = SLOT_DIAGNOSTIC if slot else BOUNDARY_DIAGNOSTIC
     raise (AutonomousWorkerBusy if slot else AutonomousResourceUnavailable)(
         f"{prefix}: {detail}"
@@ -163,7 +167,7 @@ def check_ancestors(root, group: str, expected: Mapping[str, object]) -> dict:
     root = Path(root)
     directory = root / group.lstrip("/")
     effective = [None, None, None]
-    rows: List[dict] = []
+    rows: list[dict] = []
     while directory != root:
         try:
             values = [(directory / key).read_text(encoding="utf-8-sig").strip() for key in CGROUP_LIMITS]
@@ -239,7 +243,7 @@ def _cgroup_populated(directory: Path) -> Optional[bool]:
     return None
 
 
-def live_worker_scope_cgroups(root, manager_group: str) -> List[str]:
+def live_worker_scope_cgroups(root, manager_group: str) -> list[str]:
     """Cgroups of LIVE Hermes worker scopes under *manager_group*.
 
     Discovered from the cgroup tree rather than from gateway ancestry: a granted
@@ -253,7 +257,7 @@ def live_worker_scope_cgroups(root, manager_group: str) -> List[str]:
     )
     root = Path(root)
     directory = root / manager_group.lstrip("/")
-    found: List[str] = []
+    found: list[str] = []
     for candidate in sorted(directory.rglob(f"{WORKER_SCOPE_PREFIX}*{WORKER_SCOPE_SUFFIX}")):
         if not candidate.is_dir():
             continue
@@ -317,10 +321,13 @@ class _Snapshot:
     proc_root: Path = PROC_ROOT
     cgroup_root: Path = CGROUP_ROOT
     units: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
-    oomd_active: bool = False
+    system_units: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    oomd_active: Optional[bool] = None
+    oomd_dump: Optional[str] = None
+    observed_at: Optional[float] = None
 
 
-def _user_manager_env() -> Dict[str, str]:
+def _user_manager_env() -> dict[str, str]:
     """Reach the same owned user bus as scoped spawns from a system service.
 
     This verifier is imported standalone by the CTO host check, so it cannot
@@ -359,7 +366,7 @@ def _user_manager_env() -> Dict[str, str]:
     return env
 
 
-def _show_units(names, *, system: bool = False) -> Dict[str, Dict[str, str]]:
+def _show_units(names, *, system: bool = False) -> dict[str, dict[str, str]]:
     """Read *names*' properties from the user manager, or the system one.
 
     An unknown unit is reported by systemd as ``LoadState=not-found`` with exit
@@ -367,17 +374,18 @@ def _show_units(names, *, system: bool = False) -> Dict[str, Dict[str, str]]:
     missing policy -- an absent unit must not be indistinguishable from an
     unqueried one.
     """
-    units: Dict[str, Dict[str, str]] = {}
+    units: dict[str, dict[str, str]] = {}
     for name in names:
         try:
             completed = subprocess.run(
-                ["systemctl", *(("show",) if system else ("--user", "show")), name,
-                 "--property=" + ",".join(UNIT_PROPERTIES)],
-                capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                ["systemctl", *(("show",) if system else ("--user", "show")),
+                 "--property=" + ",".join(UNIT_PROPERTIES), "--", name],
+                check=False, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
                 env=None if system else _user_manager_env(),
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            _fail(f"cannot read {name} from the user manager ({exc})")
+            _fail(f"cannot read {name} from the {'system' if system else 'user'} manager ({exc})")
+        _require(completed.returncode == 0, f"systemctl show failed for {name}")
         properties = dict(
             line.split("=", 1) for line in completed.stdout.splitlines() if "=" in line
         )
@@ -386,16 +394,17 @@ def _show_units(names, *, system: bool = False) -> Dict[str, Dict[str, str]]:
     return units
 
 
-def _known_gateway_units(contract: _Contract) -> List[str]:
+def _known_gateway_units(contract: _Contract) -> list[str]:
     try:
         completed = subprocess.run(
             ["systemctl", "--user", "list-units", "--all", "--no-legend", "--plain",
              f"{contract.gateway_unit_prefix}*"],
-            capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+            check=False, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
             env=_user_manager_env(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         _fail(f"cannot enumerate {contract.gateway_unit_prefix}* units ({exc})")
+    _require(completed.returncode == 0, "systemctl gateway enumeration failed")
     names = []
     for line in completed.stdout.splitlines():
         parts = line.split()
@@ -405,71 +414,158 @@ def _known_gateway_units(contract: _Contract) -> List[str]:
 
 
 def _oomd_active() -> bool:
-    """Whether systemd-oomd is running here.
-
-    ``ManagedOOMMemoryPressure=kill`` on the user slices is only a *candidate
-    marking* for systemd-oomd; with the daemon stopped it kills nothing, and
-    refusing over an inactive policy would be a false positive.
-    """
     try:
         completed = subprocess.run(
-            ["systemctl", "is-active", "systemd-oomd"],
-            capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+            ["systemctl", "show", "systemd-oomd.service",
+             "--property=Id,LoadState,ActiveState,SubState,NeedDaemonReload"],
+            check=False, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
         )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return completed.stdout.strip() == "active"
+    except (OSError, subprocess.SubprocessError) as exc:
+        _fail(f"cannot establish systemd-oomd state ({exc})")
+    _require(completed.returncode == 0, "systemctl systemd-oomd query failed")
+    unit = dict(line.split("=", 1) for line in completed.stdout.splitlines() if "=" in line)
+    _require(
+        unit.get("Id") == "systemd-oomd.service" and unit.get("LoadState") == "loaded"
+        and unit.get("NeedDaemonReload") == "no",
+        "systemd-oomd state is missing or unsettled",
+    )
+    state = (unit.get("ActiveState"), unit.get("SubState"))
+    _require(state in (("active", "running"), ("inactive", "dead")),
+             f"systemd-oomd state is unknown or transitioning: {state}")
+    return state == ("active", "running")
 
 
-def _ancestor_unit_names(manager_group: str) -> List[str]:
-    """UNIT NAMES on the path from the host root down to the user manager.
+OOMD_DUMP_MAX_BYTES = 1024 * 1024
+OBSERVATION_MAX_AGE = 30
 
-    Derived from the cgroup path rather than hardcoded, so a different UID or a
-    differently named manager is inspected as it actually is. Each ancestor
-    cgroup's owning unit is named by its last path component -- and the unit map is
-    keyed by unit name, so returning full cgroup paths here would silently miss
-    every ancestor when the OOM policy is looked up.
+
+def _oomd_dump() -> str:
+    """Capture a complete textual dump, with bounded time and memory."""
+    try:
+        with subprocess.Popen(
+            ["oomctl", "--no-pager", "dump"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env={"PATH": os.environ.get("PATH", os.defpath),
+                 "LC_ALL": "C", "SYSTEMD_COLORS": "0"},
+        ) as process:
+            stdout = process.stdout
+            if stdout is None:  # stdout=PIPE above; a lost pipe is a capture failure, fail closed
+                _fail("oomctl dump has no stdout pipe")
+            try:
+                data = bytearray()
+                deadline = time.monotonic() + 15
+                with selectors.DefaultSelector() as selector:
+                    selector.register(stdout, selectors.EVENT_READ)
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        _require(remaining > 0 and selector.select(remaining),
+                                 "oomctl dump timed out")
+                        chunk = os.read(stdout.fileno(),
+                                        min(65536, OOMD_DUMP_MAX_BYTES + 1 - len(data)))
+                        if not chunk:
+                            break
+                        data.extend(chunk)
+                        _require(len(data) <= OOMD_DUMP_MAX_BYTES, "oomctl dump exceeds capture bound")
+                _require(process.wait(timeout=max(0, deadline - time.monotonic())) == 0,
+                         "oomctl dump failed (partial output is not evidence)")
+                return data.decode("utf-8")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        _fail(f"cannot read oomctl dump ({exc})")
+
+
+def _valid_cgroup_path(path: str) -> bool:
+    return (
+        isinstance(path, str) and path.startswith("/") and not path.startswith("//")
+        and (path == "/" or all(part not in ("", ".", "..") for part in path[1:].split("/")))
+        and not any(ord(char) < 32 or ord(char) == 127 for char in path)
+    )
+
+
+def _parse_oomd_dump(text: Optional[str]) -> dict:
+    """The complete systemd textual format, not a grep of possibly partial paths.
+
+    Root pressure records omit protection/pgscan fields; root swap records refer
+    to System Context. Unknown format versions refuse until explicitly reviewed.
     """
-    parts = Path(manager_group).parts
-    return [parts[index] for index in range(1, len(parts))]
+    if not (isinstance(text, str) and text.endswith("\n")
+            and len(text.encode("utf-8")) <= OOMD_DUMP_MAX_BYTES):
+        _fail("oomctl dump is missing, truncated or oversized")
+
+    lines = iter(text.splitlines())
+    number = r"\d+(?:\.\d+)?"
+    size = rf"{number}[BKMGTPE]"
+    duration = rf"(?:0|infinity|{number}(?:y|month|w|d|h|min|s|ms|us|µs|μs)(?: {number}(?:y|month|w|d|h|min|s|ms|us|µs|μs))*)"
+
+    def expect(pattern):
+        line = next(lines, None)
+        _require(line is not None and re.fullmatch(pattern, line) is not None,
+                 f"oomctl dump is incomplete or unrecognised: {line!r}")
+
+    for pattern in (
+        r"Dry Run: (?:yes|no)", rf"Swap Used Limit: {number}%",
+        rf"Default Memory Pressure Limit: {number}%",
+        rf"Default Memory Pressure Duration: {duration}", "System Context:",
+        rf"\tMemory: Used: {size}, Total: {size}", rf"\tSwap: Used: {size}, Total: {size}",
+        "Swap Monitored CGroups:",
+    ):
+        expect(pattern)
+    targets = {"swap": [], "pressure": []}
+    section = "swap"
+    for line in lines:
+        if line == "Memory Pressure Monitored CGroups:" and section == "swap":
+            section = "pressure"
+            continue
+        _require(line.startswith("\tPath: "), f"unrecognised oomctl record: {line!r}")
+        path = line[len("\tPath: "):]
+        _require(_valid_cgroup_path(path) and path not in targets[section],
+                 f"invalid or duplicate oomctl cgroup: {path!r}")
+        targets[section].append(path)
+        if section == "swap":
+            expect(r"\t\tSwap Usage: \(see System Context\)" if path == "/"
+                   else rf"\t\tSwap Usage: {size}")
+            continue
+        for pattern in (
+            rf"\t\tMemory Pressure Limit: {number}%",
+            rf"\t\tMemory Pressure Duration: {duration}",
+            rf"\t\tPressure: Avg10: {number}, Avg60: {number}, Avg300: {number}, Total: {duration}",
+            rf"\t\tCurrent Memory Usage: {size}",
+        ):
+            expect(pattern)
+        if path != "/":
+            for pattern in (
+                rf"\t\tMemory Min: (?:{size}|infinity)",
+                rf"\t\tMemory Low: (?:{size}|infinity)",
+                r"\t\tPgscan: \d+", r"\t\tLast Pgscan: \d+",
+            ):
+                expect(pattern)
+    _require(section == "pressure", "oomctl dump is missing the pressure section")
+    return targets
 
 
-def _ancestor_units(names: List[str]) -> Dict[str, Dict[str, object]]:
-    """OOM policy for the units ABOVE the user manager, read from their OWNER.
+def _ancestor_unit_names(manager_group: str) -> list[str]:
+    return ["-.slice", *Path(manager_group).parts[1:]]
 
-    ``user.slice``, ``user-1000.slice`` and ``user@1000.service`` are SYSTEM units.
-    The user manager answers for names that look like them -- its own
-    ``user.slice``/``user-1000.slice``, which live at a DIFFERENT cgroup -- so
-    reading through ``systemctl --user`` would attribute an unrelated unit's policy
-    to the ancestor, hiding a real one and inventing an imaginary one. The system
-    manager owns these units and is also the view ``systemd-oomd`` reads, so it is
-    the only source used here.
 
-    Unreadable is not clean. Kernel memory limits say nothing about a userspace OOM
-    killer, so an ancestor whose owning manager cannot be read refuses the launch
-    rather than being assumed safe.
-    """
-    units: Dict[str, Dict[str, object]] = {}
-    for name in names:
-        try:
-            properties = _show_units([name], system=True).get(name, {})
-        except AutonomousResourceUnavailable as exc:
-            _fail(f"{name}: its owning system manager could not be read ({exc})")
-        _require(
-            properties.get("LoadState") == "loaded",
-            f"{name}: the owning system manager does not report this shared ancestor",
-        )
-        units[name] = {**properties, "views": {"system": properties}}
-    return units
+def _ancestor_units(names: list[str]) -> dict[str, dict[str, str]]:
+    return _show_units(names, system=True)
 
 
 def _live_snapshot(contract: _Contract = _LIVE_CONTRACT) -> _Snapshot:
-    names = [contract.aggregate_unit, contract.workers_unit, *_known_gateway_units(contract)]
+    observed_at = time.monotonic()
+    names = ["-.slice", contract.aggregate_unit, contract.workers_unit,
+             *_known_gateway_units(contract)]
     units = _show_units(names)
-    aggregate = units[contract.aggregate_unit].get("ControlGroup", "")
-    if aggregate.startswith("/") and aggregate != "/":
-        units.update(_ancestor_units(_ancestor_unit_names(user_manager_root(aggregate))))
-    return _Snapshot(units=units, oomd_active=_oomd_active())
+    aggregate = _require_control_group(units[contract.aggregate_unit], "autonomous aggregate")
+    system_units = _ancestor_units(_ancestor_unit_names(user_manager_root(aggregate)))
+    active = _oomd_active()
+    dump = _oomd_dump() if active else None
+    _require(_oomd_active() == active, "systemd-oomd changed state during observation")
+    return _Snapshot(units=units, system_units=system_units, oomd_active=active,
+                     oomd_dump=dump, observed_at=observed_at)
 
 
 # --------------------------------------------------------------------------
@@ -478,7 +574,8 @@ def _live_snapshot(contract: _Contract = _LIVE_CONTRACT) -> _Snapshot:
 
 def _unit(snapshot: _Snapshot, name: str) -> Mapping[str, str]:
     properties = snapshot.units.get(name)
-    _require(properties is not None, f"host policy for {name} was not read")
+    if properties is None:
+        _fail(f"host policy for {name} was not read")
     return properties
 
 
@@ -506,7 +603,7 @@ def _require_unit_policy(
 def _require_control_group(unit: Mapping[str, str], label: str) -> str:
     group = unit.get("ControlGroup", "")
     _require(
-        group.startswith("/") and group != "/" and ".." not in Path(group).parts,
+        _valid_cgroup_path(group) and group != "/",
         f"{label}: no usable cgroup",
     )
     return group
@@ -538,8 +635,8 @@ def _require_shared_ancestors_clean(
 
     ``MemoryHigh``/``MemoryMax``/``MemorySwapMax`` above autonomy are shared
     budgets: OOM there can kill interactive work, which is the incident this
-    boundary exists to prevent.  The same holds for an *active* systemd-oomd
-    kill policy.  Both are reported, never repaired.
+    boundary exists to prevent. With an active daemon, shared kill markings
+    refuse before subscription; a proven inactive daemon only reports them.
     """
     report = check_ancestors(snapshot.cgroup_root, group, expected)
     shared = [row for row in report["ancestors"] if row["cgroup"] != group]
@@ -549,44 +646,52 @@ def _require_shared_ancestors_clean(
                 row[key] == "max",
                 f"shared ancestor {row['cgroup']} imposes {key}={row[key]} above {group}",
             )
-    kill_policy = []
+    _require(type(snapshot.oomd_active) is bool, "systemd-oomd state was not established")
+    _require(snapshot.observed_at is not None
+             and 0 <= time.monotonic() - snapshot.observed_at <= OBSERVATION_MAX_AGE,
+             "host OOM observation is missing or stale")
+    manager = user_manager_root(group)
+    # The two -.slice units share a name, NEVER a manager or cgroup identity.
+    identities = [("system", "-.slice", "/")]
+    identities += [("system", Path(row["cgroup"]).name, row["cgroup"]) for row in shared]
+    identities.append(("user", "-.slice", manager))
     observed_policy = []
-    for row in shared:
-        # Each ancestor cgroup's owning unit is named by its last path component,
-        # which is how `_ancestor_units` keys the map.
-        unit = snapshot.units.get(Path(row["cgroup"]).name)
+    kill_policy = []
+    for owner, name, cgroup in identities:
+        table = snapshot.system_units if owner == "system" else snapshot.units
+        unit = table.get(name)
+        label = f"{owner} {name} ({cgroup})"
         if unit is None:
-            continue
+            _fail(f"{label}: shared ancestor policy was not read")
+        _require(unit.get("Id") == name and unit.get("ControlGroup") == cgroup,
+                 f"{label}: shared ancestor identity mismatch")
+        _require(unit.get("LoadState") == "loaded", f"{label}: shared ancestor is not loaded")
+        _require(unit.get("ActiveState") in ("active", "inactive"),
+                 f"{label}: shared ancestor state is unknown or transitioning")
+        _require(unit.get("NeedDaemonReload") == "no", f"{label}: daemon reload pending")
         values = {key: unit.get(key) for key in OOM_POLICY_PROPERTIES}
-        observed_policy.append({
-            "cgroup": row["cgroup"],
-            "unit": Path(row["cgroup"]).name,
-            "effective": values,
-            "views": unit.get("views"),
-        })
-        # `auto` is systemd's default and resolves to a kill marking for the user
-        # slices, and this systemd accepts only `auto|kill` for these properties --
-        # there is no opt-out to look for. Every shared ancestor is therefore a
-        # target while the daemon runs, and its values are reported rather than
-        # filtered, so the refusal names what oomd could kill inside.
-        kill_policy.append({"cgroup": row["cgroup"], "properties": values})
-    if snapshot.oomd_active and kill_policy:
-        _fail(
-            f"systemd-oomd is active and every shared ancestor of {group} is one of "
-            f"its kill targets: {kill_policy}. This systemd exposes no opt-out for "
-            "these units, so the shared failure domain cannot be excluded: stop and "
-            "disable the daemon (or have its owner change the host policy through "
-            "#26) before admitting autonomous work"
-        )
+        _require(all(value in ("auto", OOM_KILL) for value in values.values()),
+                 f"{label}: missing or unknown OOM properties: {values}")
+        entry = {"manager": owner, "unit": name, "cgroup": cgroup,
+                 "effective": values, "views": {owner: dict(unit)}}
+        observed_policy.append(entry)
+        if OOM_KILL in values.values():
+            kill_policy.append(entry)
+    targets = _parse_oomd_dump(snapshot.oomd_dump) if snapshot.oomd_active else None
+    shared_targets = {
+        kind: [path for path in paths if path != group and contained(group, path)]
+        for kind, paths in (targets or {}).items()
+    }
+    _require(not snapshot.oomd_active or (not kill_policy and not any(shared_targets.values())),
+             f"systemd-oomd shared failure domain above {group}: "
+             f"kill views={kill_policy}, effective targets={shared_targets}")
     return {
         **report, "shared": shared, "oomd_kill_candidates": kill_policy,
-        # What was actually read for each shared ancestor, so the acceptance report
-        # names the policy and which manager answered instead of only its absence.
-        "shared_oom_policy": observed_policy,
+        "shared_oom_policy": observed_policy, "oomd_targets": targets,
     }
 
 
-def _require_gateways(snapshot: _Snapshot, aggregate: str, contract: _Contract) -> List[dict]:
+def _require_gateways(snapshot: _Snapshot, aggregate: str, contract: _Contract) -> list[dict]:
     """Every active gateway lives directly in the aggregate.
 
     A second gateway left behind in the interactive controls slice would keep
@@ -677,6 +782,9 @@ def _validate_policy(snapshot: _Snapshot, contract: _Contract = _LIVE_CONTRACT) 
         "oomd_active": snapshot.oomd_active,
         "oomd_kill_candidates": aggregate_report["oomd_kill_candidates"],
         "shared_ancestor_oom_policy": aggregate_report["shared_oom_policy"],
+        "oomd_targets": aggregate_report["oomd_targets"],
+        "oomd_observed_at": snapshot.observed_at,
+        "oomd_dump": snapshot.oomd_dump,
         "workers_ancestors": workers_report["ancestors"],
         "workers_effective_limits": workers_report["effective_limits"],
         "gateways": gateways,

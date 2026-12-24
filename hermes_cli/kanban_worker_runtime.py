@@ -7,7 +7,6 @@ worker identity handoff, and immutable runtime generation cleanup.
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import re
 import sqlite3
@@ -20,7 +19,7 @@ from typing import Any
 from typing import Callable
 from typing import Optional
 from typing import TYPE_CHECKING
-import uuid
+from typing import TypeVar
 
 from tools.autonomous_resources import CGROUP_ROOT, WORKER_SCOPE_PREFIX, WORKER_SCOPE_SUFFIX
 
@@ -131,6 +130,8 @@ def _bootstrap_phase_timeout(generation_root: Optional[Path] = None) -> float:
 
 def _set_windows_pipe_nonblocking(fd: int) -> None:
     """Python 3.11 lacks ``os.set_blocking`` support for Windows pipes."""
+    if sys.platform != "win32":
+        raise OSError("Windows pipe handles require Windows")
     import ctypes
     from ctypes import wintypes
     import msvcrt
@@ -201,7 +202,7 @@ def _stop_requested(should_stop: Optional[Callable[[], bool]]) -> bool:
         return False
     try:
         return bool(should_stop())
-    except Exception:
+    except Exception:  # health: allow BLE001 -- a broken cancellation callback must not wedge the dispatcher
         return False
 
 
@@ -241,17 +242,12 @@ def _launch_failure_or_shutdown(exc: BaseException, task_id: str) -> None:
 # plus a total size cap.
 _RECENT_WORKER_EXIT_TTL_SECONDS = 600
 _RECENT_WORKER_EXITS_MAX = 4096
-_recent_worker_exits: "dict[int, tuple[int, float]]" = {}
-_worker_pid_aliases: "dict[int, int]" = {}
+_recent_worker_exits: dict[int, tuple[int, float]] = {}
+_worker_pid_aliases: dict[int, int] = {}
 """Map retained launcher PIDs to the verified Hermes worker PID."""
-_worker_processes: "dict[int, Any]" = {}
-"""Live ``Popen`` handles retained until the dispatcher reaps their children.
-
-Without this registry a fenced worker can outlive ``_default_spawn``'s local
-handle; ``Popen.__del__`` then warns while the worker is still legitimately
-running.
-"""
-_worker_runtime_snapshots: "dict[int, Path]" = {}
+_worker_processes: dict[int, Any] = {}
+"""Live submitter handles retained until the dispatcher reaps their children."""
+_worker_runtime_snapshots: dict[int, Path] = {}
 """Runtime generations retained until their worker's actual process exits."""
 
 
@@ -304,7 +300,7 @@ def _reap_worker_execution_journals() -> None:
                 break
             _results, examined = reap_journals(directory, max_journals=remaining)
             remaining -= examined
-    except Exception:
+    except Exception:  # health: allow BLE001 -- failed journal cleanup leaves journals for the next sweep
         return
 
 
@@ -338,7 +334,7 @@ def _record_worker_exit(pid: int, raw_status: int) -> None:
             _recent_worker_exits.pop(_pid, None)
 
 
-def _classify_worker_exit(pid: int) -> "tuple[str, Optional[int]]":
+def _classify_worker_exit(pid: int) -> tuple[str, Optional[int]]:
     """``(kind, code)`` for a reaped worker PID: ``clean_exit`` (rc 0 while
     still ``running`` = protocol violation), ``rate_limited``
     (``KANBAN_RATE_LIMIT_EXIT_CODE``, never counts as a failure),
@@ -357,13 +353,13 @@ def _classify_worker_exit(pid: int) -> "tuple[str, Optional[int]]":
     return ("unknown", None)
 
 
-def reap_worker_zombies() -> "list[int]":
+def reap_worker_zombies() -> list[int]:
     """Reap exited workers without blocking; poll retained handles on Windows."""
     from hermes_cli.kanban_runtime_generation import sweep_runtime_generations
 
     _reap_worker_execution_journals()
     sweep_runtime_generations()
-    reaped: "list[int]" = []
+    reaped: list[int] = []
     if os.name != "nt":
         for launcher_pid in tuple(_worker_processes):
             try:
@@ -378,7 +374,7 @@ def reap_worker_zombies() -> "list[int]":
         for pid, process in list(_worker_processes.items()):
             try:
                 returncode = process.poll()
-            except Exception:
+            except Exception:  # health: allow BLE001 -- an unreadable exit status is not evidence that the worker exited
                 continue
             if returncode is None:
                 continue
@@ -484,13 +480,14 @@ def _validate_worker_entrypoint() -> None:
     if not os.environ.get("HERMES_BIN", "").strip():
         return
     import sysconfig
+    from hermes_cli._startup_fast import project_root_str
 
     command = _dispatcher()._resolve_hermes_argv()
     canonical = {
         (Path(sysconfig.get_path("scripts")) / name).resolve()
         for name in ("hermes", "hermes.exe")
     }
-    canonical.add(Path(__file__).resolve().parents[1] / "hermes")
+    canonical.add(Path(project_root_str()) / "hermes")
     if len(command) == 1 and Path(command[0]).resolve() in canonical:
         return
     raise RuntimeError(
@@ -533,21 +530,22 @@ def _worker_terminal_timeout_env(
 def _worker_profile_scope(hermes_home: str, *, bind_home: bool = True):
     """Bind worker secrets; retain the dispatcher's passthrough policy for env building."""
     from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
-    from hermes_constants import get_process_hermes_home, reset_hermes_home_override, set_hermes_home_override
-    from tools.terminal_scope import install_profile_terminal_scope, reset_terminal_scope
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from terminal_backends.local import _is_routed_home
+    from terminal_backends.terminal_scope import install_profile_terminal_scope, reset_terminal_scope
     from tui_gateway.launch_profile_policy import launch_secret_scope, launch_terminal_env
 
     home = Path(hermes_home)
-    is_launch_home = home.resolve() == Path(get_process_hermes_home()).resolve()
+    is_launch_home = not _is_routed_home(home)
     home_token = secret_token = terminal_token = None
     try:
-        home_token = set_hermes_home_override(str(home)) if bind_home else None
-        secret_token = set_secret_scope(
+        home_token = set_hermes_home_override(str(home)) if bind_home else None  # health: allow HX016 -- worker launch binds home independently of secret routing and restores it in finally
+        secret_token = set_secret_scope(  # health: allow HX016 -- workers use launch secrets for the launch home and profile secrets otherwise
             launch_secret_scope(home) if is_launch_home else build_profile_secret_scope(home),
             profile_home=None if is_launch_home else str(home),
         )
         terminal_token = (
-            install_profile_terminal_scope(home, env_overlay=launch_terminal_env() if is_launch_home else None)
+            install_profile_terminal_scope(home, env_overlay=launch_terminal_env() if is_launch_home else None)  # health: allow HX016 -- terminal passthrough must retain the launch overlay and reset in finally
             if bind_home else None
         )
         yield
@@ -573,7 +571,7 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
         return None
     try:
         from hermes_cli.config import load_config
-        from hermes_cli.tools_config import _get_platform_tools
+        from tools.toolsets import _get_platform_tools
 
         with _worker_profile_scope(hermes_home):
             cfg = load_config()
@@ -586,32 +584,6 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
             exc,
         )
         return None
-
-
-_retagged_workspace_roots: set[str] = set()
-
-
-def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
-    """Reclaim pre-tag worker rows in state.db so they leave the session lists.
-
-    Best-effort: the durable gate is ``state_meta`` in
-    ``retag_kanban_worker_sessions``; the in-process set avoids reopening
-    state.db on every spawn. A tick must never fail because a session DB was
-    busy or missing.
-    """
-    if workspaces_root_path in _retagged_workspace_roots:
-        return
-    try:
-        from hermes_state_registry import acquire, release_or_close
-
-        db = acquire()
-        try:
-            db.retag_kanban_worker_sessions(workspaces_root_path)
-        finally:
-            release_or_close(db)
-        _retagged_workspace_roots.add(workspaces_root_path)
-    except Exception as exc:
-        _kb()._log.debug("kanban worker: legacy session retag skipped (%s)", exc)
 
 
 def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:
@@ -711,7 +683,7 @@ def _raise_if_launch_refused(scope_unit: str, returncode: Optional[int]) -> None
     stderr text is treated as proof of admission.
     """
     from tools import autonomous_resources as resources
-    from tools.process_registry import _IS_LINUX, autonomous_boundary_inventory
+    from gateway.systemd_scope import _IS_LINUX, autonomous_boundary_inventory
 
     if not _IS_LINUX:
         return
@@ -737,7 +709,7 @@ def _restart_safe_worker_argv(
     task: Task, command: list[str], *, preparation_id: Optional[str] = None,
 ) -> list[str]:
     """Wrap a managed-gateway worker in the shared restart-safe scope."""
-    from tools.process_registry import restart_safe_gateway_child_argv
+    from gateway.systemd_scope import restart_safe_gateway_child_argv
 
     suffix = _worker_scope_suffix(task, preparation_id=preparation_id)
     scoped = restart_safe_gateway_child_argv(
@@ -781,11 +753,11 @@ def _scope_activation_epoch(unit_name: str) -> Optional[int]:
     fallback. Nothing here guesses: an unreadable activation fails closed.
     """
     from hermes_platform.resolver import locate_command
-    from tools import process_registry as registry
+    from gateway import systemd_scope
 
     try:
         systemctl = locate_command("systemctl").command
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- an unavailable resolver falls back to the activation file, never a guessed time
         _kb()._log.debug("kanban worker scopes: systemctl cannot be resolved (%s)", exc)
         systemctl = ()
     if systemctl:
@@ -793,15 +765,15 @@ def _scope_activation_epoch(unit_name: str) -> Optional[int]:
             completed = subprocess.run(
                 [*systemctl, "--user", "--timestamp=unix", "show", unit_name,
                  "--property=ActiveEnterTimestamp", "--value"],
-                capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
-                env=registry.systemd_user_bus_env(),
+                check=False, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+                env=systemd_scope.systemd_user_bus_env(),
             )
             value = completed.stdout.strip().lstrip("@").strip()
             if value.isdigit():
                 return int(value)
         except (OSError, subprocess.SubprocessError) as exc:
             _kb()._log.debug("kanban worker scopes: activation of %s unreadable (%s)", unit_name, exc)
-    runtime_dir = registry.systemd_user_bus_env().get("XDG_RUNTIME_DIR")
+    runtime_dir = systemd_scope.systemd_user_bus_env().get("XDG_RUNTIME_DIR")
     if not runtime_dir:
         return None
     try:
@@ -884,7 +856,7 @@ def _orphan_scope_run(conn: sqlite3.Connection, owner: dict[str, Any]):
     return None
 
 
-def _run_worker_identity(run) -> "tuple[Optional[int], Any]":
+def _run_worker_identity(run) -> tuple[Optional[int], Any]:
     """``(pid, started_at)`` recorded for the worker of *run*.
 
     ``_set_worker_pid`` writes the run row's pair at spawn, and the worker's own
@@ -997,7 +969,26 @@ def _reconcile_worker_scope(
     ).fetchone()
     if live_run is not None:
         return _event("newer_run_live", "refused", run_id=run_id)
-    pid, started_at = _run_worker_identity(run)
+    from hermes_cli.kanban_owner_recovery import dispatch_executor_exited
+    metadata = _kb()._json_dict(run['metadata'])
+    exited = dispatch_executor_exited(conn, task_id, run_id=run_id)
+    if exited is not None or 'dispatch_attempt' in metadata:
+        # The run PID is a submitter outside this scope. Its death cannot free the executor's slot.
+        if exited is not True:
+            return _event("executor_exit_unproven", "refused", run_id=run_id)
+        from hermes_cli.kanban_db_connect import canonical_dispatch_db
+        from persistence.core.errors import AuthorityRefusal
+        witness = metadata['dispatch_executor']
+        try:
+            canonical_dispatch_db(conn, board)
+        except AuthorityRefusal:
+            return _event("foreign_board", "refused", run_id=run_id)
+        identity = getattr(conn, '_hermes_kanban_file_identity', None)
+        if identity is None or list(identity[-2:]) != witness.get('board_file'):
+            return _event("foreign_board", "refused", run_id=run_id)
+        pid, started_at = witness['pid'], witness['started_at']
+    else:
+        pid, started_at = _run_worker_identity(run)
     task_row = conn.execute(
         "SELECT worker_pid, worker_started_at FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
@@ -1014,12 +1005,12 @@ def _reconcile_worker_scope(
         # A card can finish before its agent does: the run is closed while the
         # worker is still finalising its handoff. Its scope is still in use.
         return _event("worker_alive", "refused", run_id=run_id, pid=pid)
-    run_epoch = str(_kb()._json_dict(run["metadata"]).get("host_epoch") or "")
+    run_epoch = str(metadata.get("host_epoch") or "")
     if run_epoch and _dispatcher()._instantiation_changed(run_epoch, _current_host_epoch()):
         # A transient scope cannot survive re-instantiation, so an attempt from a
         # previous boot cannot own a live one: the name match is a coincidence.
         return _event("stale_boot", "refused", run_id=run_id, pid=pid)
-    recorded_board = str(_kb()._json_dict(run["metadata"]).get("board") or "")
+    recorded_board = str(metadata.get("board") or "")
     local_board = str(board or "")
     if recorded_board and local_board and recorded_board != local_board:
         # The attempt belongs to another board; its own dispatcher owns this scope.
@@ -1034,9 +1025,9 @@ def _reconcile_worker_scope(
             "run_ended_worker_gone", "would_reap", run_id=run_id, pid=pid, board=recorded_board,
         )
 
-    from tools import process_registry as registry
+    from gateway import systemd_scope
 
-    stopped = registry._stop_systemd_unit(unit)
+    stopped = systemd_scope._stop_systemd_unit(unit)
     slot_freed = _scope_slot_free(cgroup) if stopped else False
     event = _event(
         "run_ended_worker_gone",
@@ -1067,7 +1058,7 @@ def _reconcile_worker_scope(
 
 def reconcile_orphan_worker_scopes(
     conn: sqlite3.Connection, *, apply: bool = True, board: Optional[str] = None,
-) -> "list[dict[str, Any]]":
+) -> list[dict[str, Any]]:
     """Reap worker scopes left standing by an attempt that already ended (#57).
 
     A transient ``systemd-run --scope`` unit stays ACTIVE while anything at all
@@ -1111,11 +1102,11 @@ def reconcile_orphan_worker_scopes(
     board's event trail. Nothing here reads command lines, arguments,
     credentials or browser data.
     """
-    from tools import process_registry as registry
+    from gateway import systemd_scope
 
     try:
-        inventory = registry.autonomous_boundary_inventory()
-    except Exception as exc:
+        inventory = systemd_scope.autonomous_boundary_inventory()
+    except Exception as exc:  # health: allow BLE001 -- without a verified inventory no scope may be stopped
         # Unreadable boundary is not this scan's failure: no scope is stopped on
         # evidence that could not be gathered. The launch path refuses separately
         # with the operator-facing diagnostic.
@@ -1124,7 +1115,7 @@ def reconcile_orphan_worker_scopes(
     workers_group = str((inventory.get("workers") or {}).get("cgroup") or "")
     try:
         local_board = _kb()._normalize_board_slug(board or _kb().get_current_board())
-    except Exception:
+    except Exception:  # health: allow BLE001 -- an unresolved board must not confer scope ownership
         local_board = ""
     events: list[dict[str, Any]] = []
     for cgroup in inventory.get("worker_scopes") or []:
@@ -1137,7 +1128,7 @@ def reconcile_orphan_worker_scopes(
                 conn, unit=unit, cgroup=str(cgroup), owner=owner,
                 workers_group=workers_group, apply=apply, board=local_board,
             )
-        except Exception:
+        except Exception:  # health: allow BLE001 -- a failed ownership check leaves that scope untouched
             # One unreadable scope must not cost the tick its other work.
             _kb()._log.debug("kanban worker scopes: reconciliation failed for %s", unit, exc_info=True)
             continue
@@ -1160,12 +1151,8 @@ def reconcile_orphan_worker_scopes(
 
 def _worker_project_plugins_enabled(env: dict[str, str]) -> bool:
     """Resolve only the discovery gate, without changing the dispatcher environment."""
-    import codecs
-    import io
-
-    from dotenv.main import DotEnv
-    from dotenv.variables import parse_variables
-    from hermes_cli.env_loader import _sanitized_env_content
+    from hermes_cli.dotenv_parser import parse_dotenv_file, parse_dotenv_text, resolve_dotenv_assignments
+    from hermes_cli.env_loader import _home_runs_elsewhere, dotenv_text_for_load
     from hermes_cli.managed_scope import get_managed_dir
     from utils import is_truthy_value
 
@@ -1174,31 +1161,20 @@ def _worker_project_plugins_enabled(env: dict[str, str]) -> bool:
     managed = get_managed_dir()
     # Match load_hermes_dotenv's profile/1Password/managed ordering. The sealed
     # source excludes .env, so the CLI's installation-root fallback is absent.
-    for path, override in (
-        (home / ".env", True),
-        (home / ".op.env", False),
-        (managed / ".env" if managed is not None else None, True),
-    ):
-        if path is None or not path.is_file():
+    layers = [] if _home_runs_elsewhere(home) else [(home / ".env", True), (home / ".op.env", False)]
+    if managed is not None:
+        layers.append((managed / ".env", True))
+    for path, override in layers:
+        if not path.is_file():
             continue
-        if path.name == ".op.env" and values.get("OP_SERVICE_ACCOUNT_TOKEN"):
-            continue
-        raw = path.read_bytes()
-        # .op.env is intentionally not sanitized by the child.
-        content = _sanitized_env_content(raw) if path.name == ".env" else None
-        if content is None:
-            try:
-                with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig") as stream:
-                    content = stream.read()
-            except UnicodeDecodeError:
-                content = raw.removeprefix(codecs.BOM_UTF8).decode("latin-1")
-        parsed = DotEnv(None, stream=io.StringIO(content)).parse()
-        resolved = {}
-        for name, value in parsed:
-            if value is not None:
-                context = {**values, **resolved} if override else {**resolved, **values}
-                value = "".join(atom.resolve(context) for atom in parse_variables(value))
-            resolved[name] = value
+        if path.name == ".op.env":
+            if values.get("OP_SERVICE_ACCOUNT_TOKEN"):
+                continue
+            # Like the child, never repair a NUL-damaged opt-in in .op.env.
+            assignments = parse_dotenv_file(path, strip_nul=False)
+        else:
+            assignments = parse_dotenv_text(dotenv_text_for_load(path.read_bytes()))
+        resolved = resolve_dotenv_assignments(assignments, values, override=override)
         for name, value in resolved.items():
             if value is not None and (override or name not in values):
                 values[name] = value
@@ -1237,52 +1213,32 @@ def _worker_startup_context(
     return {name: value.strip() for name, value in values.items()}
 
 
-def _default_spawn(
-    task: Task,
-    workspace: str,
-    *,
-    board: Optional[str] = None,
-    defer_grant: bool = False,
-    should_stop: Optional[Callable[[], bool]] = None,
-) -> WorkerLaunch | int:
-    """Start a worker and verify its identity before granting Kanban access.
-
-    ``should_stop`` is polled at every long step (before preparation, after
-    runtime-generation preparation, before the scope is created, during the
-    bootstrap waits) so a gateway that starts draining mid-launch hands nothing
-    to a worker that would outlive it: :class:`WorkerLaunchInterrupted` unwinds
-    and the prepared worker is cancelled.
-    """
-    _check_not_stopping(should_stop, task.id)
-    if not task.assignee:
-        raise ValueError(f"task {task.id} has no assignee")
-
-    # Before ANY preparation: a host that cannot place an autonomous worker must not
-    # burn a prepared runtime generation, a resolved workspace, or (via the caller)
-    # a board claim on it. The scope wrapper re-checks at launch time, and the
-    # bootstrap PID is verified again before the grant.
-    from tools.process_registry import _IS_LINUX, require_autonomous_boundary
-
-    if _IS_LINUX:
-        require_autonomous_boundary(standalone_dispatch=True)
-
+def _worker_launch_env(task: Task, workspace: str, board: Optional[str] = None) -> dict[str, str]:
+    """Project the assigned profile and claim onto an environment; grants are never inherited."""
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
 
+    if task.assignee is None:
+        raise ValueError("worker launch requires an assigned profile")
     profile_arg = normalize_profile_name(task.assignee)
 
     from agent.secret_scope import is_multiplex_active
-    from tools.environments.local import _is_routed_home, build_subprocess_env, strip_launch_profile_env
+    from hermes_cli.kanban_worker_env import worker_client_env
+    from terminal_backends.local import _is_routed_home, build_subprocess_env
+    from terminal_backends.env_passthrough import scoped_passthrough_additions
 
-    try:
-        profile_home = resolve_profile_env(profile_arg)
-    except FileNotFoundError:
-        profile_home = None
-    routed = bool(profile_home) and _is_routed_home(profile_home)
-    with (_worker_profile_scope(profile_home, bind_home=False) if profile_home else contextlib.nullcontext()):
+    profile_home = resolve_profile_env(profile_arg)
+    routed = _is_routed_home(profile_home)
+    with _worker_profile_scope(profile_home, bind_home=False):
         env = build_subprocess_env(
             scrub_secrets=is_multiplex_active() or routed,
             inherit_profile_home=True,
         )
+        if routed:
+            # Only names the dispatcher approved AND the assigned secret scope supplies.
+            # Keep the subprocess sanitizer's veto (e.g. a plugin-owned credential).
+            passthrough = {k: v for k, v in scoped_passthrough_additions(()).items() if env.get(k) == v}
+            env = worker_client_env(env, profile_home)
+            env.update(passthrough)
     # The dispatcher is detached from every conversation; its worker must never
     # inherit routing mirrored by a previous gateway turn.
     from gateway.session_context import _VAR_MAP
@@ -1293,9 +1249,11 @@ def _default_spawn(
     # without it the child's get_hermes_home() falls back to the DEFAULT
     # profile root because `hermes -p` applies its override before
     # hermes_constants is imported.
-    if profile_home:
-        env["HERMES_HOME"] = profile_home
-        strip_launch_profile_env(env, profile_home)
+    env["HERMES_HOME"] = profile_home
+    from agent.delegation_context import KANBAN_ENV_KEYS
+    for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_BOOTSTRAP_DONE", "HERMES_KANBAN_BRANCH",
+                "HERMES_TENANT"):
+        env.pop(key, None)
     if task.tenant:
         env["HERMES_TENANT"] = task.tenant
     env["HERMES_KANBAN_TASK"] = task.id
@@ -1321,305 +1279,12 @@ def _default_spawn(
             env[var] = override
     env["HERMES_KANBAN_DB"] = str(_kb().kanban_db_path(board=board))
     env["HERMES_KANBAN_WORKSPACES_ROOT"] = str(_kb().workspaces_root(board=board))
-    _retag_legacy_worker_sessions(env["HERMES_KANBAN_WORKSPACES_ROOT"])
     env["HERMES_KANBAN_BOARD"] = _kb()._normalize_board_slug(board) or _kb().get_current_board()
     env["HERMES_PROFILE"] = profile_arg
     from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
     env.pop(DELEGATED_CHILD_ENV_MARKER, None)
     env.pop("HERMES_TUI", None)
-
-    from hermes_cli.kanban_runtime import (
-        assert_runtime_import_root,
-        decode_identity,
-        encode_identity,
-        prospective_identity,
-        verify_worker_ready,
-    )
-    from hermes_cli.kanban_runtime_generation import (
-        cleanup_runtime_generation,
-        prepare_runtime_generation,
-        sweep_runtime_generations,
-        write_runtime_generation_owner,
-    )
-    _validate_worker_entrypoint()
-    expected_identity = prospective_identity()
-    assert_runtime_import_root(identity=expected_identity)
-    preparation_id = uuid.uuid4().hex
-    preparation_path = (
-        _kb().kanban_home() / "kanban" / "runtime-preparations"
-        / f"{task.id}-{preparation_id}.json"
-    )
-    env["HERMES_KANBAN_BOOTSTRAP_PATH"] = str(preparation_path)
-    env["HERMES_KANBAN_PREPARATION_ID"] = preparation_id
-    env["HERMES_KANBAN_EXPECTED_RUNTIME"] = encode_identity(expected_identity)
-    env["HERMES_KANBAN_BOOTSTRAP_WAIT"] = "1"
-    env["HERMES_KANBAN_RUNTIME_FENCE"] = "1"
-
-    dispatcher = _dispatcher()
-    cli_args = dispatcher._worker_argv(task, profile_arg, env.get("HERMES_HOME"))
-    worker_cwd = workspace if os.path.isdir(workspace) else os.getcwd()
-    project_plugins_enabled = _worker_project_plugins_enabled(env)
-    env["HERMES_ENABLE_PROJECT_PLUGINS"] = "1" if project_plugins_enabled else "0"
-    generation = prepare_runtime_generation(
-        expected_identity, workspace=worker_cwd, profile_home=env.get("HERMES_HOME"),
-        project_plugins_enabled=project_plugins_enabled,
-    )
-    expected_identity = generation.identity
-    try:
-        # One walk per launch: both phases re-hash the same sealed payload.
-        phase_timeout = _bootstrap_phase_timeout(generation.root)
-    except Exception:
-        # This process already owns the generation, so a sweep would retain it.
-        # A sizing walk that cannot finish would fail verification anyway; drop
-        # the tree on the same force path ``_cancel`` uses instead of leaking it.
-        from hermes_cli.kanban_runtime_generation import cleanup_runtime_generation
-
-        with contextlib.suppress(Exception):
-            cleanup_runtime_generation(generation.root, force=True)
-        raise
-    env.update(generation.env)
-    env["HERMES_KANBAN_EXPECTED_RUNTIME"] = encode_identity(expected_identity)
-    proc = None
-    log_f = None
-    actual = None
-
-    def _close_resources() -> None:
-        with contextlib.suppress(Exception):
-            if proc is not None and proc.stdin is not None:
-                proc.stdin.close()
-        with contextlib.suppress(OSError):
-            preparation_path.unlink()
-        with contextlib.suppress(Exception):
-            log_f.close()
-
-    def _cancel() -> None:
-        # A systemd scope launcher can exit while its worker survives. Signal
-        # only the verified worker identity, and let owner-aware cleanup decide
-        # when its generation is no longer in use.
-        if actual is not None and proc is not None and actual.pid != proc.pid:
-            with contextlib.suppress(Exception):
-                from hermes_cli.kanban_runtime import process_start_time
-                import signal
-
-                if process_start_time(actual.pid) == actual.start_time:
-                    os.kill(actual.pid, signal.SIGTERM)
-        with contextlib.suppress(Exception):
-            if proc is not None:
-                proc.terminate()
-        with contextlib.suppress(Exception):
-            if proc is not None:
-                proc.wait(timeout=2)
-        if proc is not None and proc.poll() is not None:
-            _worker_pid_aliases.pop(proc.pid, None)
-            _worker_processes.pop(proc.pid, None)
-            snapshot = _worker_runtime_snapshots.pop(proc.pid, None)
-            with contextlib.suppress(Exception):
-                cleanup_runtime_generation(snapshot or generation.root)
-        elif proc is None:
-            cleanup_runtime_generation(generation.root, force=True)
-        _close_resources()
-
-    try:
-        # After the expensive runtime-generation preparation and before any
-        # scope exists: a drain observed here costs one prepared generation and
-        # nothing else.
-        _check_not_stopping(should_stop, task.id)
-        deferred_preparation_id = preparation_id if defer_grant else None
-        worker_scope_unit = (
-            f"{WORKER_SCOPE_PREFIX}"
-            f"{_worker_scope_suffix(task, preparation_id=deferred_preparation_id)}"
-            f"{WORKER_SCOPE_SUFFIX}"
-        )
-        cmd = dispatcher._restart_safe_worker_argv(
-            task, generation.command_prefix + cli_args,
-            preparation_id=deferred_preparation_id,
-        )
-        from tools.process_registry import systemd_user_bus_env
-        env = systemd_user_bus_env(env)
-        log_f = dispatcher._open_worker_log(task, board)
-        proc = subprocess.Popen(  # noqa: S603 -- argv is a fixed list built above
-            cmd,
-            cwd=worker_cwd,
-            stdin=subprocess.PIPE,
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            env=env,
-            start_new_session=True,
-            creationflags=subprocess.CREATE_NO_WINDOW if _kb()._IS_WINDOWS else 0,
-        )
-        # A fake process in legacy unit tests has only ``pid``. Keep those
-        # tests focused on environment construction without weakening real
-        # process fencing.
-        if not hasattr(proc, "poll") or not hasattr(proc, "stdin"):
-            _close_resources()
-            return proc.pid
-        _worker_processes[proc.pid] = proc
-        _worker_runtime_snapshots[proc.pid] = generation.root
-        log_f.close()
-        deadline = time.monotonic() + phase_timeout
-        payload = None
-        while time.monotonic() < deadline:
-            _check_not_stopping(should_stop, task.id)
-            if preparation_path.is_file():
-                try:
-                    payload = json.loads(preparation_path.read_text(encoding="utf-8-sig"))
-                except (OSError, json.JSONDecodeError):
-                    payload = None
-                if payload is not None:
-                    break
-            if proc.poll() is not None:
-                _raise_if_launch_refused(worker_scope_unit, proc.returncode)
-                raise RuntimeError(f"worker exited before bootstrap ({proc.returncode})")
-            time.sleep(0.05)
-        if payload is None:
-            raise RuntimeError("worker bootstrap timed out")
-        early_pid = decode_identity(payload.get("runtime_identity")).pid
-        early = verify_worker_ready(
-            payload, expected_identity, pid=early_pid, preparation_id=preparation_id,
-        )
-        actual = early
-        _worker_pid_aliases[proc.pid] = early.pid
-        if _IS_LINUX:
-            # The worker must already be in its own scope inside the autonomous
-            # worker slice: continuing its imports inside the gateway's cgroup
-            # would put an autonomous worker next to the interactive session.
-            from tools.autonomous_resources import check_autonomous_worker
-
-            check_autonomous_worker(early.pid)
-        write_runtime_generation_owner(
-            generation.root, pid=early.pid, start_time=early.start_time,
-        )
-        if proc.stdin is None:
-            raise RuntimeError("worker bootstrap pipe unavailable")
-        proc.stdin.write(json.dumps({
-            "continue_imports": True,
-            "preparation_id": preparation_id,
-            "runtime_identity": early.as_dict(),
-        }, sort_keys=True).encode("utf-8") + b"\n")
-        proc.stdin.flush()
-
-        post_deadline = time.monotonic() + phase_timeout
-        post_payload = None
-        while time.monotonic() < post_deadline:
-            _check_not_stopping(should_stop, task.id)
-            if preparation_path.is_file():
-                try:
-                    candidate = json.loads(preparation_path.read_text(encoding="utf-8-sig"))
-                except (OSError, json.JSONDecodeError):
-                    candidate = None
-                if isinstance(candidate, dict) and candidate.get("post_import") is True:
-                    post_payload = candidate
-                    break
-            if proc.poll() is not None:
-                raise RuntimeError(f"worker exited before post-import verification ({proc.returncode})")
-            time.sleep(0.05)
-        if post_payload is None:
-            raise RuntimeError("worker post-import verification timed out")
-        ready_pid = decode_identity(post_payload.get("runtime_identity")).pid
-        post_actual = verify_worker_ready(
-            post_payload, expected_identity, pid=ready_pid, preparation_id=preparation_id,
-        )
-        if post_actual.pid != early.pid or post_actual.start_time != early.start_time:
-            raise RuntimeError("worker process identity changed during bootstrap")
-        actual = post_actual
-        _worker_pid_aliases[proc.pid] = actual.pid
-
-        sweep_runtime_generations()
-        grant_fd = proc.stdin.fileno()
-        if os.name == "nt" and sys.version_info < (3, 12):
-            _set_windows_pipe_nonblocking(grant_fd)
-        else:
-            os.set_blocking(grant_fd, False)
-        # Encode the potentially large identity before entering the grant lock.
-        startup_context = _worker_startup_context(
-            task.id, profile_arg, env.get("HERMES_KANBAN_BOARD", ""), workspace,
-            env.get("HERMES_KANBAN_DB", ""),
-        )
-        execution_grant = None
-        execution_refusal = None
-        if startup_context is not None:
-            from hermes_cli.worker_execution_policy import resolve_execution_grant
-
-            reason: Optional[str] = None
-            try:
-                execution_grant, reason = resolve_execution_grant(
-                    profile_home=env.get("HERMES_HOME"),
-                    workspace=workspace,
-                    task_id=task.id,
-                    profile=profile_arg,
-                    board=env.get("HERMES_KANBAN_BOARD", ""),
-                    db_path=env.get("HERMES_KANBAN_DB", ""),
-                    preparation_id=preparation_id,
-                    runtime_identity=actual,
-                )
-            except Exception as exc:  # a broken policy grants nothing, never fails the launch
-                execution_grant, reason = None, f"resolution_failed: {exc}"
-            if execution_grant is not None:
-                execution_refusal = None
-            else:
-                execution_refusal = _execution_refusal_code(reason)
-            if reason or execution_refusal:
-                _kb()._log.warning(
-                    "kanban worker execution: withheld for %s (%s)",
-                    task.id, reason or execution_refusal,
-                )
-        grant_payload = {
-            "grant": True,
-            "preparation_id": preparation_id,
-            "runtime_identity": actual.as_dict(),
-        }
-        if startup_context is not None:
-            grant_payload["worker_context"] = startup_context
-
-        def _grant(run_id: int, claim_lock: Optional[str]) -> None:
-            if proc is None or proc.stdin is None:
-                raise RuntimeError("worker bootstrap pipe unavailable")
-            if _IS_LINUX:
-                # Last barrier before the worker may touch Kanban: the claim is
-                # already taken, so a boundary that drifted during bootstrap must
-                # stop the grant here. The caller releases the ungranted claim and
-                # keeps the task identity intact.
-                from tools.autonomous_resources import check_autonomous_worker
-
-                check_autonomous_worker(actual.pid)
-            payload = dict(grant_payload)
-            # The claim arrives only now (it is taken after the deferred launch), so it
-            # is part of the frame, not of the earlier prefix.
-            payload["run_id"] = int(run_id)
-            payload["claim_lock"] = claim_lock
-            if execution_grant is not None:
-                payload["worker_execution"] = execution_grant.bind(run_id, claim_lock)
-            if startup_context is not None:
-                # Descriptive only: the code names why authority is absent, so the
-                # worker can report it instead of guessing. It never grants anything.
-                payload["worker_execution_refusal"] = execution_refusal
-            frame = json.dumps(payload, sort_keys=True).encode("utf-8") + b"\n"
-            _write_worker_grant(grant_fd, frame)
-            # The buffered import handshake was already flushed. Only close an
-            # empty, now-nonblocking pipe here; filesystem cleanup is child-owned.
-            with contextlib.suppress(Exception):
-                proc.stdin.close()
-
-        if defer_grant:
-            return WorkerLaunch(
-                actual.pid, actual.as_dict(), preparation_id, grant=_grant, cancel=_cancel,
-                launcher_pid=proc.pid, execution_grant=execution_grant,
-            )
-        _grant(int(task.current_run_id or 0), task.claim_lock)
-        return WorkerLaunch(
-            actual.pid, actual.as_dict(), preparation_id, launcher_pid=proc.pid,
-            execution_grant=execution_grant,
-        )
-    except FileNotFoundError:
-        _cancel()
-        raise RuntimeError(
-            "`hermes` executable not found on PATH. "
-            "Install Hermes Agent or activate its venv before running the kanban dispatcher."
-        )
-    except Exception as exc:
-        _cancel()
-        # Classified here, where the scope route or bootstrap actually failed.
-        _launch_failure_or_shutdown(exc, task.id)
+    return env
 
 
 def _pid_alive(pid: Optional[int]) -> bool:
@@ -1670,7 +1335,10 @@ def _pid_alive(pid: Optional[int]) -> bool:
             # If the secondary probe fails, keep the kill(0) answer.
             pass
     return True
-def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
+_Default = TypeVar("_Default", int, None)
+
+
+def _positive_int(value: Any, default: _Default, *, minimum: int = 1) -> int | _Default:
     try:
         parsed = int(value)
     except (TypeError, ValueError):
@@ -1688,7 +1356,7 @@ def worker_log_rotation_config(kanban_cfg: Optional[dict] = None) -> tuple[int, 
             from hermes_cli.config import load_config
 
             kanban_cfg = (load_config().get("kanban") or {})
-        except Exception:
+        except Exception:  # health: allow BLE001 -- log rotation still needs bounded defaults when configuration cannot be read
             kanban_cfg = {}
     kanban_cfg = kanban_cfg or {}
     max_bytes = _positive_int(

@@ -32,31 +32,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-import json
-import os
-import posixpath
-import re
-import shutil
-import stat
-import subprocess
-import sys
-import tempfile
-import threading
-import time
-import uuid
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Mapping, Optional
-
-TOOL_INSPECT = "kanban_worker_inspect"
-TOOL_VERIFY = "kanban_worker_verify"
-EXECUTION_TOOLS = frozenset({TOOL_INSPECT, TOOL_VERIFY})
-
-#: The frozen plugin identity that must supply the mandatory pre-execution approval.
-POLICY_PLUGIN_ID = "cto-consequence-guard"
-POLICY_PLUGIN_MODULE = "__init__.py"
-POLICY_PLUGIN_MANIFEST = "plugin.yaml"
-REQUIRED_HOOK = "pre_worker_execution"
 from hermes_cli.worker_execution_common import (
     CONFIG_KEY, EXECUTION_TOOLS, GIT_TIMEOUT_SECONDS, LIST_DEFAULT_LIMIT, MAX_ARGV_BYTES,
     MAX_ARGV_ELEMENTS, MAX_GIT_OUTPUT_BYTES, MAX_INVENTORY_BYTES, MAX_INVENTORY_ENTRIES,
@@ -106,7 +81,7 @@ def worker_inspect_available() -> bool:
             return False
         authority = getattr(_retained_grant_quiet(), "execution", None)
         return isinstance(authority, ExecutionAuthority) and authority.inspect
-    except Exception:
+    except Exception:  # health: allow BLE001 -- any authorization failure must hide the inspection tool
         return False
 
 
@@ -116,7 +91,7 @@ def worker_verify_available() -> bool:
             return False
         authority = getattr(_retained_grant_quiet(), "execution", None)
         return isinstance(authority, ExecutionAuthority) and bool(authority.recipes)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- any authorization failure must hide the verification tool
         return False
 
 
@@ -159,7 +134,7 @@ def _reauthorize_live_claim(grant: Any) -> None:
 
     try:
         connection = worker_startup._open_board(grant.db_path)
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- convert lookup failures into claim refusals before tool execution
         raise WorkerExecutionUnavailable("claim_unavailable", _bounded(exc))
     try:
         worker_startup._read_startup(connection, grant)
@@ -289,7 +264,7 @@ def worker_verify(args: dict, *, original_args: dict | None = None) -> str:
             final = _scan_source(authority)
             if final.source_digest != snapshot.source_digest or final.head != snapshot.head:
                 raise WorkerExecutionRefused("source_changed", "the granted source changed during verification")
-            from tools.interrupt import is_interrupted
+            from tools.context import is_interrupted
 
             if is_interrupted():
                 result["cancelled"] = True
@@ -307,7 +282,7 @@ def worker_verify(args: dict, *, original_args: dict | None = None) -> str:
         return json.dumps({
             "ok": False, "accepted": False, "error": exc.code, "message": _bounded(exc.message),
         }, sort_keys=True)
-    except Exception as exc:  # a boundary failure is a refusal, never a pass
+    except Exception as exc:  # health: allow BLE001 -- return a bounded refusal for any failure at the verification boundary
         return json.dumps({
             "ok": False, "accepted": False, "error": "worker_execution_failed",
             "message": _bounded(f"{type(exc).__name__}: {exc}"),
@@ -347,7 +322,7 @@ def worker_inspect(args: dict, *, original_args: dict | None = None) -> str:
         return json.dumps({
             "ok": False, "error": exc.code, "message": _bounded(exc.message),
         }, sort_keys=True)
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- return a bounded refusal for any failure at the inspection boundary
         return json.dumps({
             "ok": False, "error": "inspection_failed",
             "message": _bounded(f"{type(exc).__name__}: {exc}"),

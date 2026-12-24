@@ -7,18 +7,20 @@ actual worker claim against PID reuse.
 
 from __future__ import annotations
 
+import ast
 import contextlib
+from functools import partial
 import json
 import logging
 import os
 from pathlib import Path
 import queue
-import subprocess
+import re
 import sys
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, TypeGuard
 import uuid
 
 logger = logging.getLogger("hermes_cli.kanban_runtime")
@@ -35,6 +37,18 @@ _IDENTITY_ROOTS = (
     "cron",
     "acp_adapter",
     "tui_gateway",
+    "hermes_agent",
+    "hermes_platform",
+    "hermes_secret_port",
+    "pm",
+    "persistence",
+    "session_rules",
+    "utils",
+    "browser",
+    "speech",
+    "approval",
+    "bots",
+    "terminal_backends",
 )
 _RUNTIME_RESOURCE_ROOTS = (
     ("skills", "HERMES_BUNDLED_SKILLS"),
@@ -82,7 +96,7 @@ class RuntimeIdentity:
         }
 
     @classmethod
-    def from_value(cls, value: Mapping[str, Any]) -> "RuntimeIdentity":
+    def from_value(cls, value: Mapping[str, Any]) -> RuntimeIdentity:
         try:
             identity = cls(
                 protocol=int(value["protocol"]),
@@ -107,7 +121,10 @@ class RuntimeIdentity:
 
 
 def _module_root(module_root: Optional[os.PathLike[str] | str] = None) -> Path:
-    return Path(module_root or Path(__file__).resolve().parents[1]).resolve()
+    if not module_root:
+        from hermes_cli._startup_fast import project_root_str
+        module_root = project_root_str()
+    return Path(module_root).resolve()
 
 
 def current_host_epoch() -> str:
@@ -124,7 +141,7 @@ def current_host_epoch() -> str:
         from gateway.drain_control import current_instantiation_epoch
 
         return str(current_instantiation_epoch() or "")
-    except Exception:
+    except Exception:  # health: allow BLE001 -- unknown boot epoch must not prove host continuity
         return ""
 
 
@@ -150,10 +167,49 @@ def process_start_time(pid: Optional[int] = None) -> int:
         ) from exc
     # Microseconds are stable across the parent/child psutil calls while
     # avoiding float-noise from the platform API.
-    return int(round(float(created) * 1_000_000))
+    return round(float(created) * 1_000_000)
 
 
 _PROCESS_START_TIME = int(time.time_ns())
+
+
+def _root_git(root: Path, *args: str) -> str | None:
+    """Local object/ref reads only. Never discover a parent or lazily fetch an object."""
+    from hermes_cli.version_info import _run_git
+
+    marker = root / ".git"
+    if marker.is_symlink() or not marker.exists():
+        return None
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CEILING_DIRECTORIES=str(root.parent), GIT_ALLOW_PROTOCOL="",
+               GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0",
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    return _run_git(root, *args, env=env)
+
+
+def _git_directory(marker: Path) -> Path:
+    if marker.is_symlink():
+        raise ValueError("linked .git marker")
+    if marker.is_dir():
+        return marker
+    pointer = marker.read_text(encoding="utf-8-sig").strip()
+    prefix, _, path = pointer.partition(":")
+    if prefix != "gitdir" or not path.strip():
+        raise ValueError("invalid gitdir marker")
+    return (marker.parent / path.strip()).resolve()
+
+
+def _owns_git_head(root: Path) -> bool:
+    marker = root / ".git"
+    try:
+        directory = _git_directory(marker)
+        if directory == marker:
+            return True
+        # A copied .git file still resolves the original worktree's HEAD.
+        backlink = (directory / "gitdir").read_text(encoding="utf-8-sig").strip()
+        return (directory / backlink).resolve() == marker
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def _git_sha(root: Path) -> str:
@@ -163,16 +219,11 @@ def _git_sha(root: Path) -> str:
 
     try:
         marker = root / ".git"
-        if marker.is_dir():
-            git_dir = marker
-        else:
-            text = marker.read_text(encoding="utf-8-sig").strip()
-            prefix, separator, value = text.partition(":")
-            if prefix != "gitdir" or not separator:
-                raise OSError("invalid gitdir marker")
-            git_dir = Path(value.strip())
-            if not git_dir.is_absolute():
-                git_dir = (root / git_dir).resolve()
+        if marker.is_symlink() or not marker.exists():
+            return "unknown"
+        git_dir = _git_directory(marker)
+        if git_dir != marker and (git_dir.name == ".git" or (git_dir / "gitdir").exists()) and not _owns_git_head(root):
+            return "unknown"
 
         head = (git_dir / "HEAD").read_text(encoding="ascii").strip()
         if head.startswith("ref: "):
@@ -204,35 +255,82 @@ def _git_sha(root: Path) -> str:
                             return _valid(sha) or "unknown"
             return "unknown"
         return _valid(head) or "unknown"
-    except (OSError, UnicodeError, ValueError):
-        pass
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "HEAD"],
-            check=True,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=3,
-        )
-    except (OSError, subprocess.SubprocessError, TypeError):
+    except (OSError, RuntimeError, ValueError):
+        if _owns_git_head(root):
+            return _valid(_root_git(root, "rev-parse", "HEAD") or "") or "unknown"
         return "unknown"
-    sha = result.stdout.strip()
-    return sha if len(sha) == 40 else "unknown"
+
+
+def _runtime_stamp(root: Path) -> Path:
+    local = root / "install-stamp.json"
+    if local.exists() or (root / ".git").exists() or not os.environ.get("HERMES_INSTALL_ROOT"):
+        return local
+    from pm.paths import install_stamp_path
+
+    stamp = install_stamp_path(root)
+    if stamp.parent != root and stamp.is_file():
+        # Nix's assembler places the stamp in share/hermes-agent and names the
+        # actual Python code directory in the output manifest (scripts/build/agent.py).
+        out = stamp.parent.parent.parent
+        try:
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8-sig"))
+            code = Path(manifest["runtime"]["repoDir"])
+            if (manifest["repo"] == "share/hermes-agent" and out / manifest["repo"] == stamp.parent
+                    and code.is_absolute() and (code / "hermes_cli").resolve() == root / "hermes_cli"):
+                return stamp
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+            pass
+    return local
 
 
 def _version(root: Path) -> str:
+    init = root / "hermes_cli" / "__init__.py"
+    if not init.is_file() or init.resolve() != init:
+        return "unknown"
+    checkout = _owns_git_head(root)
+    stamp = _runtime_stamp(root)
+    if stamp.is_file() and not stamp.is_symlink():
+        from hermes_cli.version_info import _read_stamp_file
+
+        try:
+            info = _read_stamp_file(stamp)
+        except RuntimeError:  # Invalid update mechanism or light payload, as in get_version_info.
+            info = None
+        if (info and info.source != "fallback" and re.fullmatch(r"[0-9a-f]{40}", info.commit or "")
+                and _known_version(info.base_version)
+                and (not (root / ".git").exists()
+                     or (checkout and _git_sha(root) == info.commit))):
+            return info.base_version
+    if checkout:
+        from hermes_cli.version_info import _git_release
+
+        git = partial(_root_git, root)
+        version, _ = _git_release(git)
+        if _known_version(version) or (version == "0.0.0" and git("tag", "--merged", "HEAD", "--list", "v0.0.0")):
+            return version
+    return _legacy_version(init)
+
+
+def _legacy_version(init: Path) -> str:
+    # Pre-stamp releases assigned a literal; never execute an inspected tree's initializer.
     try:
-        text = (root / "hermes_cli" / "__init__.py").read_text(encoding="utf-8-sig")
-    except OSError:
+        statements = ast.parse(init.read_text(encoding="utf-8-sig")).body
+    except (OSError, SyntaxError, ValueError):
         return "unknown"
-    marker = '__version__ = "'
-    start = text.find(marker)
-    if start < 0:
-        return "unknown"
-    start += len(marker)
-    end = text.find('"', start)
-    return text[start:end] if end > start else "unknown"
+    for node in reversed(statements):
+        match node:
+            case ast.Assign(targets=[ast.Name(id="__version__")]) | ast.AnnAssign(target=ast.Name(id="__version__")):
+                value = node.value
+                if isinstance(value, ast.Constant) and _known_version(value.value):
+                    return value.value
+                break
+    return "unknown"
+
+
+def _known_version(value: object) -> TypeGuard[str]:
+    return (isinstance(value, str) and bool(value.strip()) and value == value.strip()
+            and value not in ("unknown", "0.0.0") and not value.startswith("git.")
+            and not re.fullmatch(r"[a-fA-F0-9]{7,64}", value))
 
 
 def _fingerprint(root: Path) -> str:
@@ -247,9 +345,12 @@ def _fingerprint(root: Path) -> str:
     # Source-only manifests, package docs and native build inputs are not shipped.
     # Full generation digests independently seal those bytes and dependencies.
     package_data = {
-        "hermes_cli": ("observability/schemas/*.json", "data/*.json", "local_runtime/*.json"),
+        "hermes_cli": ("observability/schemas/*.json", "data/*.json", "local_runtime/*.json",
+                       "process_supervisor.sh", "assets/**/*"),
         "gateway": ("assets/**/*",),
-        "plugins": ("**/plugin.yaml", "**/plugin.yml"),
+        "plugins": ("**/plugin.yaml", "**/plugin.yml", "config_backends/remote/vendor/**/*"),
+        "pm": ("lock.json", "artifact-mirror.json", "pyproject.toml", "uv.lock"),
+        "bots": ("desktop/launcher.sh", "desktop/wallpaper.png"),
     }
     data_files = {
         member
@@ -342,7 +443,7 @@ def runtime_identity(
         return _FROZEN_RUNTIME_IDENTITY
     root = _module_root(module_root)
     process_pid = int(pid or os.getpid())
-    generation = os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION")
+    generation = os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION")  # health: allow HX002 -- sealed launcher handshake, not user configuration
     if generation and root == Path(generation).resolve() / "source":
         from hermes_cli.kanban_runtime_generation import generation_manifest
         frozen = RuntimeIdentity.from_value(generation_manifest(generation)["identity"])
@@ -396,9 +497,11 @@ def assert_runtime_import_root(
     """Reject mutable or mixed imports before the worker can touch the board."""
     root = _module_root(module_root)
     observed = identity or runtime_identity(root, pid=os.getpid(), start_time=process_start_time())
+    if not isinstance(observed, RuntimeIdentity):
+        observed = RuntimeIdentity.from_value(observed)
     if expected is not None and not same_code_identity(expected, observed):
         raise RuntimeIdentityError("runtime code changed during startup")
-    generation = os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION")
+    generation = os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION")  # health: allow HX002 -- sealed launcher handshake, not user configuration
     if generation:
         from hermes_cli.kanban_runtime_generation import generation_manifest, _is_stdlib
         generation_root = Path(generation).resolve()
@@ -466,7 +569,7 @@ def verify_worker_ready(
 ) -> RuntimeIdentity:
     if payload.get("ready") is not True or str(payload.get("preparation_id")) != str(preparation_id):
         raise RuntimeIdentityError("worker bootstrap preparation mismatch")
-    actual = decode_identity(payload.get("runtime_identity"))
+    actual = decode_identity(payload.get("runtime_identity", ""))
     if actual.pid != int(pid) or not same_code_identity(expected, actual):
         raise RuntimeIdentityError("worker runtime identity mismatch")
     if process_start_time(pid) != actual.start_time:
@@ -498,6 +601,9 @@ def _read_bootstrap_message() -> dict[str, Any]:
         raise RuntimeIdentityError("worker bootstrap message must be an object")
     return message
 
+_IMPORT_RELEASE: Optional[tuple[str, RuntimeIdentity]] = None
+
+
 def worker_bootstrap_from_env() -> Optional[dict[str, Any]]:
     """Publish the pre-import identity and wait for the import release.
 
@@ -506,15 +612,19 @@ def worker_bootstrap_from_env() -> Optional[dict[str, Any]]:
     post-import handshake performs the final identity check before Kanban
     tools are granted.
     """
-    path_raw = os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH", "").strip()
+    global _IMPORT_RELEASE
+    path_raw = os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH", "").strip()  # health: allow HX002 -- sealed launcher handshake, not user configuration
     if not path_raw:
         return None
-    preparation_id = os.environ.get("HERMES_KANBAN_PREPARATION_ID", "").strip()
-    expected_raw = os.environ.get("HERMES_KANBAN_EXPECTED_RUNTIME", "").strip()
+    _IMPORT_RELEASE = None
+    os.environ.pop("HERMES_KANBAN_BOOTSTRAP_DONE", None)
+    os.environ.pop("HERMES_KANBAN_RUNTIME_GRANTED", None)
+    preparation_id = os.environ.get("HERMES_KANBAN_PREPARATION_ID", "").strip()  # health: allow HX002 -- sealed launcher handshake, not user configuration
+    expected_raw = os.environ.get("HERMES_KANBAN_EXPECTED_RUNTIME", "").strip()  # health: allow HX002 -- sealed launcher handshake, not user configuration
     if not preparation_id or not expected_raw:
         raise RuntimeIdentityError("worker bootstrap environment is incomplete")
     expected = decode_identity(expected_raw)
-    if not expected.generation or not os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION"):
+    if not expected.generation or not os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION"):  # health: allow HX002 -- sealed launcher handshake, not user configuration
         raise RuntimeIdentityError("worker bootstrap requires a prepared runtime generation")
     actual = assert_runtime_import_root(expected=expected)
     payload = {
@@ -526,53 +636,36 @@ def worker_bootstrap_from_env() -> Optional[dict[str, Any]]:
     _atomic_write(Path(path_raw), payload)
     if not payload["ready"]:
         raise RuntimeIdentityError("worker runtime identity mismatch")
-    if os.environ.get("HERMES_KANBAN_BOOTSTRAP_WAIT", "1").lower() in {"0", "false", "no", "off"}:
-        os.environ["HERMES_KANBAN_RUNTIME_GRANTED"] = "1"
-        for key in _BOOTSTRAP_INPUT_ENV:
-            os.environ.pop(key, None)
-        return payload
+    if os.environ.get("HERMES_KANBAN_BOOTSTRAP_WAIT", "1") != "1":  # health: allow HX002 -- sealed launcher handshake, not user configuration
+        raise RuntimeIdentityError("worker bootstrap requires parent authorization")
 
     message = _read_bootstrap_message()
-    if message.get("grant") is True:
-        if (
-            str(message.get("preparation_id")) != preparation_id
-            or not same_runtime_identity(message.get("runtime_identity", {}), actual)
-        ):
-            raise RuntimeIdentityError("worker bootstrap grant mismatch")
-        _retain_worker_startup_grant(message, actual)
-        if message.get("run_id") is not None:
-            os.environ["HERMES_KANBAN_RUN_ID"] = str(message["run_id"])
-        if message.get("claim_lock"):
-            os.environ["HERMES_KANBAN_CLAIM_LOCK"] = str(message["claim_lock"])
-        os.environ["HERMES_KANBAN_RUNTIME_GRANTED"] = "1"
-        with contextlib.suppress(OSError):
-            Path(path_raw).unlink()
-        for key in _BOOTSTRAP_INPUT_ENV:
-            os.environ.pop(key, None)
-        return payload
     if (
         message.get("continue_imports") is not True
         or str(message.get("preparation_id")) != preparation_id
         or not same_runtime_identity(message.get("runtime_identity", {}), actual)
     ):
         raise RuntimeIdentityError("worker bootstrap import handshake mismatch")
+    _IMPORT_RELEASE = preparation_id, actual
     return payload
 
 
 def worker_bootstrap_post_import(*, wait_for_grant: bool = True) -> Optional[dict[str, Any]]:
     """Verify imported worker command modules before granting Kanban access."""
-    path_raw = os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH", "").strip()
+    path_raw = os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH", "").strip()  # health: allow HX002 -- sealed launcher handshake, not user configuration
     if not path_raw:
         return None
-    preparation_id = os.environ.get("HERMES_KANBAN_PREPARATION_ID", "").strip()
-    expected_raw = os.environ.get("HERMES_KANBAN_EXPECTED_RUNTIME", "").strip()
+    preparation_id = os.environ.get("HERMES_KANBAN_PREPARATION_ID", "").strip()  # health: allow HX002 -- sealed launcher handshake, not user configuration
+    expected_raw = os.environ.get("HERMES_KANBAN_EXPECTED_RUNTIME", "").strip()  # health: allow HX002 -- sealed launcher handshake, not user configuration
     if not preparation_id or not expected_raw:
         raise RuntimeIdentityError("worker bootstrap environment is incomplete")
     expected = decode_identity(expected_raw)
-    generation_root = os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION")
+    generation_root = os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION")  # health: allow HX002 -- sealed launcher handshake, not user configuration
     if not generation_root or not expected.generation:
         raise RuntimeIdentityError("worker bootstrap requires a prepared runtime generation")
     actual = assert_runtime_import_root(expected=expected)
+    if _IMPORT_RELEASE != (preparation_id, actual):
+        raise RuntimeIdentityError("worker imports were not released by the dispatcher")
     payload = {
         "ready": True,
         "phase": "post_import",
@@ -611,6 +704,10 @@ def _finish_worker_bootstrap_grant(
     preparation_id: str,
     actual: RuntimeIdentity,
 ) -> None:
+    global _IMPORT_RELEASE
+    if _IMPORT_RELEASE != (preparation_id, actual):
+        raise RuntimeIdentityError("worker imports were not released by the dispatcher")
+    _IMPORT_RELEASE = None
     grant = _read_bootstrap_message()
     final = assert_runtime_import_root(expected=expected)
     if (
@@ -625,9 +722,9 @@ def _finish_worker_bootstrap_grant(
         os.environ["HERMES_KANBAN_RUN_ID"] = str(grant["run_id"])
     if grant.get("claim_lock"):
         os.environ["HERMES_KANBAN_CLAIM_LOCK"] = str(grant["claim_lock"])
-    os.environ["HERMES_KANBAN_RUNTIME_GRANTED"] = "1"
+    os.environ["HERMES_KANBAN_RUNTIME_GRANTED"] = "1"  # health: allow HX002 -- sealed launcher handshake, not user configuration
     with contextlib.suppress(OSError):
-        Path(os.environ["HERMES_KANBAN_BOOTSTRAP_PATH"]).unlink()
+        Path(os.environ["HERMES_KANBAN_BOOTSTRAP_PATH"]).unlink()  # health: allow HX002 -- sealed launcher handshake, not user configuration
     for key in _BOOTSTRAP_INPUT_ENV:
         os.environ.pop(key, None)
 
@@ -650,22 +747,22 @@ def _publish_granted_worker_tools(agent: Any) -> None:
         if not worker_startup_available():
             logger.warning("kanban worker grant publication skipped: capability reports unavailable")
             return
-        from tools.mcp_tool_agent import refresh_agent_mcp_tools, reprobe_tool_availability
+        from agent.tool_snapshot import refresh_agent_mcp_tools, reprobe_tool_availability
 
         reprobe_tool_availability()
         added = refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True)
         logger.debug("kanban worker grant publication added tools: %s", sorted(added or ()))
-    except Exception as exc:  # never fail a worker that already owns its run
+    except Exception as exc:  # health: allow BLE001 -- post-grant reporting cannot revoke an already owned run
         logger.warning("kanban worker grant publication failed: %s", exc)
 
 
 def worker_bootstrap_after_constructor(agent: Any = None) -> None:
     """Grant Kanban access only after the worker agent constructor completes."""
-    path_raw = os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH", "").strip()
+    path_raw = os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH", "").strip()  # health: allow HX002 -- sealed launcher handshake, not user configuration
     if not path_raw:
         return
-    preparation_id = os.environ.get("HERMES_KANBAN_PREPARATION_ID", "").strip()
-    expected_raw = os.environ.get("HERMES_KANBAN_EXPECTED_RUNTIME", "").strip()
+    preparation_id = os.environ.get("HERMES_KANBAN_PREPARATION_ID", "").strip()  # health: allow HX002 -- sealed launcher handshake, not user configuration
+    expected_raw = os.environ.get("HERMES_KANBAN_EXPECTED_RUNTIME", "").strip()  # health: allow HX002 -- sealed launcher handshake, not user configuration
     if not preparation_id or not expected_raw:
         raise RuntimeIdentityError("worker bootstrap environment is incomplete")
     expected = decode_identity(expected_raw)
@@ -676,6 +773,6 @@ def worker_bootstrap_after_constructor(agent: Any = None) -> None:
 def runtime_identity_json(module_root: Optional[os.PathLike[str] | str] = None) -> str:
     return encode_identity(runtime_identity(module_root))
 
-if not os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH"):
+if not os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH"):  # health: allow HX002 HX005 -- bootstrap workers must not sweep their own generation during import
     from hermes_cli.kanban_runtime_generation import sweep_runtime_generations
     sweep_runtime_generations()

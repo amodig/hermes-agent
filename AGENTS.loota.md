@@ -49,7 +49,7 @@ scripts/check_known_failures.py <pytest-output-or-junit.xml>
 
 It prints which failures are known and which are `UNEXPECTED` (exit 1). Before
 claiming a branch broke something, run the same file against a base worktree —
-`git worktree add --detach /tmp/base origin/loota-main` — because "fails here"
+`git worktree add --detach "$(mktemp -d)" origin/loota-main` — because "fails here"
 and "fails on base" are different claims and only the second one exonerates.
 
 ## Deploy-adjacent changes
@@ -59,3 +59,7 @@ runs on the host. Before deploying, run the private ops repo's
 `scripts/rehearse_deploy.sh`; it checks the host contracts (unit properties,
 process environment, startup evidence, receipt provenance) that no source gate
 covers.
+
+For upstream releases, follow [UPSTREAM-MERGE.md](UPSTREAM-MERGE.md) before
+requesting cutover. It records the fork-specific qualification gates and the
+v0.23.4 issues that motivated them.

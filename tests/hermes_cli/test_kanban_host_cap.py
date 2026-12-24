@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.hermes_cli.test_kanban_per_profile_cap import fake_executor_dispatch
+
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_connect as kbc
@@ -76,7 +78,7 @@ def test_run_daemon_resolves_and_passes_max_in_progress(
 
     monkeypatch.setattr(kbd, "dispatch_once", fake_dispatch_once)
     # No explicit config → the derived default must flow through.
-    monkeypatch.setattr(kbd, "configured_max_in_progress", lambda: None)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", dict)
     monkeypatch.setattr(kbd, "derive_default_max_in_progress", lambda sample=None: 3)
 
     def on_tick(res):
@@ -92,6 +94,9 @@ def test_run_daemon_resolves_and_passes_max_in_progress(
 def test_configured_max_in_progress_parsing(monkeypatch):
     import hermes_cli.config as cfgmod
 
+    # Isolate the config parse from the memory-derived fallback.
+    monkeypatch.setattr(kbd, "derive_default_max_in_progress", lambda sample=None: None)
+
     cases = [
         ({"kanban": {"max_in_progress": 4}}, 4),
         ({"kanban": {"max_in_progress": "5"}}, 5),
@@ -105,7 +110,7 @@ def test_configured_max_in_progress_parsing(monkeypatch):
         monkeypatch.setattr(
             cfgmod, "load_config_readonly", lambda c=config: c
         )
-        assert kbd.configured_max_in_progress() == expected, config
+        assert kbd.resolve_dispatch_caps()["max_in_progress"] == expected, config
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +143,8 @@ def test_max_in_progress_counts_other_boards(
 
 
 def test_max_in_progress_partial_budget_across_boards(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
+    fake_executor_dispatch,
     kanban_home, all_assignees_spawnable,
 ):
     kb.create_board("second")
@@ -170,7 +177,8 @@ def test_count_running_tasks_other_boards_fails_open(
     assert kbd.count_running_tasks_other_boards() == 0
 
 
-def test_max_spawn_stays_per_board(kanban_home, all_assignees_spawnable):
+# health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
+def test_max_spawn_stays_per_board(fake_executor_dispatch, kanban_home, all_assignees_spawnable):
     """``max_spawn`` keeps its historical per-board semantics."""
     kb.create_board("second")
     with kbc.connect(board="second") as conn:
@@ -201,6 +209,8 @@ def _park_in_review(conn: sqlite3.Connection, title: str, assignee: str) -> str:
 
 
 def test_review_lane_gets_first_service_under_ready_backlog(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
+    fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
     import hermes_cli.config as cfgmod
@@ -247,6 +257,8 @@ def _cap_review_row(conn: sqlite3.Connection, review_id: str) -> dict:
 
 @pytest.mark.parametrize("make_unspawnable", [_guard_review_row, _cap_review_row])
 def test_unspawnable_review_does_not_consume_the_only_ready_slot(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
+    fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch, make_unspawnable,
 ):
     """A guarded or profile-capped review must leave capacity for READY."""
@@ -270,6 +282,8 @@ def test_unspawnable_review_does_not_consume_the_only_ready_slot(
 
 
 def test_unguarded_review_gets_the_only_ready_slot(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
+    fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
     """A dispatchable review card still receives the single shared slot."""
@@ -292,6 +306,8 @@ def test_unguarded_review_gets_the_only_ready_slot(
 
 
 def test_ready_gets_full_budget_when_no_review_work(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
+    fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
     import hermes_cli.config as cfgmod
@@ -313,6 +329,8 @@ def test_ready_gets_full_budget_when_no_review_work(
 
 
 def test_nonspawnable_review_does_not_tax_ready_budget(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
+    fake_executor_dispatch,
     kanban_home, monkeypatch,
 ):
     """Review tasks parked for humans (no real profile) release the slot."""
@@ -342,6 +360,8 @@ def test_nonspawnable_review_does_not_tax_ready_budget(
 
 
 def test_review_budget_still_bounded_by_shared_cap(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
+    fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
     """The review opportunity grants no extra slots beyond the shared cap."""
@@ -366,14 +386,16 @@ def test_review_budget_still_bounded_by_shared_cap(
 
 @pytest.mark.parametrize("change", ["moved", "unavailable", "claimed_elsewhere"])
 def test_handoff_change_during_preparation_cancels_without_grant(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
+    fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch, tmp_path, change,
 ):
-    from hermes_cli.kanban_runtime import prospective_identity
+    from types import SimpleNamespace
     from tests.hermes_cli.test_kanban_handoff import _repo, _lane, _commit, _git
 
     monkeypatch.setattr(kbd, "review_dispatch_enabled", lambda: True)
     repo, base, branch = _repo(tmp_path)
-    prepared, grants, cancelled = [], [], []
+    prepared, claims = [], []
     changed_head = None
     with kbc.connect() as conn:
         parent, review = _lane(conn, repo, branch)
@@ -393,7 +415,7 @@ def test_handoff_change_during_preparation_cancels_without_grant(
         )
         ready = kb.create_task(conn, title="ready", assignee="alice")
 
-        def prepare(task, workspace, **kwargs):
+        def prepare(connection, board, claim, task, workspace, branch, ttl, candidate, pair):
             nonlocal changed_head
             prepared.append(task.id)
             if task.id == review:
@@ -405,20 +427,18 @@ def test_handoff_change_during_preparation_cancels_without_grant(
                     repo.rename(tmp_path / "temporarily-unavailable")
                 else:
                     changed_head = _commit(repo, "src/moved.py")
-            identity = prospective_identity()
-            return kbd.WorkerLaunch(
-                pid=identity.pid, runtime_identity=identity.as_dict(), preparation_id="fixture",
-                grant=lambda *args: grants.append(task.id),
-                cancel=lambda: cancelled.append(task.id),
-            )
+            claimed = claim(connection, task.id, expected_task=task, expect_assignee=task.assignee)
+            if claimed is not None:
+                claims.append(task.id)
+            return claimed
 
-        monkeypatch.setattr(kbd, "_default_spawn", prepare)
-        result = kbd.dispatch_once(conn, max_in_progress=1, board="default")
+        handoff = SimpleNamespace(require_owner=lambda _: None, prepare=prepare)
+        monkeypatch.setattr(kbd, "refuse_unresolved_model", lambda *args: None)
+        result = kbd.dispatch_once(conn, max_in_progress=1, board="default", _embedded=handoff)
         expected = [] if change == "claimed_elsewhere" else [ready]
         assert prepared == [review, *expected]
         assert [tid for tid, *_ in result.spawned] == expected
-        assert grants == expected
-        assert cancelled == [review]
+        assert claims == expected
         if change == "claimed_elsewhere":
             assert result.handoff_refused == [], "a competing claim is not our handoff refusal"
             assert kb.get_task(conn, review).claim_lock == "other:reviewer"

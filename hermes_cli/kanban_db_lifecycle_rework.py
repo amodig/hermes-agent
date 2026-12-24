@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from hermes_cli.kanban_db_lazy import _kb
 from hermes_cli.kanban_db_lifecycle_claims import (
@@ -18,6 +18,7 @@ from hermes_cli.kanban_db_lifecycle_evidence import (
     _stamp_lifecycle_metadata,
 )
 from hermes_cli.kanban_lifecycle import (
+    LifecycleEvidenceError,
     _direct_role_children,
     decode_contract,
     get_lifecycle_state,
@@ -30,7 +31,7 @@ def _rework_fingerprint(
     implementation_id: str,
     reviewer_id: Optional[str],
     tester_id: Optional[str],
-    expected: dict[str, Optional[int]],
+    expected: Mapping[str, Optional[int]],
     reason: str,
     author: str,
 ) -> str:
@@ -48,7 +49,7 @@ def _rework_fingerprint(
         json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     ).hexdigest()
 
-def _typed_rework_graph(
+def _typed_rework_roles(
     conn: sqlite3.Connection,
     implementation_id: str,
     reviewer_id: Optional[str],
@@ -57,9 +58,12 @@ def _typed_rework_graph(
     expected_implementation_version: int,
     expected_reviewer_version: Optional[int],
     expected_tester_version: Optional[int],
-    reason: str,
-    author: str,
-) -> dict[str, Any]:
+) -> tuple[dict, bool, str, Optional[str], dict[str, int]]:
+    """Validate a typed rework request and resolve its role cards and versions.
+
+    Returns ``(contract, same_card, actual_reviewer_id, actual_tester_id,
+    expected)``; ``expected`` maps every reworked card to its required version.
+    """
     implementation = _kb.get_task(conn, implementation_id)
     contract = implementation.lifecycle_contract if implementation else None
     if not implementation or not contract or contract.get("kind") != "code":
@@ -110,27 +114,29 @@ def _typed_rework_graph(
         raise ValueError("tester_id does not identify the declared validation card")
     if expected_reviewer_version is not None and same_card:
         raise ValueError("same-card rework uses expected_implementation_version only for review")
-    if not same_card and expected_reviewer_version is None:
-        raise ValueError("expected_reviewer_version is required for separate-card rework")
-    if validation_id is not None and expected_tester_version is None:
-        raise ValueError("expected_tester_version is required for typed validation rework")
-
     actual_reviewer_id = implementation_id if same_card else str(reviewer_id)
     actual_tester_id = validation_id
-    expected: dict[str, Optional[int]] = {implementation_id: expected_implementation_version}
+    expected: dict[str, int] = {implementation_id: expected_implementation_version}
     if not same_card:
+        if expected_reviewer_version is None:
+            raise ValueError("expected_reviewer_version is required for separate-card rework")
         expected[actual_reviewer_id] = expected_reviewer_version
-    if actual_tester_id:
+    if actual_tester_id is not None:
+        if expected_tester_version is None:
+            raise ValueError("expected_tester_version is required for typed validation rework")
         expected[actual_tester_id] = expected_tester_version
-    fingerprint = _rework_fingerprint(
-        implementation_id, reviewer_id, tester_id, expected, reason, author
-    )
-    previous_rows = conn.execute(
+    return contract, same_card, actual_reviewer_id, actual_tester_id, expected
+
+
+def _rework_prior_result(
+    conn: sqlite3.Connection, implementation_id: str, fingerprint: str,
+) -> Optional[dict[str, Any]]:
+    """The stored result of an identical earlier rework request, if any."""
+    for previous in conn.execute(
         "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'review_rework_requested' "
         "ORDER BY id DESC",
         (implementation_id,),
-    ).fetchall()
-    for previous in previous_rows:
+    ).fetchall():
         prior_payload = _kb._json_dict(previous["payload"])
         if prior_payload.get("fingerprint") != fingerprint:
             continue
@@ -138,6 +144,49 @@ def _typed_rework_graph(
         if isinstance(prior_result, dict):
             return prior_result
         raise ValueError("rework_fingerprint_conflict: stored result is malformed")
+    return None
+
+
+def _reject_claimed_rework_rows(
+    descendants: Any, rows: dict[str, sqlite3.Row],
+) -> None:
+    """A rework may not reset cards that are claimed or archived."""
+    for row in descendants:
+        if row["status"] == "running" or row["claim_lock"] or row["current_run_id"] or row["worker_pid"]:
+            raise ValueError(f"cannot rework graph while task {row['id']} is claimed")
+    for row in rows.values():
+        if row["status"] == "running" or row["claim_lock"] or row["current_run_id"] or row["worker_pid"]:
+            raise ValueError(f"cannot rework graph while task {row['id']} is claimed")
+        if row["status"] == "archived":
+            raise ValueError(f"cannot rework archived task {row['id']}")
+
+def _typed_rework_graph(
+    conn: sqlite3.Connection,
+    implementation_id: str,
+    reviewer_id: Optional[str],
+    tester_id: Optional[str],
+    *,
+    expected_implementation_version: int,
+    expected_reviewer_version: Optional[int],
+    expected_tester_version: Optional[int],
+    reason: str,
+    author: str,
+) -> dict[str, Any]:
+    contract, same_card, actual_reviewer_id, actual_tester_id, expected = _typed_rework_roles(
+        conn,
+        implementation_id,
+        reviewer_id,
+        tester_id,
+        expected_implementation_version=expected_implementation_version,
+        expected_reviewer_version=expected_reviewer_version,
+        expected_tester_version=expected_tester_version,
+    )
+    fingerprint = _rework_fingerprint(
+        implementation_id, reviewer_id, tester_id, expected, reason, author
+    )
+    prior_result = _rework_prior_result(conn, implementation_id, fingerprint)
+    if prior_result is not None:
+        return prior_result
 
     def _validated_evidence() -> tuple[dict[str, Any], Optional[dict[str, Any]], str]:
         review_state = get_lifecycle_state(conn, actual_reviewer_id)
@@ -251,14 +300,7 @@ def _typed_rework_graph(
             """,
             (implementation_id,),
         ).fetchall()
-        for row in descendants:
-            if row["status"] == "running" or row["claim_lock"] or row["current_run_id"] or row["worker_pid"]:
-                raise ValueError(f"cannot rework graph while task {row['id']} is claimed")
-        for row in rows.values():
-            if row["status"] == "running" or row["claim_lock"] or row["current_run_id"] or row["worker_pid"]:
-                raise ValueError(f"cannot rework graph while task {row['id']} is claimed")
-            if row["status"] == "archived":
-                raise ValueError(f"cannot rework archived task {row['id']}")
+        _reject_claimed_rework_rows(descendants, rows)
         implementation_status = "ready" if _parents_satisfied(conn, implementation_id) else "todo"
         invalidated: list[dict[str, Any]] = []
         reset_set = set(reset_ids)
@@ -508,6 +550,158 @@ def _supersession_never_started(
                 raise ValueError(f"review or validation already attempted in event {event['id']}")
 
 
+def _supersession_request(
+    implementation_id: str,
+    reason: str,
+    author: Optional[str],
+    expected_candidate_run_id: Any,
+    expected_versions: Any,
+    expected_head_sha: str,
+    replacement_head_sha: str,
+) -> tuple[str, str]:
+    """Validate the supersession request; returns ``(reason, actor)``."""
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        raise ValueError("candidate supersession is an orchestrator-only operation")
+    if not isinstance(implementation_id, str) or not implementation_id.strip():
+        raise ValueError("implementation_id is required")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("reason is required")
+    reason = str(_kb.redact_review_value(reason)).strip()
+    if not reason:
+        raise ValueError("reason is required")
+    actor = str(author or os.environ.get("HERMES_PROFILE") or "orchestrator").strip() or "orchestrator"
+    if (
+        isinstance(expected_candidate_run_id, bool)
+        or not isinstance(expected_candidate_run_id, int)
+        or expected_candidate_run_id < 1
+    ):
+        raise ValueError("expected_candidate_run_id must be an integer >= 1")
+    if not isinstance(expected_versions, dict) or not expected_versions or any(
+        not isinstance(task_id, str) or not task_id.strip()
+        or isinstance(version, bool) or not isinstance(version, int) or version < 1
+        for task_id, version in expected_versions.items()
+    ):
+        raise ValueError("expected_versions must map nonblank task ids to integers >= 1")
+    if any(
+        not isinstance(head, str) or not head.strip()
+        for head in (expected_head_sha, replacement_head_sha)
+    ):
+        raise ValueError("expected_head_sha and replacement_head_sha are required")
+    return reason, actor
+
+
+def _supersession_admission(
+    conn: sqlite3.Connection,
+    rows: Any,
+    expected_versions: dict[str, int],
+) -> None:
+    """Every reworked card must be current, unclaimed, classified and acyclic."""
+    if {row["id"] for row in rows} != set(expected_versions):
+        raise ValueError("expected_versions must cover exactly the implementation and all descendants")
+    for row in rows:
+        if row["version"] != expected_versions[row["id"]]:
+            raise ValueError(
+                f"task {row['id']} update conflict: expected version "
+                f"{expected_versions[row['id']]}, current version {row['version']}"
+            )
+        if row["status"] == "archived":
+            raise ValueError(f"cannot supersede archived task {row['id']}")
+        if row["status"] == "running" or any(
+            row[field] not in (None, "") for field in ("claim_lock", "current_run_id", "worker_pid")
+        ):
+            raise ValueError(f"task {row['id']} has unresolved worker or claim state")
+        if decode_contract(row["lifecycle_contract"]) is None:
+            raise ValueError(f"task {row['id']} has an unclassified lifecycle contract")
+        for edge in conn.execute(
+            "SELECT child_id, requirement FROM task_links WHERE parent_id = ?", (row["id"],),
+        ).fetchall():
+            if _kb._would_cycle(conn, row["id"], edge["child_id"]):
+                raise ValueError("candidate lifecycle graph contains a cycle")
+            validate_edge(conn, row["id"], edge["child_id"], edge["requirement"])
+
+
+def _pinned_candidate_quarantine(
+    conn: sqlite3.Connection,
+    implementation: Any,
+    implementation_row: sqlite3.Row,
+    review_row: sqlite3.Row,
+    *,
+    implementation_id: str,
+    review_id: str,
+    same_card: bool,
+    expected_candidate_run_id: int,
+) -> tuple[dict[str, Any], dict[str, Any], sqlite3.Row, sqlite3.Row, dict[str, Any]]:
+    """The pinned candidate run and its matching moved-head review quarantine.
+
+    Returns ``(metadata, lifecycle, completion, quarantine, handoff_error)``.
+    """
+    if implementation_row["candidate_run_id"] != expected_candidate_run_id:
+        raise ValueError("expected_candidate_run_id does not match the current candidate")
+    run = conn.execute(
+        "SELECT * FROM task_runs WHERE id = ? AND task_id = ?",
+        (expected_candidate_run_id, implementation_id),
+    ).fetchone()
+    metadata = _kb._json_dict(_kb._row_get(run, "metadata"))
+    lifecycle = metadata.get("lifecycle")
+    if (
+        run is None or run["ended_at"] is None
+        or run["outcome"] not in {"completed", "review_requested"}
+        or run["status"] == "running"
+        or not isinstance(lifecycle, dict)
+        or not isinstance(lifecycle.get("head_sha"), str)
+        or not lifecycle["head_sha"].strip()
+        or json.dumps(lifecycle, sort_keys=True) != json.dumps(lifecycle_metadata(
+            conn, implementation_id, phase="implementation",
+            run_id=expected_candidate_run_id, verdict=None,
+            candidate_task_id=implementation_id, head_sha=lifecycle["head_sha"],
+        ), sort_keys=True)
+    ):
+        raise ValueError("pinned candidate is not a finished, current implementation envelope")
+    goal = _kb.get_effective_goal(conn, implementation_id)
+    if not goal or goal.get("task_id") != implementation_id or (
+        goal.get("id") != lifecycle["task_goal_revision_id"]
+    ):
+        raise ValueError("candidate does not bind the current effective goal")
+    completion = conn.execute(
+        "SELECT id, payload FROM task_events WHERE task_id = ? AND run_id = ? "
+        "AND kind IN ('completed', 'review_requested') ORDER BY id LIMIT 1",
+        (implementation_id, expected_candidate_run_id),
+    ).fetchone()
+    if completion is None or _kb._json_dict(completion["payload"]).get("lifecycle") != lifecycle:
+        raise ValueError("pinned candidate has no matching immutable handoff event")
+    if implementation.status != ("blocked" if same_card else "done") or (
+        review_row["status"] != "blocked"
+        or _kb._resume_status_from_events(conn, review_id) != "review"
+    ):
+        raise ValueError("candidate requires a blocked review-phase quarantine")
+    quarantine = conn.execute(
+        "SELECT id, kind, payload FROM task_events WHERE task_id = ? "
+        "AND kind IN ('blocked', 'unblocked', 'gave_up') ORDER BY id DESC LIMIT 1",
+        (review_id,),
+    ).fetchone()
+    payload = _kb._json_dict(_kb._row_get(quarantine, "payload"))
+    handoff_error = payload.get("handoff_error")
+    if (
+        quarantine is None or quarantine["kind"] != "blocked"
+        or quarantine["id"] <= completion["id"]
+        or payload.get("source_status") != "review"
+        or not isinstance(handoff_error, dict)
+        or handoff_error.get("kind") != "handoff_head_moved"
+        or handoff_error.get("parent_id") != implementation_id
+    ):
+        raise ValueError("candidate requires a current matching moved-head review quarantine")
+    return metadata, lifecycle, completion, quarantine, handoff_error
+
+
+def _reject_unresolved_runs(runs: Any) -> None:
+    """Supersession waits for normal worker reconciliation first."""
+    for affected_run in runs:
+        if affected_run["ended_at"] is None or affected_run["worker_pid"] is not None:
+            raise ValueError(
+                f"run {affected_run['id']} has unresolved worker state; "
+                "normal worker reconciliation must finish before supersession"
+            )
+
 def supersede_candidate(
     conn: sqlite3.Connection,
     implementation_id: str,
@@ -521,33 +715,10 @@ def supersede_candidate(
 ) -> dict[str, Any]:
     """Reopen a quarantined, never-reviewed moved candidate without rewriting history."""
     with _kb.write_txn(conn):
-        if os.environ.get("HERMES_KANBAN_TASK"):
-            raise ValueError("candidate supersession is an orchestrator-only operation")
-        if not isinstance(implementation_id, str) or not implementation_id.strip():
-            raise ValueError("implementation_id is required")
-        if not isinstance(reason, str) or not reason.strip():
-            raise ValueError("reason is required")
-        reason = str(_kb.redact_review_value(reason)).strip()
-        if not reason:
-            raise ValueError("reason is required")
-        actor = str(author or os.environ.get("HERMES_PROFILE") or "orchestrator").strip() or "orchestrator"
-        if (
-            isinstance(expected_candidate_run_id, bool)
-            or not isinstance(expected_candidate_run_id, int)
-            or expected_candidate_run_id < 1
-        ):
-            raise ValueError("expected_candidate_run_id must be an integer >= 1")
-        if not isinstance(expected_versions, dict) or not expected_versions or any(
-            not isinstance(task_id, str) or not task_id.strip()
-            or isinstance(version, bool) or not isinstance(version, int) or version < 1
-            for task_id, version in expected_versions.items()
-        ):
-            raise ValueError("expected_versions must map nonblank task ids to integers >= 1")
-        if any(
-            not isinstance(head, str) or not head.strip()
-            for head in (expected_head_sha, replacement_head_sha)
-        ):
-            raise ValueError("expected_head_sha and replacement_head_sha are required")
+        reason, actor = _supersession_request(
+            implementation_id, reason, author, expected_candidate_run_id,
+            expected_versions, expected_head_sha, replacement_head_sha,
+        )
         implementation = _kb.get_task(conn, implementation_id)
         contract = implementation.lifecycle_contract if implementation else None
         if not contract or contract.get("kind") != "code":
@@ -563,28 +734,7 @@ def supersede_candidate(
             """,
             (implementation_id,),
         ).fetchall()
-        if {row["id"] for row in rows} != set(expected_versions):
-            raise ValueError("expected_versions must cover exactly the implementation and all descendants")
-        for row in rows:
-            if row["version"] != expected_versions[row["id"]]:
-                raise ValueError(
-                    f"task {row['id']} update conflict: expected version "
-                    f"{expected_versions[row['id']]}, current version {row['version']}"
-                )
-            if row["status"] == "archived":
-                raise ValueError(f"cannot supersede archived task {row['id']}")
-            if row["status"] == "running" or any(
-                row[field] not in (None, "") for field in ("claim_lock", "current_run_id", "worker_pid")
-            ):
-                raise ValueError(f"task {row['id']} has unresolved worker or claim state")
-            if decode_contract(row["lifecycle_contract"]) is None:
-                raise ValueError(f"task {row['id']} has an unclassified lifecycle contract")
-            for edge in conn.execute(
-                "SELECT child_id, requirement FROM task_links WHERE parent_id = ?", (row["id"],),
-            ).fetchall():
-                if _kb._would_cycle(conn, row["id"], edge["child_id"]):
-                    raise ValueError("candidate lifecycle graph contains a cycle")
-                validate_edge(conn, row["id"], edge["child_id"], edge["requirement"])
+        _supersession_admission(conn, rows, expected_versions)
         reviewer_id, tester_id = _supersession_roles(conn, implementation)
         same_card = reviewer_id is None
         review_id = reviewer_id or implementation_id
@@ -750,6 +900,59 @@ def supersede_candidate(
     }
 
 
+def _legacy_rework_request(implementation_id, reviewer_id, tester_id, expected_implementation_version,
+                           expected_reviewer_version, expected_tester_version, reason, author):
+    task_ids = (implementation_id, reviewer_id, tester_id)
+    if any(not isinstance(task_id, str) or not task_id.strip() for task_id in task_ids):
+        raise ValueError("implementation, reviewer, and tester ids are required")
+    if len(set(task_ids)) != 3:
+        raise ValueError("implementation, reviewer, and tester ids must be distinct")
+    expected = {
+        implementation_id: expected_implementation_version,
+        reviewer_id: expected_reviewer_version,
+        tester_id: expected_tester_version,
+    }
+    if any(
+        isinstance(version, bool) or not isinstance(version, int) or version < 1
+        for version in expected.values()
+    ):
+        raise ValueError("expected versions must be integers >= 1")
+    reason = str(reason or "").strip()
+    if not reason:
+        raise ValueError("reason is required")
+    actor = str(author or os.environ.get("HERMES_PROFILE") or "orchestrator")
+    return task_ids, expected, reason, actor
+
+
+def _validate_rework_rows(rows, expected, implementation_id, reviewer_id, tester_id):
+    if set(rows) != set(expected):
+        raise ValueError("implementation, reviewer, or tester task was not found")
+    required_statuses = {
+        implementation_id: "done",
+        reviewer_id: "done",
+    }
+    for task_id, version in expected.items():
+        row = rows[task_id]
+        if int(row["version"] or 1) != version:
+            raise ValueError(
+                f"task {task_id} update conflict: expected version {version}, "
+                f"current version {row['version']}"
+            )
+        if task_id == tester_id:
+            status_ok = row["status"] in {"blocked", "todo"}
+            expected_status = "'blocked' or 'todo'"
+        else:
+            status_ok = row["status"] == required_statuses[task_id]
+            expected_status = repr(required_statuses[task_id])
+        if not status_ok:
+            raise ValueError(
+                f"task {task_id} must be {expected_status}, "
+                f"current {row['status']!r}"
+            )
+        if row["status"] == "running" or row["claim_lock"] or row["current_run_id"] or row["worker_pid"]:
+            raise ValueError(f"task {task_id} is currently claimed")
+
+
 def rework_review_graph(
     conn: sqlite3.Connection,
     implementation_id: str,
@@ -785,25 +988,10 @@ def rework_review_graph(
             reason=typed_reason,
             author=typed_actor,
         )
-    task_ids = (implementation_id, reviewer_id, tester_id)
-    if any(not isinstance(task_id, str) or not task_id.strip() for task_id in task_ids):
-        raise ValueError("implementation, reviewer, and tester ids are required")
-    if len(set(task_ids)) != 3:
-        raise ValueError("implementation, reviewer, and tester ids must be distinct")
-    expected = {
-        implementation_id: expected_implementation_version,
-        reviewer_id: expected_reviewer_version,
-        tester_id: expected_tester_version,
-    }
-    if any(
-        isinstance(version, bool) or not isinstance(version, int) or version < 1
-        for version in expected.values()
-    ):
-        raise ValueError("expected versions must be integers >= 1")
-    reason = str(reason or "").strip()
-    if not reason:
-        raise ValueError("reason is required")
-    actor = str(author or os.environ.get("HERMES_PROFILE") or "orchestrator")
+    task_ids, expected, reason, actor = _legacy_rework_request(
+        implementation_id, reviewer_id, tester_id, expected_implementation_version,
+        expected_reviewer_version, expected_tester_version, reason, author,
+    )
 
     with _kb.write_txn(conn):
         rows = {
@@ -814,32 +1002,7 @@ def rework_review_graph(
                 task_ids,
             ).fetchall()
         }
-        if set(rows) != set(expected):
-            raise ValueError("implementation, reviewer, or tester task was not found")
-        required_statuses = {
-            implementation_id: "done",
-            reviewer_id: "done",
-        }
-        for task_id, version in expected.items():
-            row = rows[task_id]
-            if int(row["version"] or 1) != version:
-                raise ValueError(
-                    f"task {task_id} update conflict: expected version {version}, "
-                    f"current version {row['version']}"
-                )
-            if task_id == tester_id:
-                status_ok = row["status"] in {"blocked", "todo"}
-                expected_status = "'blocked' or 'todo'"
-            else:
-                status_ok = row["status"] == required_statuses[task_id]
-                expected_status = repr(required_statuses[task_id])
-            if not status_ok:
-                raise ValueError(
-                    f"task {task_id} must be {expected_status}, "
-                    f"current {row['status']!r}"
-                )
-            if row["status"] == "running" or row["claim_lock"] or row["current_run_id"] or row["worker_pid"]:
-                raise ValueError(f"task {task_id} is currently claimed")
+        _validate_rework_rows(rows, expected, implementation_id, reviewer_id, tester_id)
 
         links = {
             tuple(row)

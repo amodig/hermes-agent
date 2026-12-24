@@ -83,7 +83,7 @@ class GatewayKanbanWatchersMixin:
             return True
         return not bool(getattr(self, "_running", True))
 
-    def _kanban_grant_lock(self) -> "threading.Lock":
+    def _kanban_grant_lock(self) -> threading.Lock:
         """Lock serializing the stop transition against a worker grant.
 
         The dispatcher's launch runs in a worker thread while the drain/stop flags
@@ -291,7 +291,7 @@ class GatewayKanbanWatchersMixin:
         """Resolve config, kanban_db and the singleton lock; None when the dispatcher must not run.
 
         Config is read once at boot (restart to apply), except the auto-decompose
-        toggle which is re-read every tick. The env var is an escape hatch to
+        toggle and the concurrency caps, which are re-read every tick. The env var is an escape hatch to
         disable without editing YAML.
         """
         try:
@@ -338,8 +338,8 @@ class GatewayKanbanWatchersMixin:
     async def _kanban_dispatcher_watcher(self) -> None:
         """Embedded kanban dispatcher — one tick every `dispatch_interval_seconds`.
 
-        Gated by `kanban.dispatch_in_gateway` (default True); when false the
-        loop exits and an external `hermes kanban daemon` is expected. Each
+        Gated by `kanban.dispatch_in_gateway` (default True); disabling it
+        stops launches. Only the embedded gateway can grant a worker. Each
         tick runs :func:`kanban_db_dispatch.dispatch_once` in a thread; one tick's
         failure never stops the next. Shutdown: ``self._running`` is checked
         between ticks and the in-flight ``to_thread`` returns on its own.
@@ -353,10 +353,12 @@ class GatewayKanbanWatchersMixin:
         # The in-flight tick must see a drain/stop the moment it starts (the
         # signal handler sets ``_draining`` before any diagnostics), so read the
         # live flags instead of sampling them once at boot.
+        from gateway.session_kanban_dispatch import EmbeddedHandoff
         dispatcher = _KanbanDispatcher(
             _kb, settings,
             should_stop=self._kanban_shutdown_requested,
             grant_guard=self._kanban_grant_guard,
+            handoff=EmbeddedHandoff(self, asyncio.get_running_loop()),
         )
 
         # Initial delay so adapters are wired before workers spawn (matches the notifier).
@@ -377,11 +379,7 @@ class GatewayKanbanWatchersMixin:
         last_stuck_warn_at = 0
         results: Optional[list] = None
 
-        logger.info(
-            "kanban dispatcher: embedded in gateway (interval=%.1fs, "
-            "max_in_progress=%s, max_in_progress_per_profile=%s)",
-            interval, settings.max_in_progress, settings.max_in_progress_per_profile,
-        )
+        logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
         while self._running:
             try:
                 # Reap zombies before per-board work so a board DB failure
@@ -403,6 +401,10 @@ class GatewayKanbanWatchersMixin:
                     # Re-read the auto-decompose toggle live so disabling it
                     # takes effect on the next tick, not on restart.
                     _ad_enabled, _ad_per_tick = _resolve_auto_decompose_settings(_load_config)
+                    # Same agreement for the concurrency caps — an edit to
+                    # kanban.max_in_progress must apply without a restart, which
+                    # is what strands in-flight workers.
+                    await _to_thread_process_service(dispatcher.refresh_caps, _load_config)
                     # See #49638.
                     if _ad_enabled:
                         await _to_thread_process_service(dispatcher.auto_decompose_tick, _ad_per_tick)

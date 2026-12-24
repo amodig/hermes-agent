@@ -18,6 +18,11 @@ def install_root() -> Path:
     return Path(env) if env else repo_root()
 
 
+def in_worker_generation() -> bool:
+    # health: allow HX002 -- launcher-supplied identity of an immutable install, never a user setting
+    return bool(os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION"))
+
+
 def install_stamp_path(project_root: Path) -> Path:
     """THE stamp location for ``project_root``, shared by every stamp reader.
 

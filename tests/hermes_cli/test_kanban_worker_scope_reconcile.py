@@ -34,7 +34,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_worker_runtime as kwr
 from tools import autonomous_resources as ar
-from tools import process_registry as registry
+from gateway import systemd_scope
 
 WORKERS_GROUP = "/stub/autonomous.slice/autonomous-workers.slice"
 PREPARATION_ID = "430ae778cd154a23a965d49632eda73d"
@@ -82,9 +82,9 @@ def _stub(monkeypatch, *cgroups: str, activation="now", stops=True) -> list[str]
     attempt's window), an int epoch, or ``None`` for unreadable evidence.
     """
     stopped: list[str] = []
-    monkeypatch.setattr(registry, "autonomous_boundary_inventory", lambda: _inventory(*cgroups))
+    monkeypatch.setattr(systemd_scope, "autonomous_boundary_inventory", lambda: _inventory(*cgroups))
     monkeypatch.setattr(
-        registry, "_stop_systemd_unit", lambda unit: stopped.append(unit) or stops,
+        systemd_scope, "_stop_systemd_unit", lambda unit: stopped.append(unit) or stops,
     )
     reported = int(time.time()) if activation == "now" else activation
     monkeypatch.setattr(kwr, "_scope_activation_epoch", lambda unit: reported)
@@ -177,6 +177,32 @@ def test_reaping_completed_scope_does_not_touch_a_live_second_worker(conn, monke
     finally:
         live.terminate()
         live.wait(timeout=10)
+
+
+def test_closed_embedded_run_reaps_only_after_executor_exit(conn, monkeypatch):
+    import psutil
+    from hermes_cli.process_identity import worker_birth
+    task = kb.create_task(conn, title="separate executor", assignee="implementer")
+    run = 367
+    lock = kb._host_prefix() + "owned"
+    unit = _unit_name(task, run_id=run)
+    stopped = _stub(monkeypatch, f"{WORKERS_GROUP}/{unit}")
+    with subprocess.Popen(["sleep", "60"]) as executor:
+        try:
+            witness = dict(pid=executor.pid, birth=worker_birth(psutil.Process(executor.pid)),
+                started_at=kbd._process_fingerprint(executor.pid), board_file=list(conn._hermes_kanban_file_identity[-2:]),
+                claim_lock=lock, attempt_id=PREPARATION_ID)
+            _insert_run(conn, task, run, worker_pid=_dead_pid(), metadata={
+                "dispatch_attempt": PREPARATION_ID, "dispatch_executor": witness})
+            with kb.write_txn(conn):
+                conn.execute("UPDATE task_runs SET claim_lock=? WHERE id=?", (lock, run))
+                kb._append_event(conn, task, "executor_prepared", witness, run_id=run)
+            assert kwr.reconcile_orphan_worker_scopes(conn)[0]["reason"] == "executor_exit_unproven"
+            assert stopped == []
+        finally:
+            executor.terminate()
+    assert kwr.reconcile_orphan_worker_scopes(conn)[0]["pid"] == executor.pid
+    assert stopped == [unit]
 
 
 def test_scope_is_reaped_only_when_its_own_attempt_ended_and_its_worker_is_gone(conn, monkeypatch):
@@ -311,7 +337,7 @@ def test_scope_is_reaped_only_when_its_own_attempt_ended_and_its_worker_is_gone(
     assert stopped == [] and _reclaim_events(conn, task_id) == []
 
     monkeypatch.setattr(
-        registry, "autonomous_boundary_inventory",
+        systemd_scope, "autonomous_boundary_inventory",
         lambda: (_ for _ in ()).throw(RuntimeError("boundary unreadable")),
     )
     assert kwr.reconcile_orphan_worker_scopes(conn) == []
@@ -388,14 +414,14 @@ def test_a_stranded_child_blocks_the_next_worker_until_it_is_reconciled(conn, mo
         # A stub replaces the host verdict for hermetic tests; this one needs the REAL
         # one, against the fixture topology.
         monkeypatch.setattr(
-            registry, "autonomous_boundary_inventory",
-            lambda: registry.check_autonomous_boundary(),
+            systemd_scope, "autonomous_boundary_inventory",
+            lambda: systemd_scope.check_autonomous_boundary(),
         )
         _insert_run(conn, task_id, 20, metadata=_metadata(pid=_dead_pid(), fingerprint="boot:1|1"))
         _start_scope(boundary, unit, bus_env)
         stranded = _wait_for_scope(boundary, unit)
 
-        assert registry.check_autonomous_boundary()["worker_slot_occupied"]
+        assert systemd_scope.check_autonomous_boundary()["worker_slot_occupied"]
         assert not _slot_free(boundary, unit), "the stranded child holds the slot"
         assert not _second_worker_starts(boundary, bus_env), "nothing may start in the held slot"
 
@@ -422,7 +448,7 @@ def _host_worker_scopes() -> list[str]:
     completed = subprocess.run(
         ["systemctl", "--user", "show", "autonomous-workers.slice",
          "--property=ControlGroup", "--value"],
-        capture_output=True, text=True, timeout=30, env=fixture.user_bus_env(),
+        check=False, capture_output=True, text=True, timeout=30, env=fixture.user_bus_env(),
         stdin=subprocess.DEVNULL,
     )
     group = completed.stdout.strip()
@@ -520,7 +546,7 @@ def _second_worker_starts(boundary, bus_env, *, keep: bool = False) -> bool:
         return True
     if proc.poll() is None:
         subprocess.run(
-            ["systemctl", "--user", "stop", unit], env=bus_env,
+            ["systemctl", "--user", "stop", unit], check=False, env=bus_env,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
         )
         proc.wait(timeout=30)

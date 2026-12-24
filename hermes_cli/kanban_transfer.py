@@ -48,7 +48,9 @@ ARCHIVE_FORMAT_VERSION = 1
 # if it is in one of these — terminal and already-parked tasks are left
 # alone rather than having their history rewritten.
 _DISPATCHABLE_STATUSES = ("ready", "running", "todo", "scheduled", "review")
-_COUNTED_TABLES = ("tasks", "task_links", "task_comments", "task_events", "task_runs", "task_attachments")
+_COUNTED_TABLES = (
+    "tasks", "task_goal_revisions", "task_links", "task_comments", "task_events", "task_runs", "task_attachments",
+)
 
 
 def _placeholders(items) -> str:
@@ -88,6 +90,7 @@ def _scrub_local_state(conn: sqlite3.Connection) -> None:
            SET claim_lock           = NULL,
                claim_expires        = NULL,
                worker_pid           = NULL,
+               worker_started_at    = NULL,
                current_run_id       = NULL,
                last_heartbeat_at    = NULL,
                session_id           = NULL,
@@ -108,8 +111,18 @@ def _scrub_local_state(conn: sqlite3.Connection) -> None:
         """,
         (int(time.time()),),
     )
-    conn.execute("UPDATE task_runs SET claim_lock = NULL, worker_pid = NULL")
+    conn.execute("UPDATE task_runs SET claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL")
     _scrub_handoff_paths(conn)
+
+_SCRUB_KEYS = ("branch_name", "workspace_path", "patch_artifact")
+
+
+def _pop_scrub_keys(mapping: dict, keys: tuple[str, ...] = _SCRUB_KEYS) -> bool:
+    """Drop exporter-local path keys in place; True when any was present."""
+    before = len(mapping)
+    for key in keys:
+        mapping.pop(key, None)
+    return len(mapping) != before
 
 
 def _scrub_handoff_paths(conn: sqlite3.Connection) -> None:
@@ -123,15 +136,10 @@ def _scrub_handoff_paths(conn: sqlite3.Connection) -> None:
             continue
         if not isinstance(payload, dict):
             continue
-        changed = False
-        for key in ("branch_name", "workspace_path", "patch_artifact"):
-            if payload.pop(key, None) is not None:
-                changed = True
+        changed = _pop_scrub_keys(payload)
         routing = payload.get("lifecycle_routing")
         if isinstance(routing, dict):
-            for key in ("branch_name", "workspace_path", "patch_artifact"):
-                if routing.pop(key, None) is not None:
-                    changed = True
+            changed = _pop_scrub_keys(routing) or changed
         if changed:
             conn.execute(
                 "UPDATE task_runs SET metadata = ? WHERE id = ?",
@@ -148,20 +156,13 @@ def _scrub_handoff_paths(conn: sqlite3.Connection) -> None:
             continue
         if not isinstance(payload, dict):
             continue
-        changed = False
-        for key in ("branch_name", "workspace_path", "patch_artifact"):
-            if payload.pop(key, None) is not None:
-                changed = True
+        changed = _pop_scrub_keys(payload)
         legacy = payload.get("legacy_handoff")
         if isinstance(legacy, dict):
-            for key in ("branch_name", "workspace_path", "patch_artifact"):
-                if legacy.pop(key, None) is not None:
-                    changed = True
+            changed = _pop_scrub_keys(legacy) or changed
         workspace = payload.get("workspace")
         if isinstance(workspace, dict):
-            for key in ("branch", "path"):
-                if workspace.pop(key, None) is not None:
-                    changed = True
+            changed = _pop_scrub_keys(workspace, ("branch", "path")) or changed
         if changed:
             conn.execute(
                 "UPDATE task_events SET payload = ? WHERE id = ?",
@@ -217,6 +218,7 @@ def export_board(
         meta.pop("db_path", None)
         meta["default_workdir"] = None
         meta["project_id"] = None
+        meta.pop("project_profile", None)
         _write_json(staged / "board.json", meta)
 
         attachments = copy_regular_files(kb.attachments_root(slug), staged / "attachments") if include_attachments else 0
@@ -253,12 +255,14 @@ def export_board(
 def _available_slug(preferred: str) -> str:
     """``preferred`` or the first free ``<preferred>-N``. ``default`` always
     exists, so a default-board export lands as ``default-2``."""
-    if not kb.board_exists(preferred):
+    # Discovery ignores directories without board.json, but init_db would
+    # reopen a kanban.db left there by an interrupted import.
+    if preferred != kb.DEFAULT_BOARD and not kb.board_dir(preferred).exists():
         return preferred
     # Leave headroom for the suffix inside the 64-char slug limit.
     stem = preferred[:58].rstrip("-_") or "board"
     n = 2
-    while kb.board_exists(f"{stem}-{n}"):
+    while kb.board_dir(f"{stem}-{n}").exists():
         n += 1
     return f"{stem}-{n}"
 
@@ -307,7 +311,7 @@ def _is_same_card_review(
         and (
             status == "review"
             or (
-                status == "blocked"
+                status in {"blocked", "scheduled"}
                 and kb._resume_status_from_events(conn, task_id) == "review"
             )
         )
@@ -342,6 +346,8 @@ def _candidate_handoff_ids(conn: sqlite3.Connection, row: sqlite3.Row) -> list[s
 def _candidate_handoff_needs_rebind(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
     """True when an imported review lane needs a local immutable handoff."""
     return bool(_candidate_handoff_ids(conn, row))
+
+
 def _requeue_imported_candidate(
     conn: sqlite3.Connection, task_id: str,
 ) -> tuple[list[str], list[str]]:
@@ -400,7 +406,7 @@ def _requeue_imported_candidate(
                 claim_lock = NULL, claim_expires = NULL, worker_pid = NULL,
                 last_heartbeat_at = NULL, session_id = NULL, project_id = NULL,
                 candidate_run_id = NULL, consecutive_failures = 0,
-                last_failure_error = NULL,
+                last_failure_error = NULL, scheduled_until = NULL,
                 block_kind = CASE WHEN ? = 'blocked' THEN block_kind ELSE NULL END,
                 block_recurrences = CASE WHEN ? = 'blocked' THEN block_recurrences ELSE 0 END
             WHERE id = ?
@@ -430,8 +436,22 @@ def _requeue_imported_candidate(
     triaged_ids = [entry["id"] for entry in invalidated if entry["new_status"] == "triage"]
     return invalidated_ids, triaged_ids
 
+
+def _copy_archive_rows(conn: sqlite3.Connection) -> None:
+    """Copy the attached ``archive`` DB's rows into this board's fresh tables,
+    columns this schema knows only. Rows, never schema: a trigger or table
+    definition shipped in the archive would otherwise run on every later
+    write, the relocation pass below included."""
+    for table in _COUNTED_TABLES:
+        shipped = {r["name"] for r in conn.execute(f"PRAGMA archive.table_info({table})")}
+        cols = ", ".join(r["name"] for r in conn.execute(f"PRAGMA main.table_info({table})") if r["name"] in shipped)
+        if cols:
+            conn.execute(f"INSERT INTO main.{table} ({cols}) SELECT {cols} FROM archive.{table}")
+
+
 def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[str, int], list[str]]:
-    """Re-anchor an imported board's rows to this machine; returns ``(stats, warnings)``.
+    """Fill an imported board from the attached ``archive`` DB and re-anchor
+    its rows to this machine, in one transaction; returns ``(stats, warnings)``.
 
     * Attachment rows are repointed at this board's tree; rows whose blob
       did not travel (``--no-attachments``) are dropped, since a dangling row
@@ -447,6 +467,7 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[s
     attachments_dir = kb.attachments_root(slug)
 
     with kb.write_txn(conn):
+        _copy_archive_rows(conn)
         _scrub_local_state(conn)
 
         dropped = rehomed = 0
@@ -521,7 +542,8 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[s
         ))
         conn.execute("UPDATE tasks SET workspace_path = NULL, branch_name = NULL")
         if parked:
-            conn.execute(f"UPDATE tasks SET status = 'triage' WHERE id IN ({_placeholders(parked)})", parked)
+            conn.execute(f"UPDATE tasks SET status = 'triage', scheduled_until = NULL "
+                         f"WHERE id IN ({_placeholders(parked)})", parked)
         if scratch_requeued:
             warnings.append(
                 f"{scratch_requeued} typed candidate(s) requeued with a fresh local scratch workspace"
@@ -588,33 +610,40 @@ def import_board(
         target = _available_slug(requested)
 
         staged_meta = _read_board_metadata(extracted / "board.json")
+        # Bring the archive's schema up to this install's version, in staging,
+        # so its rows can be copied across column by column.
+        kb.init_db(db_path=staged_db)
 
         board_root = kb.board_dir(target)
-        board_root.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(staged_db), str(board_root / "kanban.db"))
+        if kb.kanban_db_path(board=target) != board_root / "kanban.db":
+            raise ValueError("cannot import a new board while the database is pinned elsewhere")
+        board_root.mkdir(parents=True)
         for tree in ("attachments", "logs"):
             src = extracted / tree
             if src.is_dir():
                 shutil.move(str(src), str(board_root / tree))
 
-    # Rewritten rather than moved across: the archive's copy names a slug
-    # and a workdir that belong to the exporting machine.
-    name = str(staged_meta.get("name") or manifest.get("board_name") or target)
-    kb.write_board_metadata(
-        target,
-        name=name,
-        description=str(staged_meta.get("description") or ""),
-        icon=str(staged_meta.get("icon") or ""),
-        color=str(staged_meta.get("color") or ""),
-        archived=False,
-    )
-    # Bring the imported schema up to this install's version before the
-    # relocation pass writes to it.
-    kb.init_db(board=target)
+        # Rewritten rather than moved across: the archive's copy names a slug
+        # and a workdir that belong to the exporting machine.
+        name = str(staged_meta.get("name") or manifest.get("board_name") or target)
+        kb.write_board_metadata(
+            target,
+            name=name,
+            description=str(staged_meta.get("description") or ""),
+            icon=str(staged_meta.get("icon") or ""),
+            color=str(staged_meta.get("color") or ""),
+            archived=False,
+        )
+        # A fresh DB with this install's schema, not the archive's file.
+        kb.init_db(board=target)
 
-    with kbc.connect_closing(board=target) as conn:
-        stats, warnings = _relocate_imported_rows(conn, target)
-        counts = _count_rows(conn)
+        with kbc.connect_closing(board=target) as conn:
+            conn.execute("ATTACH DATABASE ? AS archive", (str(staged_db),))
+            try:
+                stats, warnings = _relocate_imported_rows(conn, target)
+            finally:
+                conn.execute("DETACH DATABASE archive")
+            counts = _count_rows(conn)
 
     if activate:
         kb.set_current_board(target)

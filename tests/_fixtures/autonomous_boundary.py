@@ -40,14 +40,14 @@ STUBBED_BOUNDARY_REPORT = {
 def _stub_autonomous_boundary(monkeypatch):
     """Replace the host verdict for every test that does not opt out. See module docstring."""
     from tools import autonomous_resources as resources
-    from tools import process_registry as registry
+    from gateway import systemd_scope
 
     monkeypatch.setattr(
-        registry, "require_autonomous_boundary",
+        systemd_scope, "require_autonomous_boundary",
         lambda **_kwargs: dict(STUBBED_BOUNDARY_REPORT),
     )
     monkeypatch.setattr(
-        registry, "autonomous_boundary_inventory",
+        systemd_scope, "autonomous_boundary_inventory",
         lambda: dict(STUBBED_BOUNDARY_REPORT),
     )
     monkeypatch.setattr(
@@ -65,9 +65,9 @@ def stub_scope_capability(monkeypatch):
     autonomous child it cannot place instead of silently running it in the
     gateway's cgroup (the old ``in_process`` route). Tests that inspect the argv or
     the child environment a launch would use never create a real scope, so they ask
-    for this. It is deliberately NOT autouse: `tests/tools/test_process_registry.py`
+    for this. It is deliberately NOT autouse: `tests/terminal_backends/test_process_registry.py`
     counts the capability PROBE, and a host-wide assumption would erase it.
     """
-    from tools import process_registry as registry
+    from gateway import systemd_scope
 
-    monkeypatch.setattr(registry, "_systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: True)

@@ -60,6 +60,7 @@ export function FreeTierNoticeStrip() {
 
   return (
     <StatusRow
+      className="status-notice-row"
       leading={<Codicon aria-hidden className="text-(--ui-text-tertiary)" name="account" size="0.8rem" />}
       trailing={
         <>
@@ -84,7 +85,7 @@ export function FreeTierNoticeStrip() {
           <Button
             className="text-muted-foreground/75 hover:text-foreground/90"
             onClick={() => {
-              recordFriction('notice_dismissed', 'free_tier_notice')
+              void recordFriction('notice_dismissed', 'free_tier_notice')
               consume()
             }}
             size="micro"

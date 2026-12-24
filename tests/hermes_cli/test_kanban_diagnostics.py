@@ -268,7 +268,7 @@ def test_respawn_guarded_rule_offers_no_copy_action_without_a_command():
         task, [], [], now=100_000,
         dispatch_guard={"reason": "recent_success", "recovery": "Re-queue it", "command": ""},
     )
-    held = [d for d in diags if d.kind == "respawn_guarded"][0]
+    held = next(d for d in diags if d.kind == "respawn_guarded")
     assert held.detail == "Re-queue it"
     assert [a for a in held.actions if a.kind == "cli_hint"] == []
 
