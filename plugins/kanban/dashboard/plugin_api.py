@@ -10,23 +10,21 @@ dispatcher's write txns); it carries its credential in the query string (browser
 from __future__ import annotations
 
 import asyncio
-import getpass
 import importlib
 import json
 import logging
+import re
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import asdict
-from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
 from fastapi import (
     APIRouter, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status as http_status)
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
 
 from hermes_cli import kanban_db
 from hermes_cli import kanban_workflow
@@ -37,9 +35,14 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
-from hermes_cli.kanban_dashboard import (
-    _CARD_SUMMARY_PREVIEW_CHARS, _active_lifecycle_phases, _attach_diagnostics, _attachment_dict,
-    _compute_task_diagnostics, _link_tasks, _links_for, _placeholders, _run_estimate, _task_dict,
+from plugins.kanban.dashboard.contracts import (
+    CreateTaskBody, UpdateTaskBody, BulkTaskBody, CommentBody,
+    LinkBody, TerminateRunBody, ReclaimBody, SpecifyBody,
+    ReassignBody, EstimateBody, CreateBoardBody, RenameBoardBody,
+    ExportBoardBody, ImportBoardBody, DescribeBody, DescribeAutoBody,
+    DecomposeBody, OrchestrationSettingsBody,
+    _board_display_kwargs, _conflict, _dashboard_author, _errors_to_500, _map_errors,
+    _require, _require_ok, _since_param, _value_error_400,
 )
 
 log = logging.getLogger(__name__)
@@ -47,48 +50,6 @@ log = logging.getLogger(__name__)
 router = APIRouter()
 
 _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
-
-
-# --- Attribution ------------------------------------------------------------
-
-#: Login providers whose Session is a shared credential rather than a person
-#: (``plugins/dashboard_auth/session_token``: ``HERMES_DASHBOARD_SESSION_TOKEN``).
-_NON_PERSON_LOGIN_PROVIDERS = frozenset({"session-token"})
-
-
-def _dashboard_author(request: Request, client_author: Optional[str] = None) -> str:
-    """Author for a write made through the dashboard API.
-
-    A verified login wins over any client-supplied name: the dashboard auth
-    middleware puts the provider-verified ``Session`` on ``request.state.session``
-    for every authenticated request, and its display name / user id come
-    from the identity provider, not from the browser — so a shared self-hosted
-    dashboard can attribute comments, uploads and new tasks to whoever actually
-    signed in, and a client cannot spoof another user by sending a different
-    ``author``. Loopback mode (``auth_required`` False) has no interactive
-    identity: there the client-supplied name is kept as today, and a write that
-    names nobody is the person signed in to the machine hosting the board, so a
-    human's note never reads as an app label such as ``dashboard``. The deployment
-    session token's ``Session`` names a shared credential, not a person, so a caller
-    on it is treated like loopback.
-    """
-    session = getattr(request.state, "session", None)
-    if session is not None and getattr(session, "provider", "") not in _NON_PERSON_LOGIN_PROVIDERS:
-        # Comments are worker task context sent to model providers: never an email address.
-        # Self-hosted OIDC falls back to the email for display_name, so strip any to its local part.
-        for attr in ("display_name", "user_id"):
-            value = str(getattr(session, attr, "") or "").strip().partition("@")[0].strip()
-            if value:
-                return value
-    return (client_author or "").strip() or _host_user() or "dashboard"
-
-
-def _host_user() -> str:
-    """The OS account running this gateway, or ``""`` when it has no name (a bare container uid)."""
-    try:
-        return getpass.getuser().strip()
-    except (KeyError, OSError):
-        return ""
 
 
 # --- Connection / board helpers ---------------------------------------------
@@ -157,13 +118,6 @@ def _with_board_pinned(board: Optional[str], fn: Callable[[], Any]) -> Any:
         return fn()
 
 
-def _require(getter: Callable, conn: sqlite3.Connection, ident, label: str):
-    obj = getter(conn, ident)
-    if obj is None:
-        raise HTTPException(status_code=404, detail=f"{label} {ident} not found")
-    return obj
-
-
 def _run_aux(board: Optional[str], module: str, fn: str, task_id: str, author: Optional[str]) -> Any:
     """Run a slow auxiliary-LLM task helper (``hermes_cli.<module>.<fn>``) with the board pinned;
     the module is imported lazily so a missing aux client can't break plugin load."""
@@ -180,40 +134,278 @@ def _require_run(conn: sqlite3.Connection, run_id: int) -> kanban_db.Run:
     return _require(kanban_db.get_run, conn, run_id, "run")
 
 
-def _require_ok(ok: bool) -> None:
-    """404 when a kanban_db mutator reports the task vanished mid-request."""
-    if not ok:
-        raise HTTPException(status_code=404, detail="task not found")
-
-
-def _conflict(detail: str) -> HTTPException:
-    return HTTPException(status_code=409, detail=detail)
-
-
-@contextmanager
-def _map_errors(status: int, *types: type[BaseException]) -> Iterator[None]:
-    """Map the given exception types to ``HTTPException(status, str(exc))``."""
-    try:
-        yield
-    except types as e:
-        raise HTTPException(status_code=status, detail=str(e))
-
-
-_value_error_400 = partial(_map_errors, 400, ValueError)  # domain-layer validation refusals
-
-
-@contextmanager
-def _errors_to_500(prefix: str) -> Iterator[None]:
-    """Map any unexpected exception to ``500 "<prefix>: <exc>"``; HTTPExceptions pass through."""
-    try:
-        yield
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"{prefix}: {exc}")
-
-
 # --- Serialization helpers --------------------------------------------------
+
+_CARD_SUMMARY_PREVIEW_CHARS = 200
+_ACTIVE_LIFECYCLE_PHASE_UNSET = object()
+
+
+def _task_dict(
+    task: kanban_db.Task,
+    *,
+    latest_summary: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
+    lifecycle_state: Optional[dict[str, Any]] = None,
+    dependency_state: Optional[dict[str, Any]] = None,
+    active_lifecycle_phase: Any = _ACTIVE_LIFECYCLE_PHASE_UNSET,
+    current_run_started_at: Optional[int] = None,
+) -> dict[str, Any]:
+    d = asdict(task)
+    try:
+        d["age"] = kanban_db.task_age(task)
+    except Exception:  # health: allow BLE001 -- age is optional; a broken timestamp must not hide the card
+        d["age"] = {
+            "created_age_seconds": None,
+            "started_age_seconds": None,
+            "time_to_complete_seconds": None,
+        }
+    d["latest_summary"] = latest_summary
+    if conn is not None:
+        d["lifecycle"] = (
+            lifecycle_state
+            if lifecycle_state is not None
+            else kanban_db.get_lifecycle_state(conn, task.id)
+        )
+        d["dependencies"] = (
+            dependency_state
+            if dependency_state is not None
+            else kanban_db.evaluate_dependencies(conn, task.id)
+        )
+        if active_lifecycle_phase is _ACTIVE_LIFECYCLE_PHASE_UNSET:
+            if task.status == "running" and task.current_run_id:
+                active_lifecycle_phase = kanban_db._retry_status_for_run(
+                    conn, task.id, task.current_run_id,
+                )
+            elif task.status == "blocked":
+                active_lifecycle_phase = kanban_db._resume_status_from_events(conn, task.id)
+    if (
+        active_lifecycle_phase is not _ACTIVE_LIFECYCLE_PHASE_UNSET
+        and active_lifecycle_phase is not None
+    ):
+        d["active_lifecycle_phase"] = active_lifecycle_phase
+    # Start of the current task_runs row (``tasks.started_at`` is the FIRST-EVER
+    # start; after a retry the run clock must tick from the fresh run).
+    d["current_run_started_at"] = current_run_started_at
+    return d
+
+
+def _active_lifecycle_phases(
+    conn: sqlite3.Connection, tasks: list[kanban_db.Task],
+) -> dict[str, str]:
+    current = {
+        task.id: int(task.current_run_id)
+        for task in tasks
+        if task.status == "running" and task.current_run_id
+    }
+    phases: dict[str, str] = {
+        task.id: "review"
+        for task in tasks
+        if (
+            task.status == "blocked"
+            and kanban_db._resume_status_from_events(conn, task.id) == "review"
+        )
+    }
+    if not current:
+        return phases
+    ids = list(current)
+    run_ids = list(current.values())
+    rows = conn.execute(
+        "SELECT task_id, run_id, payload FROM task_events "
+        f"WHERE task_id IN ({_placeholders(ids)}) "
+        f"AND run_id IN ({_placeholders(run_ids)}) "
+        "AND kind != 'heartbeat' AND kind = 'claimed' ORDER BY task_id DESC, id DESC",
+        (*ids, *run_ids),
+    ).fetchall()
+    for row in rows:
+        task_id = row["task_id"]
+        if task_id in phases or int(row["run_id"] or 0) != current.get(task_id):
+            continue
+        if kanban_db._json_dict(row["payload"]).get("source_status") == "review":
+            phases[task_id] = "review"
+    return phases
+
+
+def _attachment_dict(a: kanban_db.Attachment) -> dict[str, Any]:
+    """``stored_path`` is the absolute on-disk path workers read; UI downloads by ``id``."""
+    return {
+        "id": a.id, "task_id": a.task_id, "filename": a.filename, "content_type": a.content_type,
+        "size": a.size, "uploaded_by": a.uploaded_by, "stored_path": a.stored_path, "created_at": a.created_at}
+
+
+def _placeholders(ids: list) -> str:
+    return ",".join(["?"] * len(ids))
+
+
+def _compute_task_diagnostics(
+    conn: sqlite3.Connection, task_ids: Optional[list[str]] = None,
+    *, board: Optional[str] = None,
+) -> dict[str, list[dict]]:
+    """``{task_id: [diagnostic_dict, ...]}`` (tasks with none omitted) via three aggregate
+    queries (tasks, events, runs) — slurps the board; paginate if profiling shows a hotspot."""
+    if task_ids is not None and not task_ids:
+        return {}
+    from hermes_cli.config import load_config  # health: allow PLC0415 -- load profile config only for diagnostics
+    diag_config = kd.config_from_runtime_config(load_config())
+    if task_ids is not None:
+        rows = conn.execute(f"SELECT * FROM tasks WHERE id IN ({_placeholders(task_ids)})", tuple(task_ids)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM tasks WHERE status != 'archived'").fetchall()
+    if not rows:
+        return {}
+    row_ids = [r["id"] for r in rows]
+
+    task_filter = f"task_id IN ({_placeholders(row_ids)})"
+
+    def _rows_by_task(query: str) -> dict[str, list]:
+        by_task: dict[str, list] = {tid: [] for tid in row_ids}
+        for row in conn.execute(query, row_ids):
+            by_task[row["task_id"]].append(row)
+        return by_task
+
+    # Liveness rules use tasks.last_heartbeat_at. The partial index skips the
+    # heartbeat log while preserving arrival order within each card's history.
+    events_by_task = _rows_by_task(
+        f"SELECT * FROM task_events WHERE {task_filter} AND kind != 'heartbeat' ORDER BY task_id, id")
+    runs_by_task = _rows_by_task(f"SELECT * FROM task_runs WHERE {task_filter} ORDER BY id")
+    graph_by_task = kanban_db.task_graph_contexts(conn, row_ids)
+    # One batched projection for the whole board: a per-task call would add a
+    # query set per card to every /board and /diagnostics request.
+    guards_by_task = kanban_db.get_dispatch_guards(conn, row_ids, board=board)
+    out: dict[str, list[dict]] = {}
+    for r in rows:
+        tid = r["id"]
+        diags = kd.compute_task_diagnostics(
+            r, events_by_task[tid], runs_by_task[tid], config=diag_config, graph=graph_by_task.get(tid),
+            dispatch_guard=guards_by_task.get(tid))
+        if diags:
+            out[tid] = [d.to_dict() for d in diags]
+    return out
+
+
+def _warnings_summary_from_diagnostics(diagnostics: list[dict]) -> Optional[dict]:
+    """Compact card badge summary ``{count, kinds, latest_at, highest_severity}``; None when empty."""
+    if not diagnostics:
+        return None
+    kinds: dict[str, int] = {}
+    count = latest = 0
+    highest_idx, highest_sev = -1, None
+    for d in diagnostics:
+        n = d.get("count", 1)
+        kinds[d["kind"]] = kinds.get(d["kind"], 0) + n
+        count += n
+        latest = max(latest, d.get("last_seen_at") or 0)
+        sev = d.get("severity")
+        if sev in kd.SEVERITY_ORDER and kd.SEVERITY_ORDER.index(sev) > highest_idx:
+            highest_idx, highest_sev = kd.SEVERITY_ORDER.index(sev), sev
+    return {"count": count, "kinds": kinds, "latest_at": latest, "highest_severity": highest_sev}
+
+
+def _attach_diagnostics(task_d: dict, diags: Optional[list[dict]]) -> None:
+    """Full list in the payload (drawer renders without a second round-trip); card badge gets the summary."""
+    if diags:
+        task_d["diagnostics"] = diags
+        task_d["warnings"] = _warnings_summary_from_diagnostics(diags)
+
+
+def _links_for(conn: sqlite3.Connection, task_id: str) -> dict[str, Any]:
+    """Return ids plus typed requirement metadata for a task's graph edges."""
+    edges = [
+        {
+            "parent_id": row["parent_id"],
+            "child_id": row["child_id"],
+            "requirement": row["requirement"],
+        }
+        for row in conn.execute(
+            "SELECT parent_id, child_id, requirement FROM task_links "
+            "WHERE parent_id = ? OR child_id = ? ORDER BY parent_id, child_id",
+            (task_id, task_id),
+        )
+    ]
+    return {
+        "parents": [edge["parent_id"] for edge in edges if edge["child_id"] == task_id],
+        "children": [edge["child_id"] for edge in edges if edge["parent_id"] == task_id],
+        "edges": edges,
+    }
+
+
+def _link_tasks(conn: sqlite3.Connection, links: dict[str, list[str]]) -> list[dict]:
+    """One {id, title, status} row per linked task, so UIs can render titles
+    instead of raw ids. Dropped/foreign rows are simply absent — callers fall
+    back to the id."""
+    rows = []
+    for task_id in dict.fromkeys([*links["parents"], *links["children"]]):
+        task = kanban_db.get_task(conn, task_id)
+        if task:
+            rows.append({"id": task.id, "title": task.title, "status": task.status})
+    return rows
+
+
+# Estimate: rough token/complexity read via the auxiliary model. NOT a dollar cost.
+_ESTIMATE_SYSTEM_PROMPT = (
+    "You estimate how much work an autonomous coding agent will spend on a "
+    "kanban task. Given the task title and description, respond with STRICT "
+    "JSON only (no prose, no code fence):\n"
+    '{"est_tokens": <integer total tokens across the whole run>, '
+    '"complexity": "S"|"M"|"L", '
+    '"rationale": "<one short sentence>"}\n'
+    "Base the token figure on a realistic multi-turn agent run (reading files, "
+    "tool calls, edits, retries) — not a single reply. S≈small/localized, "
+    "M≈multi-file, L≈broad or ambiguous. Be honest that this is a rough guess.")
+
+
+def _cap(s: Optional[str], n: int) -> str:
+    s = (s or "").strip()
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def _run_estimate(title: str, body: Optional[str], *, task_id: Optional[str]) -> dict:
+    """Never raises — config/parse/API errors become ``{"ok": False, "reason"}`` so the UI renders them inline."""
+    if not (title or "").strip():
+        return {"ok": False, "reason": "a title is required to estimate"}
+    try:
+        from agent.auxiliary_client import call_llm  # health: allow PLC0415 -- model dependencies are optional outside estimation
+    except Exception:  # health: allow BLE001 -- optional client initialization failures are inline errors
+        return {"ok": False, "reason": "auxiliary client unavailable"}
+    user_msg = f"Title: {_cap(title, 400)}\n\nDescription:\n{_cap(body, 4000) or '(none)'}"
+    # Headless like specify/decompose's _call_aux: without a bound affinity scope the relay-affinity
+    # headers are omitted and the OpenCode Go relay answers 400 MissingSessionID (#112043). The
+    # create dialog has no task yet, so it shares one stable key.
+    from agent.portal_tags import get_affinity_scope, reset_affinity_scope, set_affinity_scope  # health: allow PLC0415 -- load with optional model client
+    affinity_token = None if get_affinity_scope() else set_affinity_scope(f"kanban:{task_id or 'estimate'}")
+    try:
+        resp = call_llm(
+            task="kanban_estimator",
+            messages=[{"role": "system", "content": _ESTIMATE_SYSTEM_PROMPT}, {"role": "user", "content": user_msg}],
+            temperature=0.0, max_tokens=300, timeout=60)
+    except Exception as exc:  # health: allow BLE001 -- report provider failure without leaking its payload
+        return {"ok": False, "reason": f"LLM error: {type(exc).__name__}"}
+    finally:
+        if affinity_token is not None:
+            reset_affinity_scope(affinity_token)
+    try:
+        raw = (resp.choices[0].message.content or "").strip()
+        model = getattr(resp, "model", None)
+    except (AttributeError, IndexError, TypeError):
+        raw, model = "", None
+
+    # Same tolerant JSON-blob extraction the specifier uses.
+    try:
+        m = None if raw.lstrip().startswith("{") else re.search(r"\{.*\}", raw, re.DOTALL)
+        obj = json.loads(m.group(0) if m else raw)
+        parsed = obj if isinstance(obj, dict) else None
+    except (TypeError, ValueError):
+        parsed = None
+    if not parsed:
+        return {"ok": False, "reason": "could not parse an estimate from the model"}
+    try:
+        est_tokens = int(parsed.get("est_tokens") or 0)
+    except (TypeError, ValueError):
+        est_tokens = 0
+    complexity = str(parsed.get("complexity") or "").strip().upper()
+    return {
+        "ok": True, "est_tokens": est_tokens, "complexity": complexity if complexity in {"S", "M", "L"} else None,
+        "rationale": str(parsed.get("rationale") or "").strip() or None, "model": model}
+
 
 # Dashboard columns, left-to-right ("archived" is a filter toggle, not a column), from the
 # one workflow definition. A status missing here gets mis-bucketed into ``todo``.
@@ -359,28 +551,6 @@ def get_task(
 
 # --- POST /tasks ------------------------------------------------------------
 
-class CreateTaskBody(BaseModel):
-    title: str
-    body: Optional[str] = None
-    assignee: Optional[str] = None
-    tenant: Optional[str] = None
-    priority: int = 0
-    workspace_kind: Optional[str] = None  # None = scratch, or the board project's worktree when scoped
-    workspace_path: Optional[str] = None
-    parents: list[str] = Field(default_factory=list)
-    triage: bool = False
-    idempotency_key: Optional[str] = None
-    max_runtime_seconds: Optional[int] = None
-    skills: Optional[list[str]] = None
-    goal_mode: bool = False
-    goal_max_turns: Optional[int] = None
-    model_override: Optional[str] = None
-    provider_override: Optional[str] = None
-    reasoning_effort: Optional[str] = None
-    lifecycle_contract: Optional[dict] = None
-    project_id: Optional[str] = None  # None inherits the board's scoped project (if any)
-
-
 @router.post("/tasks")
 def create_task(payload: CreateTaskBody, request: Request, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn), _value_error_400():
@@ -487,57 +657,6 @@ def remove_attachment(attachment_id: int, board: Optional[str] = Query(None)):
 
 
 # --- PATCH /tasks/:id  and  POST /tasks/bulk ---------------------------------
-
-class UpdateTaskBody(BaseModel):
-    status: Optional[str] = None
-    assignee: Optional[str] = None
-    priority: Optional[int] = None
-    title: Optional[str] = None
-    body: Optional[str] = None
-    result: Optional[str] = None
-    block_reason: Optional[str] = None
-    # Handoff fields forwarded to complete_task on -> 'done' (parity with ``hermes kanban complete``).
-    summary: Optional[str] = None
-    metadata: Optional[dict] = None
-    verdict: Optional[str] = None
-    lifecycle_contract: Optional[dict] = None
-    expected_version: Optional[int] = None
-    reason: Optional[str] = None
-    # Same CAS requeue transitions as the CLI/tool. ``transition`` always means
-    # "the user explicitly acknowledged this", so it never rides along with the
-    # dashboard's default expected_version/reason.
-    transition: Optional[str] = None
-    # The PR URLs the operator is authorizing; required with a
-    # ``continue_existing_pr`` transition and matched against the task.
-    authorized_pr_urls: Optional[list[str]] = None
-    # In a PATCH ``None`` means "field not sent", so ``clear_*=True`` is the explicit clear signal.
-    # ``reasoning_effort="none"`` is a VALUE (thinking off); it is cleared separately so
-    # dropping a model override doesn't silently reset the depth.
-    model_override: Optional[str] = None
-    provider_override: Optional[str] = None
-    clear_model_override: bool = False
-    reasoning_effort: Optional[str] = None
-    clear_reasoning_effort: bool = False
-
-
-class BulkTaskBody(BaseModel):
-    ids: list[str]
-    status: Optional[str] = None
-    assignee: Optional[str] = None  # "" or None = unassign
-    priority: Optional[int] = None
-    archive: bool = False
-    result: Optional[str] = None
-    summary: Optional[str] = None
-    metadata: Optional[dict] = None
-    verdict: Optional[str] = None
-    reclaim_first: bool = False
-    # Same semantics as UpdateTaskBody.
-    model_override: Optional[str] = None
-    provider_override: Optional[str] = None
-    clear_model_override: bool = False
-    reasoning_effort: Optional[str] = None
-    clear_reasoning_effort: bool = False
-
 
 class _StatusRejected(Exception):
     """A status the dashboard may not set via this path; the message is user-facing."""
@@ -944,11 +1063,6 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
 
 # --- Comments / links -------------------------------------------------------
 
-class CommentBody(BaseModel):
-    body: str
-    author: Optional[str] = None
-
-
 @router.post("/tasks/{task_id}/comments")
 def add_comment(task_id: str, payload: CommentBody, request: Request, board: Optional[str] = Query(None)):
     if not payload.body.strip():
@@ -957,15 +1071,6 @@ def add_comment(task_id: str, payload: CommentBody, request: Request, board: Opt
         _require_task(conn, task_id)
         kanban_db.add_comment(conn, task_id, author=_dashboard_author(request, payload.author), body=payload.body)
         return {"ok": True}
-
-
-class LinkBody(BaseModel):
-    parent_id: str
-    child_id: str
-    requirement: Optional[str] = None
-    expected_parent_version: Optional[int] = None
-    expected_child_version: Optional[int] = None
-    reason: Optional[str] = None
 
 
 @router.post("/links")
@@ -1154,10 +1259,6 @@ def inspect_run_endpoint(run_id: int, board: Optional[str] = _BOARD_Q):
         return {"run_id": run_id, "alive": True, "pid": pid, "error": "access denied"}
 
 
-class TerminateRunBody(BaseModel):
-    reason: Optional[str] = None
-
-
 @router.post("/runs/{run_id}/terminate")
 def terminate_run_endpoint(run_id: int, payload: TerminateRunBody, board: Optional[str] = _BOARD_Q):
     """Terminate an in-flight run via ``reclaim_task`` (same SIGTERM->SIGKILL flow, bookkeeping
@@ -1177,10 +1278,6 @@ def terminate_run_endpoint(run_id: int, payload: TerminateRunBody, board: Option
 
 # --- Recovery actions — reclaim / specify / reassign / estimate -------------
 
-class ReclaimBody(BaseModel):
-    reason: Optional[str] = None
-
-
 @router.post("/tasks/{task_id}/reclaim")
 def reclaim_task_endpoint(task_id: str, payload: ReclaimBody, board: Optional[str] = Query(None)):
     """Release an active worker claim without waiting for the claim TTL
@@ -1191,25 +1288,12 @@ def reclaim_task_endpoint(task_id: str, payload: ReclaimBody, board: Optional[st
         return {"ok": True, "task_id": task_id}
 
 
-class SpecifyBody(BaseModel):
-    """Only the author is configurable; model + prompt come from
-    ``auxiliary.triage_specifier`` in config.yaml, same as the CLI."""
-
-    author: Optional[str] = None
-
-
 @router.post("/tasks/{task_id}/specify")
 def specify_task_endpoint(task_id: str, payload: SpecifyBody, board: Optional[str] = Query(None)):
     """Flesh out a triage task via the auxiliary LLM (``hermes kanban specify``). Non-OK is NOT
     an HTTP error — the UI renders the reason inline. Sync ``def`` → runs in the threadpool."""
     outcome = _run_aux(board, "kanban_specify", "specify_task", task_id, payload.author)
     return {"ok": bool(outcome.ok), "task_id": outcome.task_id, "reason": outcome.reason, "new_title": outcome.new_title}
-
-
-class ReassignBody(BaseModel):
-    profile: Optional[str] = None  # "" or None = unassign
-    reclaim_first: bool = False
-    reason: Optional[str] = None
 
 
 @router.post("/tasks/{task_id}/reassign")
@@ -1224,11 +1308,6 @@ def reassign_task_endpoint(task_id: str, payload: ReassignBody, board: Optional[
                 f"cannot reassign {task_id}: unknown id, or still "
                 "running (pass reclaim_first=true to release the claim first)")
         return {"ok": True, "task_id": task_id, "assignee": payload.profile or None}
-
-
-class EstimateBody(BaseModel):
-    title: str = ""
-    body: Optional[str] = None
 
 
 @router.post("/estimate")
@@ -1411,52 +1490,6 @@ def model_options():
 
 
 # --- Boards CRUD (multi-project support) --------------------------------------
-
-class CreateBoardBody(BaseModel):
-    slug: str
-    name: Optional[str] = None
-    description: Optional[str] = None
-    icon: Optional[str] = None
-    color: Optional[str] = None
-    default_workdir: Optional[str] = None
-    # Project (id or slug) scoping the board: default_workdir mirrors its primary repo, tasks inherit it.
-    project_id: Optional[str] = None
-    # Agent whose projects.db holds project_id (any agent's, from GET /projects?all_agents=1); omitted =
-    # the requesting agent's, unrecorded, as before.
-    project_profile: Optional[str] = None
-    switch: bool = False
-
-
-class RenameBoardBody(BaseModel):
-    name: Optional[str] = None
-    description: Optional[str] = None
-    icon: Optional[str] = None
-    color: Optional[str] = None
-    # For both fields: ``None`` = leave unchanged; "" = clear; value = validate/resolve + set.
-    default_workdir: Optional[str] = None
-    project_id: Optional[str] = None
-    project_profile: Optional[str] = None  # owner of project_id (see CreateBoardBody)
-
-
-# Board transfer exchanges filesystem PATHS, not bytes (same contract as profile export/import):
-# clients run the native save/open dialog on the machine hosting the backend.
-
-class ExportBoardBody(BaseModel):
-    output: str = ""  # empty → staging path under the kanban root
-    attachments: bool = True
-    logs: bool = False
-
-
-class ImportBoardBody(BaseModel):
-    archive: str  # path to a board .tar.gz on the backend's filesystem
-    slug: Optional[str] = None  # override the archive's slug; collisions auto-suffix
-    switch: bool = False
-
-
-def _board_display_kwargs(p: BaseModel) -> dict[str, Any]:
-    """Display-metadata fields shared by create_board / write_board_metadata."""
-    return {"name": p.name, "description": p.description, "icon": p.icon, "color": p.color}
-
 
 def _resolve_project(
     ref: Optional[str], owner: Optional[str] = None,
@@ -1686,14 +1719,6 @@ def switch_board(slug: str):
 
 # --- Profile metadata & description editing (kanban orchestrator) ------------
 
-class DescribeBody(BaseModel):
-    description: Optional[str] = None  # explicit user-authored text
-
-
-class DescribeAutoBody(BaseModel):
-    overwrite: bool = False
-
-
 @router.get("/profiles")
 def list_profile_roster():
     """Every installed profile with its description (profiles without one are
@@ -1739,10 +1764,6 @@ def auto_describe_profile(profile_name: str, payload: DescribeAutoBody):
 
 # --- Decompose (built-in decomposer fan-out) ----------------------------------
 
-class DecomposeBody(BaseModel):
-    author: Optional[str] = None
-
-
 @router.post("/tasks/{task_id}/decompose")
 def decompose_task_endpoint(task_id: str, payload: DecomposeBody, board: Optional[str] = Query(None)):
     """Fan a triage task out into child tasks via the auxiliary LLM (``hermes kanban decompose``).
@@ -1755,13 +1776,6 @@ def decompose_task_endpoint(task_id: str, payload: DecomposeBody, board: Optiona
 
 # --- Orchestration settings (kanban.orchestrator_profile / default_assignee /
 #     auto_decompose / auto_promote_children) ----------------------------------
-
-class OrchestrationSettingsBody(BaseModel):
-    orchestrator_profile: Optional[str] = None
-    default_assignee: Optional[str] = None
-    auto_decompose: Optional[bool] = None
-    auto_promote_children: Optional[bool] = None
-
 
 _PROFILE_SETTINGS = ("orchestrator_profile", "default_assignee")
 
@@ -1842,23 +1856,6 @@ def set_orchestration_settings(payload: OrchestrationSettingsBody):
 
 # Event tail poll interval: WAL + 300 ms polling is the simplest robust approach (negligible CPU).
 _EVENT_POLL_SECONDS = 0.3
-
-
-def _since_param(ws: WebSocket) -> Optional[int]:
-    """The client's event cursor, or None when it sent none (or garbage).
-
-    None starts the stream at the board's current tail. Only an explicit
-    ``since`` replays history — including ``since=0``. A client that just
-    opened the board already holds the snapshot; replaying every
-    ``task_events`` row (200 per 300 ms) turned each open into a refetch storm.
-    """
-    raw = ws.query_params.get("since")
-    if raw is None or not str(raw).strip():
-        return None
-    try:
-        return max(0, int(raw))
-    except (TypeError, ValueError):
-        return None
 
 
 def _ws_board(raw: Optional[str]) -> Optional[str]:

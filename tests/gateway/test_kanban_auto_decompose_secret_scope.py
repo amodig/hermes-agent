@@ -29,7 +29,7 @@ from hermes_cli.kanban_runtime import prospective_identity
 
 def _dispatcher():
     settings = kwd._DispatcherSettings(60.0, None, None, 2, 0, True, None, None)
-    return kwd._KanbanDispatcher(SimpleNamespace(DEFAULT_BOARD="default"), settings)
+    return kwd._KanbanDispatcher(kb, settings)
 
 
 def test_auto_decompose_tick_reads_launch_profile_secrets_under_multiplex(monkeypatch, tmp_path):

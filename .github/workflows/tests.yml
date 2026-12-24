@@ -70,10 +70,13 @@ jobs:
           if [ "$(systemctl show systemd-oomd.service -p LoadState --value)" = not-found ]; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends systemd-oomd
-            # The package starts oomd before dpkg processes the D-Bus trigger.
-            sudo systemctl restart systemd-oomd.service
           fi
-          # Unit state alone does not prove the unprivileged boundary check can read the dump.
+          # On this disposable runner, prevent pressure in one worker from killing sibling scopes.
+          manager="user@$(id -u).service"
+          sudo systemctl set-property --runtime "$manager" ManagedOOMMemoryPressure=auto
+          test "$(systemctl show "$manager" -p ManagedOOMMemoryPressure --value)" = auto
+          # Reload after package activation and check the same unprivileged view as the tests.
+          sudo systemctl restart systemd-oomd.service
           timeout 15s oomctl --no-pager dump >/dev/null
 
       - name: Set up locked Python and test dependencies
