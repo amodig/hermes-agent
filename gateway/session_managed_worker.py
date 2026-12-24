@@ -29,15 +29,14 @@ STOP_ACK_SECONDS = 30
 # How long a lost attempt's board note may hold up settling its admission (the note is
 # advisory; a busy board's write finishes in the background).
 LOSS_RECORD_WAIT_S = 10
-# Own session (POSIX): a worker whose owner died kills its whole group (managed_worker
-# _die_with_owner), at once or, with gateway.detached_workers, once no new owner reattached it
-# within its grace; on Windows it exits itself.
-# detached-spawn: ok — covered: the worker kills its own group when no owner holds it (_die_with_owner)
+
+
 class _WorkerPopen(TypedDict):
     start_new_session: bool
     close_fds: bool
 
 
+# detached-spawn: ok — _die_with_owner kills the POSIX group if no owner reattaches; on Windows the worker exits itself.
 WORKER_POPEN: _WorkerPopen = {'start_new_session': True, 'close_fds': True}
 
 logger = logging.getLogger(__name__)
