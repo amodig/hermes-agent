@@ -114,6 +114,16 @@ def _scrub_local_state(conn: sqlite3.Connection) -> None:
     conn.execute("UPDATE task_runs SET claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL")
     _scrub_handoff_paths(conn)
 
+_SCRUB_KEYS = ("branch_name", "workspace_path", "patch_artifact")
+
+
+def _pop_scrub_keys(mapping: dict, keys: tuple[str, ...] = _SCRUB_KEYS) -> bool:
+    """Drop exporter-local path keys in place; True when any was present."""
+    before = len(mapping)
+    for key in keys:
+        mapping.pop(key, None)
+    return len(mapping) != before
+
 
 def _scrub_handoff_paths(conn: sqlite3.Connection) -> None:
     """Remove exporter-local paths from durable handoff records."""
@@ -126,15 +136,10 @@ def _scrub_handoff_paths(conn: sqlite3.Connection) -> None:
             continue
         if not isinstance(payload, dict):
             continue
-        changed = False
-        for key in ("branch_name", "workspace_path", "patch_artifact"):
-            if payload.pop(key, None) is not None:
-                changed = True
+        changed = _pop_scrub_keys(payload)
         routing = payload.get("lifecycle_routing")
         if isinstance(routing, dict):
-            for key in ("branch_name", "workspace_path", "patch_artifact"):
-                if routing.pop(key, None) is not None:
-                    changed = True
+            changed = _pop_scrub_keys(routing) or changed
         if changed:
             conn.execute(
                 "UPDATE task_runs SET metadata = ? WHERE id = ?",
@@ -151,20 +156,13 @@ def _scrub_handoff_paths(conn: sqlite3.Connection) -> None:
             continue
         if not isinstance(payload, dict):
             continue
-        changed = False
-        for key in ("branch_name", "workspace_path", "patch_artifact"):
-            if payload.pop(key, None) is not None:
-                changed = True
+        changed = _pop_scrub_keys(payload)
         legacy = payload.get("legacy_handoff")
         if isinstance(legacy, dict):
-            for key in ("branch_name", "workspace_path", "patch_artifact"):
-                if legacy.pop(key, None) is not None:
-                    changed = True
+            changed = _pop_scrub_keys(legacy) or changed
         workspace = payload.get("workspace")
         if isinstance(workspace, dict):
-            for key in ("branch", "path"):
-                if workspace.pop(key, None) is not None:
-                    changed = True
+            changed = _pop_scrub_keys(workspace, ("branch", "path")) or changed
         if changed:
             conn.execute(
                 "UPDATE task_events SET payload = ? WHERE id = ?",

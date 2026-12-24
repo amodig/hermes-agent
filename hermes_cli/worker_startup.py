@@ -224,7 +224,7 @@ def worker_startup_available() -> bool:
         # capability from supported workers. The authenticated grant is the
         # boundary, and ``_authorize`` re-checks it against the current process.
         return True
-    except Exception:
+    except Exception:  # health: allow BLE001 -- unreadable startup authority must not enable execution
         return False
 
 
@@ -252,13 +252,13 @@ def _authorize() -> WorkerGrantContext:
         raise WorkerStartupUnavailable("loaded runtime no longer matches the grant")
     try:
         assert_runtime_import_root(expected=grant.runtime_identity, identity=frozen)
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- a failed runtime probe must deny startup
         raise WorkerStartupUnavailable(f"loaded runtime is not the granted runtime: {exc}")
     from agent.delegation_context import is_delegated_child_process_context, is_dispatcher_owned_worker_context
 
     if is_delegated_child_process_context() or not is_dispatcher_owned_worker_context():
         raise WorkerStartupUnavailable("not a dispatcher-owned worker context")
-    if os.environ.get("HERMES_KANBAN_RUNTIME_GRANTED") != "1":
+    if os.environ.get("HERMES_KANBAN_RUNTIME_GRANTED") != "1":  # health: allow HX002 -- parent-to-child grant signal, not profile configuration
         raise WorkerStartupUnavailable("runtime grant flag is not set")
     if os.environ.get("HERMES_KANBAN_RUN_ID", "") != str(grant.run_id):
         raise WorkerStartupUnavailable("current run does not match the grant")
@@ -430,7 +430,7 @@ def _native_receipt(connection, grant, task, metadata):
     # recycled PID refuses instead of being repaired here.
     try:
         live = bool(kanban_db._claim_is_live(task))
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- unknown liveness must deny startup
         raise WorkerStartupUnavailable(f"worker liveness is unavailable: {exc}")
     if not live:
         raise WorkerStartupUnavailable("worker claim is not live")

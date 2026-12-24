@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# health: allow FILE_LINES -- worker bootstrap and immutable-generation checks must precede ordinary CLI startup and repair
 """Hermes CLI - Main entry point.
 
 Usage:
@@ -46,16 +47,22 @@ _bootstrap_root = os.path.realpath(os.path.join(os.path.dirname(__file__), os.pa
 if _bootstrap_root not in sys.path:
     sys.path.insert(0, _bootstrap_root)
 
-_early_runtime_argv = sys.argv[1:]
 from hermes_cli import _startup_fast
 
 # A literal ``~``/``$VAR`` in HERMES_HOME must become absolute before any reader.
 _startup_fast.normalize_hermes_home_env()
 
-if _early_runtime_argv in (["runtime-identity"], ["runtime-identity", "--json"], ["--runtime-identity"]):
+
+def _print_runtime_identity() -> bool:
+    if sys.argv[1:] not in (["runtime-identity"], ["runtime-identity", "--json"], ["--runtime-identity"]):
+        return False
     from hermes_cli.kanban_runtime import runtime_identity_json
 
     print(runtime_identity_json())
+    return True
+
+
+if _print_runtime_identity():
     raise SystemExit(0)
 
 # Startup-liveness watchdog: for gateway runs, arm BEFORE the heavy import
@@ -3043,22 +3050,44 @@ def _default_to_chat(args) -> None:
     cmd_chat(args)
 
 
-@survives_full_disk
-def main():
-    """Main entry point for hermes CLI."""
-    early_argv = sys.argv[1:]
-    if early_argv in (["runtime-identity"], ["runtime-identity", "--json"], ["--runtime-identity"]):
-        from hermes_cli.kanban_runtime import runtime_identity_json
+def _clean_mutable_installation():
+    from pm.paths import in_worker_generation
 
-        print(runtime_identity_json())
-        return
+    if not in_worker_generation():
+        from hermes_cli.kanban_runtime_generation import installation_mutation_lock
+
+        # Updater children must not wait for the parent waiting on their exit.
+        try:
+            with installation_mutation_lock(blocking=False):
+                try:
+                    _cleanup_quarantined_exes()
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).debug("Quarantine cleanup failed", exc_info=True)
+
+                # Checkout changed → sweep stale bytecode before resolving new source.
+                _sweep_stale_bytecode_if_checkout_changed()
+        except BlockingIOError:
+            pass
+
+
+def _verify_worker_bootstrap():
+    # health: allow HX002 -- the worker launcher requires verification before any command runs
     if os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH"):
         try:
             from hermes_cli.kanban_runtime import worker_bootstrap_post_import
             worker_bootstrap_post_import(wait_for_grant=False)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- any bootstrap failure must refuse dispatch with exit 78
             print(f"worker post-import verification refused: {exc}", file=sys.stderr)
             sys.exit(78)
+
+
+@survives_full_disk
+def main():
+    """Main entry point for hermes CLI."""
+    if _print_runtime_identity():
+        return
+    _verify_worker_bootstrap()
     _set_process_title()
     _warn_if_unsupervised_pid1()
     _advertise_agent_env()
@@ -3081,28 +3110,12 @@ def main():
     from agent.ssl_verify import install_truststore
 
     install_truststore()
-
-    # Sweep stale ``hermes.exe.old.*`` quarantine files from previous Windows
-    # updates. Immutable worker generations must never sweep their sealed files.
-    if not os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION"):
-        from hermes_cli.kanban_runtime_generation import installation_mutation_lock
-
-        # Updater children must not wait for the parent waiting on their exit.
-        try:
-            with installation_mutation_lock(blocking=False):
-                try:
-                    _cleanup_quarantined_exes()
-                except Exception:
-                    pass
-
-                # Checkout changed → sweep stale bytecode before resolving new source.
-                _sweep_stale_bytecode_if_checkout_changed()
-        except BlockingIOError:
-            pass
+    _clean_mutable_installation()
 
     _recover_update_debts_on_startup()  # owed fleet restarts, gateways a killed update paused
 
-    if _first_positional_argv() != "update" and not os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION"):
+    from pm.paths import in_worker_generation
+    if _first_positional_argv() != "update" and not in_worker_generation():
         from hermes_cli.boot_bootstrap import maybe_run_boot_bootstrap
         from pm.paths import install_root
         maybe_run_boot_bootstrap(install_root())

@@ -456,7 +456,7 @@ class Channel:
             # Rebinding a moved profile can fail before the handler runs. The caller still needs a reply.
             context = self._context_for_origin(origin) if self._context_for_origin else contextvars.copy_context()
             reply = context.run(run)
-        except BaseException as exc:  # a plugin may raise anything, SystemExit included
+        except BaseException as exc:  # health: allow BLE001 -- even SystemExit must produce a wire error reply
             if not isinstance(exc, Exception):
                 logger.warning("%s: request %s raised %s", self._name, message.get("method"),
                                type(exc).__name__)

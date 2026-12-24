@@ -955,6 +955,7 @@ def restore_interrupted_pull(project_root: Path | None = None, *, after_failure:
     looks exactly like git's own half-written file and is restored too, as is a user edit to a
     conflicted path or, on git < 2.38, to a path both sides of a custom-branch merge changed.
     """
+    # health: allow HX002 -- recovery runs before PM imports and must not mutate a sealed worker generation
     if os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION"):
         return False
     try:
@@ -1440,6 +1441,7 @@ def _count_failed_attempt(marker: Path) -> None:
 def recover_if_needed(project_root: Path | None = None, argv: list[str] | None = None, *, explicit: bool = False) -> bool:
     """Ask PM to restore dependencies before activation; leave failed requests retryable."""
     global _UPDATE_RETRY_RECOVERED
+    # health: allow HX002 -- never retry a dependency install inside a launcher-pinned generation
     if os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION"):
         return False
 

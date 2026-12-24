@@ -170,7 +170,7 @@ async def _open_connection(server: str, port: int, use_tls: bool, proxy_url: str
             raise ConnectionError("proxy-upstream-unavailable")
         if code != 200:
             raise ValueError("proxy-connect-failed")
-        await writer.start_tls(_ssl_ctx(True), server_hostname=server)
+        await writer.start_tls(ssl.create_default_context(), server_hostname=server)
         return reader, writer
     except BaseException:
         # Preserve the original rejection/TLS classification even if tunnel cleanup fails.
@@ -778,41 +778,7 @@ class IRCAdapter(BasePlatformAdapter):
         if {fold(channel) for channel in self.channel.split(",")} <= self._joined_channels:
             self._joined.set()
         if self.coordination:
-            if command == "CAP" and len(params) >= 3 and params[1] == "DEL":
-                removed = {cap.lstrip("-").split("=", 1)[0] for cap in params[-1].split()}
-                if removed & REQUIRED_CAPS:
-                    self._registration_error = "required-capability-removed"
-                    self._set_fatal_error("capability_removed", "IRC required capability removed", retryable=False)
-                    await self.disconnect()
-                    await self._notify_fatal_error()
-            elif command == "BATCH" and params:
-                if params[0].startswith("+"):
-                    self._batches.add(params[0][1:])
-                elif params[0].startswith("-"):
-                    self._batches.discard(params[0][1:])
-            elif command == "NICK" and _extract_nick(msg["prefix"]) == self._current_nick:
-                self._set_fatal_error("identity_changed", "IRC identity changed", retryable=False)
-                await self.disconnect()
-                await self._notify_fatal_error()
-            elif ((command == "PART" and params and params[0] == self.channel) or command == "QUIT"):
-                account = _extract_nick(msg["prefix"])
-                if account == self._current_nick:
-                    self._set_fatal_error("channel_left", "IRC coordination channel membership lost", retryable=False)
-                    await self.disconnect()
-                    await self._notify_fatal_error()
-                else:
-                    self._drop_peer(account)
-            elif command == "KICK" and len(params) >= 2 and params[0] == self.channel:
-                if params[1] == self._current_nick:
-                    self._set_fatal_error("channel_kicked", "IRC coordination channel membership lost", retryable=False)
-                    await self.disconnect()
-                    await self._notify_fatal_error()
-                else:
-                    self._drop_peer(params[1])
-            elif command == "NICK":
-                self._drop_peer(_extract_nick(msg["prefix"]))
-            elif command == "PRIVMSG" and len(params) == 2 and self.is_connected:
-                await self._handle_coordination(msg)
+            await self._handle_coordination_line(msg)
             return
         if command == "001":  # RPL_WELCOME — registration complete
             self._registered = True
@@ -830,6 +796,46 @@ class IRCAdapter(BasePlatformAdapter):
         elif command == "NICK" and params and _extract_nick(msg["prefix"]).lower() == self._current_nick.lower():
             self._current_nick = params[0]  # track our own nick changes
 
+    async def _handle_coordination_line(self, msg) -> None:
+        """Coordination-mode protocol handling: capability/batch bookkeeping, membership and identity
+        supervision, and authenticated PRIVMSG handoff. Ordinary chat dispatch never runs here."""
+        command, params = msg["command"], msg["params"]
+        if command == "CAP" and len(params) >= 3 and params[1] == "DEL":
+            removed = {cap.lstrip("-").split("=", 1)[0] for cap in params[-1].split()}
+            if removed & REQUIRED_CAPS:
+                self._registration_error = "required-capability-removed"
+                self._set_fatal_error("capability_removed", "IRC required capability removed", retryable=False)
+                await self.disconnect()
+                await self._notify_fatal_error()
+        elif command == "BATCH" and params:
+            if params[0].startswith("+"):
+                self._batches.add(params[0][1:])
+            elif params[0].startswith("-"):
+                self._batches.discard(params[0][1:])
+        elif command == "NICK" and _extract_nick(msg["prefix"]) == self._current_nick:
+            self._set_fatal_error("identity_changed", "IRC identity changed", retryable=False)
+            await self.disconnect()
+            await self._notify_fatal_error()
+        elif ((command == "PART" and params and params[0] == self.channel) or command == "QUIT"):
+            account = _extract_nick(msg["prefix"])
+            if account == self._current_nick:
+                self._set_fatal_error("channel_left", "IRC coordination channel membership lost", retryable=False)
+                await self.disconnect()
+                await self._notify_fatal_error()
+            else:
+                self._drop_peer(account)
+        elif command == "KICK" and len(params) >= 2 and params[0] == self.channel:
+            if params[1] == self._current_nick:
+                self._set_fatal_error("channel_kicked", "IRC coordination channel membership lost", retryable=False)
+                await self.disconnect()
+                await self._notify_fatal_error()
+            else:
+                self._drop_peer(params[1])
+        elif command == "NICK":
+            self._drop_peer(_extract_nick(msg["prefix"]))
+        elif command == "PRIVMSG" and len(params) == 2 and self.is_connected:
+            await self._handle_coordination(msg)
+
     def _warn_timestamp(self, account, category):
         now = time.monotonic()
         if now - self._timestamp_warning_at.get(category, float("-inf")) >= 60:
@@ -843,89 +849,120 @@ class IRCAdapter(BasePlatformAdapter):
                 or "!" not in msg["prefix"] or "batch" in tags or self._batches
                 or destination not in {self.channel, self.sasl_account} or "\x01" in text):
             return
+        server_time = self._admit_server_time(tags, account)
+        if server_time is None:
+            return
+        if text.startswith("!res"):
+            self._accept_peer_response(account, destination, text)
+            return  # even a malformed/unsolicited response is never work
+        if text.startswith("!hello"):
+            await self._accept_peer_hello(account, msg, destination, text)
+            return
+        if text.startswith("!note"):
+            await self._accept_peer_note(account, destination, text, tags, server_time)
+            return
+        await self._admit_consultation_request(account, nick, destination, text, tags, server_time)
+
+    def _admit_server_time(self, tags, account):
+        """Server-time envelope check; the timestamp string when admissible, else None."""
         if "time" not in tags:
             self._warn_timestamp(account, "missing")
-            return
+            return None
         try:
             stamp = datetime.datetime.fromisoformat(tags["time"])
             if stamp.tzinfo is None:
                 self._warn_timestamp(account, "naive")
-                return
+                return None
             sent = stamp.timestamp()
         except (ValueError, TypeError, OverflowError, OSError):
             self._warn_timestamp(account, "malformed")
-            return
+            return None
         now = time.time()
         if sent > now + 5:
             self._warn_timestamp(account, "future")
-            return
+            return None
         if sent < self._connection_started:
             self._warn_timestamp(account, "before-connection-start")
-            return
+            return None
         if sent < now - DEDUPE_SECONDS:
+            return None
+        return tags["time"]
+
+    def _accept_peer_response(self, account, destination, text):
+        """Fold a ``!res`` fragment into the pending outbound consultation, if it matches."""
+        if _CONSULTATIONS_ENABLED and self._outbound is not None:
+            assembly, future = self._outbound
+            if not future.done() and assembly.account == account and assembly.destination == destination:
+                peer = self._peers.get(account)
+                if peer is None or peer["address"] != assembly.address:
+                    future.set_result({"requestId": assembly.request_id, "error": "peer-changed"})
+                else:
+                    try:
+                        result = assembly.add(account, destination, text)
+                    except ValueError as exc:
+                        result = {"requestId": assembly.request_id, "error": str(exc)}
+                    if result is not None:
+                        future.set_result(settle_peer_result(result))
+
+    async def _accept_peer_hello(self, account, msg, destination, text):
+        """Record an authenticated peer hello; answer it only on the coordination channel."""
+        hello = parse_hello(text)
+        if hello is None or account == HUMAN_ACCOUNT:
             return
-        server_time = tags["time"]
-        if text.startswith("!res"):
-            if _CONSULTATIONS_ENABLED and self._outbound is not None:
-                assembly, future = self._outbound
-                if not future.done() and assembly.account == account and assembly.destination == destination:
-                    peer = self._peers.get(account)
-                    if peer is None or peer["address"] != assembly.address:
-                        future.set_result({"requestId": assembly.request_id, "error": "peer-changed"})
-                    else:
-                        try:
-                            result = assembly.add(account, destination, text)
-                        except ValueError as exc:
-                            result = {"requestId": assembly.request_id, "error": str(exc)}
-                        if result is not None:
-                            future.set_result(settle_peer_result(result))
-            return  # even a malformed/unsolicited response is never work
-        if text.startswith("!hello"):
-            hello = parse_hello(text)
-            if hello is None or account == HUMAN_ACCOUNT:
-                return
-            if not re.fullmatch(r"[^!\s]+![^@\s]+@\S+", msg["prefix"]):
-                return
-            try:
-                format_hello(hello["runtime"], hello["host"], hello["sessionId"], destination)
-            except ValueError:
-                return
-            self._record_peer(account, hello)
-            if destination == self.channel:
-                await self._reply_hello(account)  # A DM hello is recorded but never answered.
+        if not re.fullmatch(r"[^!\s]+![^@\s]+@\S+", msg["prefix"]):
             return
-        if text.startswith("!note"):
-            note = parse_note(text)
-            if note is None or destination != self.channel or account not in self._peers:
-                return
-            if note["target"] != "*" and note["target"] != self._address:
-                return
-            try:
-                format_note(note["id"], note["target"], note["text"], destination)
-            except ValueError:
-                return
-            if not self._admit_note(account, note["id"], tags.get("msgid")):
-                return
-            self._inbox.append({
-                "kind": "note", "id": note["id"], "account": account, "target": note["target"],
-                "serverTime": server_time, "text": note["text"], "untrusted": True})
-            logger.info("IRC advisory from %s; use irc_read", account)
+        try:
+            format_hello(hello["runtime"], hello["host"], hello["sessionId"], destination)
+        except ValueError:
             return
-        if not _CONSULTATIONS_ENABLED:
-            return  # Coordination is advisory-only; do not fall through to human chat.
+        self._record_peer(account, hello)
+        if destination == self.channel:
+            await self._reply_hello(account)  # A DM hello is recorded but never answered.
+
+    async def _accept_peer_note(self, account, destination, text, tags, server_time):
+        """Admit a validated advisory note into the untrusted inbox."""
+        note = parse_note(text)
+        if note is None or destination != self.channel or account not in self._peers:
+            return
+        if note["target"] != "*" and note["target"] != self._address:
+            return
+        try:
+            format_note(note["id"], note["target"], note["text"], destination)
+        except ValueError:
+            return
+        if not self._admit_note(account, note["id"], tags.get("msgid")):
+            return
+        self._inbox.append({
+            "kind": "note", "id": note["id"], "account": account, "target": note["target"],
+            "serverTime": server_time, "text": note["text"], "untrusted": True})
+        logger.info("IRC advisory from %s; use irc_read", account)
+
+    def _parse_consultation_request(self, account, destination, text):
+        """A structured request from a present peer, or synthesized prose from the human;
+        None when neither is admissible. Structured requests require agent presence; only
+        human prose may use DMs."""
         request = parse_request(text)
         if request is None:
             if account != HUMAN_ACCOUNT or text.startswith("!"):
-                return
+                return None
             question = text
             if destination == self.channel:
                 mention = re.match(rf"^(?:@{re.escape(self.nickname)}(?=\s|$)|{re.escape(self.nickname)}[:,])\s*(.*)$", text)
                 if not mention:
-                    return
+                    return None
                 question = mention[1]
-            request = (str(uuid.uuid4()), self._address or "", normalize_body(question))
-        elif destination != self.channel or account not in self._peers:
-            return  # Structured requests require agent presence; only human prose may use DMs.
+            return (str(uuid.uuid4()), self._address or "", normalize_body(question))
+        if destination != self.channel or account not in self._peers:
+            return None
+        return request
+
+    async def _admit_consultation_request(self, account, nick, destination, text, tags, server_time):
+        """Budget, dedupe, rate-limit and dispatch one admitted consultation request."""
+        if not _CONSULTATIONS_ENABLED:
+            return  # Coordination is advisory-only; do not fall through to human chat.
+        request = self._parse_consultation_request(account, destination, text)
+        if request is None:
+            return
         request_id, target, question = request
         if target != self._address or not question:
             return
@@ -1028,8 +1065,8 @@ class IRCAdapter(BasePlatformAdapter):
                         await asyncio.shield(task)
                     except asyncio.CancelledError:
                         continue
-                    except Exception:
-                        break  # A failed base task is finished; its worker has already unwound.
+                    except Exception:  # health: allow BLE001 -- the base task already unwound; the reap loop must finish teardown accounting, not raise
+                        break
 
     async def _extract_response_content(self, response, event, session_key, *, is_ephemeral_response, cleanup=None):
         if not self.coordination:
@@ -1147,7 +1184,7 @@ def check_requirements() -> bool:
         irc = irc_platform_config()
         server, channel = _server_channel(irc)
         return irc.enabled is True and bool(server and channel)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- requirements probe must answer bool for plugin discovery; any config-read failure means "not enabled"
         return False
 
 

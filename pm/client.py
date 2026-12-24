@@ -253,7 +253,7 @@ def _exchange(process, message, *, callbacks, pause_event):
 def _request(operation, arguments, *, callbacks=None, pause_event=None, project_root=None):
     from pm import receipt
     from pm.registry import package_definitions
-    if os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION") and operation in {"ensure", "sync_venv"}:
+    if paths.in_worker_generation() and operation in {"ensure", "sync_venv"}:
         raise InstallError(
             operation, "immutable worker generation",
             "install dependencies in the source installation, then launch a new worker",
@@ -328,7 +328,7 @@ def ensure(name, *, base_env=None, explicit=False, verify=True, progress=None, p
         from pm.install import ensure as direct
         return direct(name, base_env=base_env, explicit=explicit, verify=verify, progress=progress,
                       pause_event=pause_event, download_progress=download_progress)
-    if (not explicit or os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION")) and not isinstance(get_package(name), StatePackage):
+    if (not explicit or paths.in_worker_generation()) and not isinstance(get_package(name), StatePackage):
         if not _missing_or_refuse(name):
             return Runner(name, env_for(name, base_env=base_env))
     if pause_event is not None and pause_event.is_set():
@@ -351,7 +351,7 @@ def sync_venv(extras=None, *, explicit=False, plugins: PluginInput | None = None
               automatic: list[str] | None = None, carried: list[str] | None = None) -> None:
     from pm.environments import refuse_dependency_change, running_from_selected_environment
 
-    if os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION"):
+    if paths.in_worker_generation():
         raise InstallError(
             "venv", "immutable worker generation",
             "install dependencies in the source installation, then launch a new worker",

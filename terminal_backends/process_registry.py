@@ -9,6 +9,7 @@ from contextlib import suppress
 import logging
 import os
 import platform
+import select
 import shlex
 import signal
 import subprocess
@@ -1068,8 +1069,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         try:
             poller = None
             if not _IS_WINDOWS:
-                import select
-
                 poller = select.poll()
                 poller.register(pty, select.POLLIN)
             while pty.isalive():

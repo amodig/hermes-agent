@@ -1,8 +1,10 @@
 """The packaged desktop app's update pause for the gateways that run from its MSIX package."""
 
 import json
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -277,7 +279,8 @@ def test_cancel_leaves_a_gateway_that_went_back_to_its_own_planned_restart(tmp_p
 
 @pytest.fixture
 def start(tmp_path, monkeypatch):
-    """Start a real process whose executable lies in this package's folder (a copy of ``sleep``)."""
+    """Run a real package executable. Multicall coreutils rejects a renamed sleep."""
+    interpreter = sys.executable
     folder = tmp_path / "pf" / "WindowsApps" / OLD
     folder.mkdir(parents=True)
     monkeypatch.setenv("ProgramFiles", str(tmp_path / "pf"))
@@ -287,9 +290,11 @@ def start(tmp_path, monkeypatch):
 
     def _start(exe: str, seconds: float) -> subprocess.Popen:
         if not (folder / exe).exists():
-            shutil.copy(shutil.which("sleep") or "/bin/sleep", folder / exe)
-        # Multicall coreutils dispatches on argv[0]; psutil must still see the renamed executable.
-        procs.append(subprocess.Popen(["sleep", str(seconds)], executable=folder / exe, stdin=subprocess.DEVNULL))
+            shutil.copy(interpreter, folder / exe)
+        procs.append(subprocess.Popen(
+            [folder / exe, "-B", "-S", "-c", "import sys, time; time.sleep(float(sys.argv[1]))", str(seconds)],
+            env={**os.environ, "PYTHONHOME": sys.base_prefix}, stdin=subprocess.DEVNULL,
+        ))
         return procs[-1]
 
     yield _start

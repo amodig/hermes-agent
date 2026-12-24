@@ -780,32 +780,7 @@ def _inspect_json(
     return payload[0]
 
 
-def _attest(
-    engine: Engine,
-    container: Container,
-    spec: _Spec,
-    *,
-    image_id: str,
-    keeper_id: Optional[str],
-    keeper_net_inode: Optional[int],
-    host_pid_inode: Optional[int],
-    worker_cgroup: str,
-    expect_waiting_gate: bool,
-    deadline: Optional[float] = None,
-    supervise: Optional[Callable[[], None]] = None,
-) -> None:
-    data = _inspect_json(
-        engine, container.id or "", deadline=deadline, supervise=supervise,
-    )
-    if str(data.get("Id", "")).lower() != (container.id or "").lower():
-        raise VerificationFailure("attestation_failed", "container id does not match the created id")
-    state = data.get("State") or {}
-    if state.get("Status") != "running":
-        raise VerificationFailure("attestation_failed", "container is not running")
-    if str(data.get("Image", "")).lower() != image_id.lower():
-        raise VerificationFailure("attestation_failed", "container image does not match the provisioned image")
-    config = data.get("Config") or {}
-    host = data.get("HostConfig") or {}
+def _attest_command(config, spec: _Spec, container: Container) -> None:
     if list(config.get("Entrypoint") or []) != list(spec.entrypoint):
         raise VerificationFailure("attestation_failed", "container entrypoint changed")
     if list(config.get("Cmd") or []) != list(spec.command):
@@ -826,6 +801,9 @@ def _attest(
         raise VerificationFailure("attestation_failed", "container healthcheck is not disabled")
     if config.get("StopSignal") != "SIGKILL":
         raise VerificationFailure("attestation_failed", "container stop signal changed")
+
+
+def _attest_host(host, data, spec: _Spec) -> None:
     if host.get("ReadonlyRootfs") is not True:
         raise VerificationFailure("attestation_failed", "container root filesystem is writable")
     if host.get("CapAdd"):
@@ -858,29 +836,9 @@ def _attest(
     }
     if actual_mounts != expected_mounts:
         raise VerificationFailure("attestation_failed", "container mounts do not match the generated set")
-    network = data.get("NetworkSettings") or {}
-    expected_network = "none" if keeper_id is None else f"container:{keeper_id}"
-    if str(host.get("NetworkMode")) != expected_network:
-        raise VerificationFailure("attestation_failed", "container network mode changed")
-    sandbox = str(network.get("SandboxKey") or "")
-    pid = int(state.get("Pid") or 0)
-    if pid <= 0:
-        raise VerificationFailure("attestation_failed", "container has no live process")
-    container.pid = pid
-    container.pid_start = _process_start_time(pid)
-    container.conmon_pid = int(state.get("ConmonPid") or 0) or None
-    if not container.conmon_pid:
-        raise VerificationFailure("attestation_failed", "container has no conmon process")
-    container.conmon_start = _process_start_time(container.conmon_pid)
-    if container.conmon_start is None:
-        raise VerificationFailure("attestation_failed", "conmon process identity is unreadable")
-    container.conmon_path = engine.run_root / (spec.name + ".conmon.pid")
-    try:
-        recorded = int(container.conmon_path.read_bytes().decode("utf-8").strip())
-    except (OSError, ValueError):
-        raise VerificationFailure("attestation_failed", "conmon pidfile is missing or malformed")
-    if recorded != container.conmon_pid:
-        raise VerificationFailure("attestation_failed", "conmon pidfile names another process")
+
+
+def _attest_namespaces(container: Container, pid, sandbox, keeper_net_inode, host_pid_inode) -> None:
     container.net_inode = _namespace_inode(pid, "net")
     container.pid_inode = _namespace_inode(pid, "pid")
     if container.pid_inode is None:
@@ -905,6 +863,60 @@ def _attest(
             raise VerificationFailure("attestation_failed", "keeper does not own a private network namespace")
         if container.net_inode == _namespace_inode(os.getpid(), "net"):
             raise VerificationFailure("attestation_failed", "keeper shares the host network namespace")
+
+
+def _attest(
+    engine: Engine,
+    container: Container,
+    spec: _Spec,
+    *,
+    image_id: str,
+    keeper_id: Optional[str],
+    keeper_net_inode: Optional[int],
+    host_pid_inode: Optional[int],
+    worker_cgroup: str,
+    expect_waiting_gate: bool,
+    deadline: Optional[float] = None,
+    supervise: Optional[Callable[[], None]] = None,
+) -> None:
+    data = _inspect_json(
+        engine, container.id or "", deadline=deadline, supervise=supervise,
+    )
+    if str(data.get("Id", "")).lower() != (container.id or "").lower():
+        raise VerificationFailure("attestation_failed", "container id does not match the created id")
+    state = data.get("State") or {}
+    if state.get("Status") != "running":
+        raise VerificationFailure("attestation_failed", "container is not running")
+    if str(data.get("Image", "")).lower() != image_id.lower():
+        raise VerificationFailure("attestation_failed", "container image does not match the provisioned image")
+    config = data.get("Config") or {}
+    host = data.get("HostConfig") or {}
+    _attest_command(config, spec, container)
+    _attest_host(host, data, spec)
+    network = data.get("NetworkSettings") or {}
+    expected_network = "none" if keeper_id is None else f"container:{keeper_id}"
+    if str(host.get("NetworkMode")) != expected_network:
+        raise VerificationFailure("attestation_failed", "container network mode changed")
+    sandbox = str(network.get("SandboxKey") or "")
+    pid = int(state.get("Pid") or 0)
+    if pid <= 0:
+        raise VerificationFailure("attestation_failed", "container has no live process")
+    container.pid = pid
+    container.pid_start = _process_start_time(pid)
+    container.conmon_pid = int(state.get("ConmonPid") or 0) or None
+    if not container.conmon_pid:
+        raise VerificationFailure("attestation_failed", "container has no conmon process")
+    container.conmon_start = _process_start_time(container.conmon_pid)
+    if container.conmon_start is None:
+        raise VerificationFailure("attestation_failed", "conmon process identity is unreadable")
+    container.conmon_path = engine.run_root / (spec.name + ".conmon.pid")
+    try:
+        recorded = int(container.conmon_path.read_bytes().decode("utf-8").strip())
+    except (OSError, ValueError):
+        raise VerificationFailure("attestation_failed", "conmon pidfile is missing or malformed")
+    if recorded != container.conmon_pid:
+        raise VerificationFailure("attestation_failed", "conmon pidfile names another process")
+    _attest_namespaces(container, pid, sandbox, keeper_net_inode, host_pid_inode)
     cgroup = _process_cgroup(pid)
     if cgroup is None or not _cgroup_contained(cgroup, worker_cgroup):
         raise VerificationFailure("attestation_failed", "container process is outside the authenticated worker cgroup")
@@ -946,7 +958,7 @@ def _service_env(services: list[Mapping[str, Any]]) -> dict[str, str]:
             raise VerificationFailure("policy_malformed", "service ids collide after normalization")
         seen.add(folded)
         extra[f"VERIFY_SERVICE_{folded}_HOST"] = "127.0.0.1"
-        extra[f"VERIFY_SERVICE_{folded}_PORT"] = str(int(service.get("port")))
+        extra[f"VERIFY_SERVICE_{folded}_PORT"] = str(int(service["port"]))
     return extra
 
 
@@ -1156,7 +1168,7 @@ def _claim_check(grant: Any) -> Callable[[], None]:
         last[0] = now
         try:
             worker_execution._reauthorize_live_claim(grant)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- any reauthorization failure must terminate verification
             raise VerificationFailure("claim_lost", _bounded(exc))
 
     return check
@@ -1241,7 +1253,7 @@ def run_verification(
         limits = _inherited_limits(worker_cgroup)
         host_pid_inode = _namespace_inode(os.getpid(), "pid")
         store = ImageStore(authority)
-        services = list(recipe.get("services") or ())
+        services: list[Mapping[str, Any]] = list(recipe.get("services") or ())
         references = [KEEPER_IMAGE, str(recipe.get("image"))] + [str(service.get("image")) for service in services]
         images = _load_images(
             engine, store, references, deadline=deadline, claim_check=supervise,
@@ -1491,7 +1503,7 @@ def _create(
             _create_args(engine, spec), timeout=120.0, deadline=deadline, supervise=supervise,
             supervise_after=False,
         )
-    except BaseException as exc:
+    except BaseException as exc:  # health: allow BLE001 -- recover a possibly created container before propagating cancellation
         return _recover_cid(engine, spec), exc
     if result.returncode != 0:
         return _recover_cid(engine, spec), VerificationFailure(
@@ -1534,6 +1546,38 @@ def _engine_step(engine: Engine, argv: list[str], *, timeout: float) -> Optional
         return engine.run(argv, timeout=timeout)
     except VerificationFailure:
         return None
+
+
+def _await_teardown(engine, containers, reasons) -> bool:
+    # Teardown is asynchronous at the kernel level; give the recorded processes a
+    # bounded grace window, then judge. A process or namespace that survives it is
+    # evidence, never a retry.
+    grace_deadline = time.monotonic() + CLEANUP_GRACE_SECONDS
+    while True:
+        residual = False
+        for container in containers:
+            if container.pid and _process_running(container.pid, container.pid_start):
+                residual = True
+                reasons.append(f"pid_alive:{container.name}")
+            if container.conmon_pid and _process_running(container.conmon_pid, container.conmon_start):
+                residual = True
+                reasons.append(f"conmon_alive:{container.name}")
+            if container.net_inode is not None and _namespace_inodes_in_use(
+                container.net_inode, worker_cgroup=engine.worker_cgroup,
+            ):
+                residual = True
+                reasons.append(f"namespace_alive:{container.name}:{container.net_inode}")
+            if container.pid_inode is not None and _namespace_inodes_in_use(
+                container.pid_inode, name="pid", worker_cgroup=engine.worker_cgroup,
+            ):
+                residual = True
+                reasons.append(f"pid_namespace_alive:{container.name}:{container.pid_inode}")
+        if not residual:
+            return True
+        if time.monotonic() >= grace_deadline:
+            reasons.append("residual_process_or_namespace")
+            return False
+        time.sleep(0.2)
 
 
 def _cleanup(
@@ -1596,36 +1640,8 @@ def _cleanup(
     for container_id in sorted(remaining - known):
         ok = False
         reasons.append(f"unaccounted_container:{container_id}")
-    # Teardown is asynchronous at the kernel level; give the recorded processes a
-    # bounded grace window, then judge. A process or namespace that survives it is
-    # evidence, never a retry.
-    grace_deadline = time.monotonic() + CLEANUP_GRACE_SECONDS
-    while True:
-        residual = False
-        for container in containers:
-            if container.pid and _process_running(container.pid, container.pid_start):
-                residual = True
-                reasons.append(f"pid_alive:{container.name}")
-            if container.conmon_pid and _process_running(container.conmon_pid, container.conmon_start):
-                residual = True
-                reasons.append(f"conmon_alive:{container.name}")
-            if container.net_inode is not None and _namespace_inodes_in_use(
-                container.net_inode, worker_cgroup=engine.worker_cgroup,
-            ):
-                residual = True
-                reasons.append(f"namespace_alive:{container.name}:{container.net_inode}")
-            if container.pid_inode is not None and _namespace_inodes_in_use(
-                container.pid_inode, name="pid", worker_cgroup=engine.worker_cgroup,
-            ):
-                residual = True
-                reasons.append(f"pid_namespace_alive:{container.name}:{container.pid_inode}")
-        if not residual:
-            break
-        if time.monotonic() >= grace_deadline:
-            ok = False
-            reasons.append("residual_process_or_namespace")
-            break
-        time.sleep(0.2)
+    if not _await_teardown(engine, containers, reasons):
+        ok = False
     if ok:
         removed = remove_store(engine.run_root)
         ok = removed
@@ -1714,69 +1730,7 @@ def _host_epoch() -> str:
     return value or "unknown"
 
 
-def cleanup_journal(journal_path: Path, *, home: Optional[Path] = None) -> tuple[bool, str]:
-    """Tear down one recorded invocation using only its own private engine store."""
-    payload = _journal_read(journal_path)
-    if payload is None:
-        return False, "journal_unreadable"
-    root = Path(str(payload.get("run_root_path") or ""))
-    record = payload.get("run_root") or {}
-    recorded_epoch = payload.get("host_epoch")
-    current_epoch = _host_epoch()
-    if (
-        not isinstance(recorded_epoch, str) or not recorded_epoch
-        or recorded_epoch == "unknown"
-        or not current_epoch or current_epoch == "unknown"
-    ):
-        # Process identity is boot-relative: without two known boot identities nothing
-        # can be concluded, so keep the journal and never signal a possibly reused PID.
-        return False, "boot_identity_unknown"
-    stale_boot = recorded_epoch != current_epoch
-    try:
-        info = os.lstat(root)
-    except FileNotFoundError:
-        # The store is gone, but recorded processes may still run (start times are
-        # boot-relative, so a prior boot proves nothing survives).
-        if not stale_boot:
-            for record in payload.get("containers") or []:
-                if _process_identity(record.get("pid"), record.get("pid_start")) == "match":
-                    return False, "root_absent_processes_alive"
-                if _process_identity(record.get("conmon_pid"), record.get("conmon_start")) == "match":
-                    return False, "root_absent_processes_alive"
-        with contextlib.suppress(OSError):
-            journal_path.unlink()
-        return True, "absent"
-    except OSError:
-        return False, "root_unreadable"
-    if (
-        not stat.S_ISDIR(info.st_mode) or root.is_symlink()
-        or int(info.st_dev) != int(record.get("device", -1))
-        or int(info.st_ino) != int(record.get("inode", -1))
-    ):
-        return False, "path_identity_changed"
-    if payload.get("phase") == "cleaned":
-        with contextlib.suppress(OSError):
-            journal_path.unlink()
-        return True, "already_cleaned"
-    if payload.get("phase") == _STORE_REMOVAL:
-        if not _owns_retired_store(root, journal_path, payload):
-            return False, "retired_store_ownership_unverified"
-        if not _remove_journal_store(root, journal_path, payload):
-            return False, "store_not_removed"
-        with contextlib.suppress(OSError):
-            journal_path.unlink()
-        return True, "cleaned"
-    engine = Engine(root)
-    ok = True
-    try:
-        listed = engine.run(["ps", "-a", "--no-trunc", "--format", "{{.ID}}"], timeout=60.0)
-    except VerificationFailure as exc:
-        return False, f"engine_unavailable:{exc.code}"
-    if listed.returncode != 0:
-        return False, "listing_failed"
-    present = {
-        line.strip().lower() for line in listed.stdout.decode("utf-8", "replace").splitlines() if line.strip()
-    }
+def _remove_journal_containers(engine, root, payload, present) -> list[str]:
     # Creation intent is journaled before `create`, and the engine writes a CID file
     # per container. Both are identity-checked evidence from this invocation's own
     # store, so an interrupted create stays reclaimable; a missing CID is unknown
@@ -1798,29 +1752,21 @@ def cleanup_journal(journal_path: Path, *, home: Optional[Path] = None) -> tuple
             continue
         result = _engine_step(engine, ["rm", "-f", "-t", "2", candidate], timeout=60.0)
         if result is None or result.returncode != 0:
-            ok = False
             failures.append(f"rm:{name}")
     for record in reversed(payload.get("containers") or []):
         container_id = str(record.get("id") or "")
         if not _CONTAINER_ID_RE.match(container_id):
-            ok = False
             failures.append(f"invalid_id:{record.get('name')}")
             continue
         if container_id.lower() not in present:
             continue  # already gone (engine deadline or an earlier pass)
         result = _engine_step(engine, ["rm", "-f", "-t", "2", container_id], timeout=60.0)
         if result is None or result.returncode != 0:
-            ok = False
             failures.append(f"rm:{record.get('name')}")
-    worker_cgroup = str(payload.get("worker_cgroup") or "")
-    if not stale_boot:
-        for record in payload.get("containers") or []:
-            if not _terminate_recorded(record.get("pid"), record.get("pid_start")):
-                ok = False
-                failures.append(f"unverified_pid:{record.get('name')}")
-            if not _terminate_recorded(record.get("conmon_pid"), record.get("conmon_start")):
-                ok = False
-                failures.append(f"unverified_conmon:{record.get('name')}")
+    return failures
+
+
+def _journal_residuals(payload, worker_cgroup, stale_boot) -> str | None:
     # Kernel teardown is asynchronous: wait out the recorded processes and namespace
     # references before judging, exactly like the in-process cleanup path.
     grace_deadline = time.monotonic() + CLEANUP_GRACE_SECONDS
@@ -1842,10 +1788,93 @@ def cleanup_journal(journal_path: Path, *, home: Optional[Path] = None) -> tuple
             ):
                 reasons.append(f"pidns:{record.get('name')}")
         if not reasons:
-            break
+            return None
         if time.monotonic() >= grace_deadline:
-            return False, "leftover_processes:" + ",".join(sorted(set(reasons)))
+            return "leftover_processes:" + ",".join(sorted(set(reasons)))
         time.sleep(0.2)
+
+
+def _absent_store_cleanup(payload, stale_boot, journal_path):
+    # The store is gone, but recorded processes may still run (start times are
+    # boot-relative, so a prior boot proves nothing survives).
+    if not stale_boot:
+        for record in payload.get("containers") or []:
+            if _process_identity(record.get("pid"), record.get("pid_start")) == "match":
+                return False, "root_absent_processes_alive"
+            if _process_identity(record.get("conmon_pid"), record.get("conmon_start")) == "match":
+                return False, "root_absent_processes_alive"
+    with contextlib.suppress(OSError):
+        journal_path.unlink()
+    return True, "absent"
+
+
+def _terminate_journal_processes(payload, failures):
+    for record in payload.get("containers") or []:
+        if not _terminate_recorded(record.get("pid"), record.get("pid_start")):
+            failures.append(f"unverified_pid:{record.get('name')}")
+        if not _terminate_recorded(record.get("conmon_pid"), record.get("conmon_start")):
+            failures.append(f"unverified_conmon:{record.get('name')}")
+
+
+def cleanup_journal(journal_path: Path, *, home: Optional[Path] = None) -> tuple[bool, str]:
+    """Tear down one recorded invocation using only its own private engine store."""
+    payload = _journal_read(journal_path)
+    if payload is None:
+        return False, "journal_unreadable"
+    root = Path(str(payload.get("run_root_path") or ""))
+    record = payload.get("run_root") or {}
+    recorded_epoch = payload.get("host_epoch")
+    current_epoch = _host_epoch()
+    if (
+        not isinstance(recorded_epoch, str) or not recorded_epoch
+        or recorded_epoch == "unknown"
+        or not current_epoch or current_epoch == "unknown"
+    ):
+        # Process identity is boot-relative: without two known boot identities nothing
+        # can be concluded, so keep the journal and never signal a possibly reused PID.
+        return False, "boot_identity_unknown"
+    stale_boot = recorded_epoch != current_epoch
+    try:
+        info = os.lstat(root)
+    except FileNotFoundError:
+        return _absent_store_cleanup(payload, stale_boot, journal_path)
+    except OSError:
+        return False, "root_unreadable"
+    if (
+        not stat.S_ISDIR(info.st_mode) or root.is_symlink()
+        or int(info.st_dev) != int(record.get("device", -1))
+        or int(info.st_ino) != int(record.get("inode", -1))
+    ):
+        return False, "path_identity_changed"
+    if payload.get("phase") == "cleaned":
+        with contextlib.suppress(OSError):
+            journal_path.unlink()
+        return True, "already_cleaned"
+    if payload.get("phase") == _STORE_REMOVAL:
+        if not _owns_retired_store(root, journal_path, payload):
+            return False, "retired_store_ownership_unverified"
+        if not _remove_journal_store(root, journal_path, payload):
+            return False, "store_not_removed"
+        with contextlib.suppress(OSError):
+            journal_path.unlink()
+        return True, "cleaned"
+    engine = Engine(root)
+    try:
+        listed = engine.run(["ps", "-a", "--no-trunc", "--format", "{{.ID}}"], timeout=60.0)
+    except VerificationFailure as exc:
+        return False, f"engine_unavailable:{exc.code}"
+    if listed.returncode != 0:
+        return False, "listing_failed"
+    present = {
+        line.strip().lower() for line in listed.stdout.decode("utf-8", "replace").splitlines() if line.strip()
+    }
+    failures = _remove_journal_containers(engine, root, payload, present)
+    worker_cgroup = str(payload.get("worker_cgroup") or "")
+    if not stale_boot:
+        _terminate_journal_processes(payload, failures)
+    residuals = _journal_residuals(payload, worker_cgroup, stale_boot)
+    if residuals:
+        return False, residuals
     final = _engine_step(engine, ["ps", "-a", "--no-trunc", "--format", "{{.ID}}"], timeout=60.0)
     if final is None or final.returncode != 0:
         return False, "listing_failed_after_rm"
@@ -1856,7 +1885,7 @@ def cleanup_journal(journal_path: Path, *, home: Optional[Path] = None) -> tuple
         # Never delete the store or the journal while an owned container remains
         # outside exact-ID reclamation.
         return False, "unaccounted_containers:" + ",".join(sorted(leftovers))
-    if ok:
+    if not failures:
         if not _remove_journal_store(root, journal_path, payload):
             return False, "store_not_removed"
         with contextlib.suppress(OSError):
@@ -1924,7 +1953,7 @@ def reap_journals(
             continue
         try:
             ok, reason = cleanup_journal(path)
-        except Exception as exc:  # one bad journal must not stop the sweep
+        except Exception as exc:  # health: allow BLE001 -- one corrupt journal must not stop reaping the others
             ok, reason = False, f"cleanup_error:{_bounded(exc, 120)}"
         results.append({"journal": path.name, "ok": ok, "reason": reason})
     return results, processed

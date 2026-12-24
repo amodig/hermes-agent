@@ -198,6 +198,7 @@ from tests._fixtures.autonomous_boundary import stub_scope_capability
 
 
 @pytest.fixture(autouse=True)
+# health: allow F811 -- pytest injects stub_scope_capability by imported fixture name
 def _scope_capability_for_argv_assertions(stub_scope_capability):
     """These tests assert the argv/env a gateway worker launch would use, never a
     real scope: a runner with no user bus cannot create one, and the runtime now

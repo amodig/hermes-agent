@@ -47,6 +47,7 @@ def captured_ticks(monkeypatch):
         mgr._hooks = saved
 
 def test_active_tick_fires_hook_with_outcome_ok(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, captured_ticks,
 ):

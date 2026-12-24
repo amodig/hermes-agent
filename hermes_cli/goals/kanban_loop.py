@@ -123,7 +123,7 @@ def _goal_text_for_loop(goal_text: str, goal_text_fn=None) -> str:
         return goal_text
     try:
         current = goal_text_fn()
-    except Exception:
+    except Exception:  # health: allow BLE001 -- the goal loop falls back to the last good goal text on any transient read failure; the injected reader's failure modes are not enumerable
         return goal_text
     return (
         current.strip() if isinstance(current, str) and current.strip() else goal_text

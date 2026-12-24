@@ -208,14 +208,14 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
                 target = archive_root / f"{normed}-{ts}-{suffix}"
                 suffix += 1
             d.rename(target)
-            result = {"slug": normed, "action": "archived", "new_path": str(target)}
+            result: dict[str, Any] = {"slug": normed, "action": "archived", "new_path": str(target)}
         else:
             if d.is_symlink():
                 d.unlink()
             else:
                 import shutil
                 shutil.rmtree(d)
-            result = {"slug": normed, "action": "deleted", "new_path": ""}
+            result: dict[str, Any] = {"slug": normed, "action": "deleted", "new_path": ""}
         # Publish metadata changes only after the filesystem operation succeeds.
         _kb._INITIALIZED_PATHS.discard(initialized_path)
         _kbc._INITIALIZED_FILES.pop(initialized_path, None)

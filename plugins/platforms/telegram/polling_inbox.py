@@ -12,7 +12,7 @@ import stat
 import time
 from pathlib import Path
 
-from telegram import Update
+from telegram._update import Update
 from telegram.error import TelegramError
 from telegram.request import RequestData
 from telegram.request._requestparameter import RequestParameter
@@ -122,7 +122,7 @@ class PollingInbox:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- any init/storage failure must park polling, never leave a half-initialized inbox answering
             self.fail("Durable Telegram inbox initialization failed; check private storage")
 
     def persist(self, update_id, raw_json, *, wire=False):
@@ -157,7 +157,7 @@ class PollingInbox:
                     conn.execute(
                         "UPDATE updates SET last_received_at=?, persist_count=persist_count+1 WHERE bot_id=? AND update_id=?",
                         (time.time(), self.bot_id, update_id))
-        except Exception:
+        except Exception:  # health: allow BLE001 -- persistence fence: any failure parks polling instead of acknowledging an unwritten update
             self.fail("Durable Telegram inbox persistence failed; polling parked")
 
     def claim(self, update_id):
@@ -171,7 +171,7 @@ class PollingInbox:
                     "UPDATE updates SET claimed_at=? WHERE bot_id=? AND update_id=? AND claimed_at IS NULL",
                     (time.time(), self.bot_id, update_id)).rowcount
             return bool(changed)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- claim fence: any failure parks polling instead of dispatching an unclaimed update
             self.fail("Durable Telegram inbox claim failed; polling parked")
 
     def replay(self, queue, bot):
@@ -185,7 +185,7 @@ class PollingInbox:
                 if update.update_id != row[0]:
                     self.fail("Durable Telegram inbox replay identity mismatch")
                 queue.put_nowait(update)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- replay fence: any failure parks polling instead of silently dropping persisted updates
             self.fail("Durable Telegram inbox replay failed; polling parked")
 
 
@@ -200,7 +200,7 @@ class DurableUpdateQueue(asyncio.Queue):
                 self.inbox.persist(item.update_id, item.to_json())
             except InboxError:
                 raise
-            except Exception:
+            except Exception:  # health: allow BLE001 -- queue-put fence: a failed durable write must park polling, never enqueue un-persisted
                 self.inbox.fail("Durable Telegram queue persistence failed; polling parked")
         # PTB's shutdown sentinel and non-Update tasks keep normal queue accounting.
         return super().put_nowait(item)
@@ -213,7 +213,7 @@ async def refuse_remote_webhook(bot, inbox):
             inbox.fail("Durable Telegram polling refuses an existing remote webhook")
     except InboxError:
         raise
-    except Exception:
+    except Exception:  # health: allow BLE001 -- an unverifiable webhook state must park polling, never assume it is absent
         inbox.fail("Durable Telegram polling could not verify remote webhook absence")
 
 
@@ -292,7 +292,7 @@ def guard_bot(bot, inbox):
                 return result
             except InboxError:
                 raise
-            except Exception:
+            except Exception:  # health: allow BLE001 -- transport fence (incl. 409): park polling rather than PTB's destructive retry
                 # Includes 409: no PTB/Hermes destructive retry, no exception/response contents.
                 inbox.fail("Durable Telegram polling transport or response failed; polling parked")
 

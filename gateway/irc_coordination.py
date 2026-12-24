@@ -114,7 +114,7 @@ def _wait(loop, coroutine, cancelled):
                 return future.result(timeout=min(remaining, 0.1)), None
             except concurrent.futures.TimeoutError:
                 continue
-    except Exception:
+    except Exception:  # health: allow BLE001 -- a failed peer future must not disclose internal exceptions over IRC
         return None, "unavailable"
     finally:
         if future is None:

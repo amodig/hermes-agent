@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- the call boundary must retain the original arguments and deny reserved tools on hook failure
 """Assorted AIAgent runtime helpers (message repair/sanitization, credential recovery, primary
 runtime restore, prompt-cache policy, client construction, model switching, tool invocation).
 Each function takes the parent ``AIAgent`` as ``agent`` except the stateless message helpers.
@@ -2052,7 +2053,10 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
             )
     else:
         def _execute(next_args: dict) -> Any:
-            dispatch_kwargs = dict(
+            from tools import calls as call_path
+            return call_path.handle_function_call(
+                function_name, next_args, effective_task_id, original_args=original_args,
+                skip_tool_execution_middleware=skip_tool_execution_middleware,
                 tool_call_id=tool_call_id, session_id=agent.session_id or "", conversation_id=hook_ids["conversation_id"],
                 turn_id=getattr(agent, "_current_turn_id", "") or "",
                 api_request_id=getattr(agent, "_current_api_request_id", "") or "",
@@ -2062,12 +2066,6 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
                 disabled_toolsets=getattr(agent, "disabled_toolsets", None),
                 tool_request_middleware_trace=list(_tool_middleware_trace),
             )
-            if original_args is not None:
-                dispatch_kwargs["original_args"] = original_args
-            if skip_tool_execution_middleware:
-                dispatch_kwargs["skip_tool_execution_middleware"] = True
-            from tools import calls as call_path
-            return call_path.handle_function_call(function_name, next_args, effective_task_id, **dispatch_kwargs)
     if skip_tool_execution_middleware:
         return _execute(function_args)
     from hermes_cli.middleware import run_tool_execution_middleware

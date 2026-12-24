@@ -89,12 +89,12 @@ class TelegramHeldInboundMixin:
             await self._recover_after_restart_barrier_failure(app, "updater stop was not confirmed")
             raise
         except Exception:
-            if self._app is app and app.updater.running and not self._should_drop_delayed_delivery():
+            if self._app is app and app.updater.running and not self._should_drop_delayed_delivery():  # ty: ignore[missing-attribute]  # TelegramAdapter mixin
                 # Stop failed before PTB relinquished polling. Restore its generation, not a
                 # second start on top of it. The heartbeat checks for actual progress.
                 self._polling_generation, self._polling_progress_event, self._polling_progress_accepting = progress
                 self._polling_teardown_started = False
-                self._restart_task_attr("_polling_heartbeat_task", self._polling_heartbeat_loop())
+                self._restart_task_attr("_polling_heartbeat_task", self._polling_heartbeat_loop())  # ty: ignore[missing-attribute]  # TelegramAdapter mixin
             else:
                 await self._recover_after_restart_barrier_failure(app, "updater stop was not confirmed")
             raise
@@ -104,7 +104,7 @@ class TelegramHeldInboundMixin:
             async with asyncio.timeout(30):
                 await app.settle_fetched_updates()
                 await self._settle_delayed_inbound()
-            if self._app is not app or self._should_drop_delayed_delivery() or not app.running:
+            if self._app is not app or self._should_drop_delayed_delivery() or not app.running:  # ty: ignore[missing-attribute]  # TelegramAdapter mixin
                 raise RuntimeError("Telegram adapter changed during restart settlement")
         except (Exception, asyncio.CancelledError):
             await self.resume_inbound_after_restart()

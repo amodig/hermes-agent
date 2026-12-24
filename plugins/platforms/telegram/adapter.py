@@ -1656,8 +1656,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         ``(generation, progress_event)`` so readiness-gating callers bind to exactly it."""
         if self._teardown_started:
             raise _PollingLifecycleAbort("Telegram polling teardown started")
-        if getattr(self, "_durable_inbox", None) is not None:
-            self._durable_inbox.require_ready()
+        if (durable_inbox := getattr(self, "_durable_inbox", None)) is not None:
+            durable_inbox.require_ready()
             drop_pending_updates = False
         generation, progress = self._begin_polling_generation()
         if not self._polling_progress_accepting:
@@ -1746,8 +1746,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     def _schedule_polling_recovery(self, error: Exception, *, reason: str) -> None:
         """Schedule background polling recovery without failing gateway startup: a transient bootstrap
         failure degrades only this adapter; the reconnect ladder recovers in the background."""
-        if getattr(self, "_durable_inbox", None) is not None:
-            self._durable_inbox.park("Durable Telegram polling requires explicit reconnect after failure")
+        if (durable_inbox := getattr(self, "_durable_inbox", None)) is not None:
+            durable_inbox.park("Durable Telegram polling requires explicit reconnect after failure")
             return
         if self._teardown_started or self.has_fatal_error:
             return
@@ -1895,8 +1895,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     async def _go_fatal_network(self, message: str, log_message: str, *log_args) -> None:
         """Only legacy polling can recover through an automatic supervisor rebuild."""
-        if getattr(self, "_durable_inbox", None) is not None:
-            self._durable_inbox.park("Durable Telegram polling could not safely stop or resume")
+        if (durable_inbox := getattr(self, "_durable_inbox", None)) is not None:
+            durable_inbox.park("Durable Telegram polling could not safely stop or resume")
             return
         logger.error(log_message, *log_args)
         self._set_fatal_error("telegram_network_error", message, retryable=True)
@@ -2967,8 +2967,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         polling_started = await self._start_polling_resilient(
             drop_pending_updates=drop_pending, error_callback=_polling_error_callback,
             require_progress=getattr(self, "_durable_polling_inbox", False) or not is_reconnect)
-        if getattr(self, "_durable_inbox", None) is not None:
-            self._durable_inbox.require_ready()
+        if (durable_inbox := getattr(self, "_durable_inbox", None)) is not None:
+            durable_inbox.require_ready()
         if not polling_started:
             logger.warning(
                 "[%s] Connected in degraded Telegram mode: gateway is alive, polling will be retried in the background", self.name)
@@ -3251,8 +3251,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 logger.warning("[%s] Error during Telegram disconnect: %s", self.name, _redact_telegram_error_text(e))
         self._app = None
         self._bot = None
-        if getattr(self, "_durable_inbox", None) is not None:
-            self._durable_inbox.parked = True
+        if (durable_inbox := getattr(self, "_durable_inbox", None)) is not None:
+            durable_inbox.parked = True
         await land_persisted_state(self)  # update receipts + flood windows, before a replacement reads them
         logger.info("[%s] Disconnected from Telegram", self.name)
 

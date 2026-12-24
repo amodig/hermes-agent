@@ -70,8 +70,11 @@ jobs:
           if [ "$(systemctl show systemd-oomd.service -p LoadState --value)" = not-found ]; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends systemd-oomd
+            # The package starts oomd before dpkg processes the D-Bus trigger.
+            sudo systemctl restart systemd-oomd.service
           fi
-          systemctl show systemd-oomd.service -p LoadState,ActiveState,SubState,NeedDaemonReload
+          # Unit state alone does not prove the unprivileged boundary check can read the dump.
+          timeout 15s oomctl --no-pager dump >/dev/null
 
       - name: Set up locked Python and test dependencies
         uses: ./.github/actions/setup-pm
@@ -127,6 +130,13 @@ jobs:
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
+
+      - name: Capture systemd-oomd state after a failed lane
+        if: failure() && github.event_name == 'pull_request' && github.repository == 'amodig/hermes-agent'
+        run: |
+          systemctl show systemd-oomd.service -p LoadState,ActiveState,SubState,NeedDaemonReload,NRestarts,ExecMainStartTimestamp
+          systemctl status systemd-oomd.service --no-pager -l || true
+          sudo journalctl -u systemd-oomd.service --no-pager -n 100 || true
 
       - name: Save per-file duration cache (main only)
         # Only green first-attempt durations are written by the runner, so

@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- exercise the numeric prefetch override with the same profile-scoped dashboard client
 """Tests for hermes_cli.web_server and related config utilities."""
 
 import asyncio

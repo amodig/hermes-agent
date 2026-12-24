@@ -41,6 +41,7 @@ def submitter():
 
 
 @pytest.mark.asyncio
+# health: allow F811 -- pytest injects kanban_owner by imported fixture name
 async def test_matching_claim_in_another_database_never_admits(kanban_owner, tmp_path):
     owner = kanban_owner(_CONFIG)
     foreign = tmp_path / 'copy.db'
@@ -65,6 +66,7 @@ async def test_matching_claim_in_another_database_never_admits(kanban_owner, tmp
 
 
 @pytest.mark.asyncio
+# health: allow F811 -- pytest injects kanban_owner by imported fixture name
 async def test_ordinary_session_with_matching_request_id_is_not_a_card_receipt(kanban_owner):
     from gateway.session_contract import Submission
     from gateway.session_kanban import attempt_request_id
@@ -83,6 +85,7 @@ async def test_ordinary_session_with_matching_request_id_is_not_a_card_receipt(k
 
 
 @pytest.mark.asyncio
+# health: allow F811 -- pytest injects kanban_owner by imported fixture name
 async def test_lost_admission_answer_reads_the_commit_without_replaying(kanban_owner, monkeypatch):
     owner = kanban_owner(_CONFIG)
     try:
@@ -107,6 +110,7 @@ async def test_lost_admission_answer_reads_the_commit_without_replaying(kanban_o
 @pytest.mark.asyncio
 @pytest.mark.parametrize('section,code', [(None, 'policy_not_configured'),
                                           ({'protocol': 1, 'unknown': True}, 'policy_malformed')])
+# health: allow F811 -- pytest injects kanban_owner by imported fixture name
 async def test_board_first_crash_never_reissues_or_synthesizes_receipt(kanban_owner, monkeypatch, section, code, submitter):
     owner = kanban_owner(_CONFIG | {'kanban': {'worker_execution': section}}, submitter_pid=submitter.pid)
     try:
@@ -193,6 +197,7 @@ worker.execute = probe
 @pytest.mark.skipif(sys.platform != 'linux', reason='Linux pre-site identity and cgroup boundary')
 @pytest.mark.parametrize('case', ['invalid-frame', 'altered-frame', 'revoked-reservation', 'lost-reservation', 'withheld', 'malformed-policy',
                                   'stale-claim', 'scope-drift', 'missing-route-ref', 'activated', 'lost-delivery'])
+# health: allow F811 -- pytest injects installation, kanban_owner, host by imported fixture name
 async def test_exact_preimport_executor_and_partial_reservation(installation, kanban_owner, host, tmp_path, monkeypatch, case, submitter):
     import hashlib
     import select

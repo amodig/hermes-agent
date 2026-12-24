@@ -47,12 +47,15 @@ with tempfile.TemporaryDirectory(prefix='hermes-pr-live-') as home:
             for outcome in (('success', 'failure') if 'completion_contract' in inspect.signature(kb.create_task).parameters else ()):
                 tid = kb.create_task(conn, title='Concurrent ownership', completion_contract='acme/repo')
                 owner = kb.claim_task(conn, tid)
+                assert owner is not None, 'concurrent-ownership case must claim its task'
                 run_id = owner.current_run_id
                 def reclaim():
                     with connect() as other:
                         kb.block_task(other, tid, reason='Reassigned during acceptance')
                         kb.unblock_task(other, tid)
-                        state['replacement'] = kb.claim_task(other, tid).current_run_id
+                        replacement = kb.claim_task(other, tid)
+                        assert replacement is not None, 'reclaim during acceptance must re-claim'
+                        state['replacement'] = replacement.current_run_id
                 state.update(conclusion=outcome, race=reclaim)
                 accepted = kb.complete_task(conn, tid, expected_run_id=run_id, metadata={'published_pr': 'https://github.com/acme/repo/pull/7'})
                 reports.append({'case': 'CAS-'+outcome, 'accepted': accepted, 'run_id': kb.get_task(conn, tid).current_run_id,

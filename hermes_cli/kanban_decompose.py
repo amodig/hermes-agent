@@ -26,6 +26,7 @@ from typing import Optional
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import profiles as profiles_mod
+from hermes_cli.kanban_lifecycle import normalize_contract
 from hermes_cli.kanban_specify import (
     _call_aux, _extract_json_blob, _load_triage_task, _task_prompt_fields, _title_body, _truncate,
 )
@@ -313,7 +314,7 @@ def _clean_children(task_id: str, raw_tasks: list, routing: _Routing) -> tuple[l
                 lifecycle_contract["candidate_task_index"] = candidate_index
             else:
                 try:
-                    lifecycle_contract = kb.normalize_contract(lifecycle_contract, default_on_none=True)
+                    lifecycle_contract = normalize_contract(lifecycle_contract, default_on_none=True)
                 except ValueError as exc:
                     return [], f"tasks[{idx}].lifecycle_contract is invalid: {exc}"
         children.append({

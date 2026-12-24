@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- IRC coordination reconciliation: +5 lines wiring the final-response/turn-error thread metadata and the coordination final flag onto delivery; the growth is only that wiring
 """Base platform adapter interface; every platform adapter inherits from BasePlatformAdapter."""
 
 import asyncio

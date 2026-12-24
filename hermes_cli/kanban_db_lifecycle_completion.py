@@ -175,7 +175,7 @@ def _completion_mode_code(
     task_before: Any,
     task_id: str,
     verdict: Optional[str],
-) -> str:
+) -> Optional[str]:
     typed_phase = handoff_phase(conn, task_before)
     if typed_phase == "review":
         if verdict is None:
@@ -253,6 +253,197 @@ def _completion_handoff_kind(
     return None
 
 
+
+def _stamp_completion_run(
+    conn: sqlite3.Connection,
+    task_id: str,
+    metadata: Optional[dict],
+    *,
+    typed_phase: str,
+    verdict: Optional[str],
+    expected_run_id: Optional[int],
+    handoff_kind: Optional[str],
+    handoff_summary: Optional[str],
+) -> tuple[Optional[dict], Optional[int], Optional[Exception]]:
+    """Stamp the lifecycle envelope on the completion run inside the write txn.
+
+    A failed stamp deletes its own synthetic run and leaves the blocking
+    event behind; the caller turns the returned error into a refusal.
+    """
+    stamp_run_id = expected_run_id or _kb._current_run_id(conn, task_id)
+    synthetic_run_id: Optional[int] = None
+    if stamp_run_id is None:
+        synthetic_run_id = _kb._synthesize_ended_run(
+            conn,
+            task_id,
+            outcome=handoff_kind or "completed",
+            summary=handoff_summary,
+            metadata=metadata,
+        )
+        stamp_run_id = synthetic_run_id
+    # Recheck the grant's candidate inside the completion write transaction;
+    # the preflight envelope cannot authorize a binding changed since then.
+    try:
+        metadata = _kb._stamp_lifecycle_metadata(
+            conn,
+            task_id,
+            metadata,
+            phase=typed_phase,
+            run_id=stamp_run_id,
+            verdict=verdict,
+        )
+    except LifecycleEvidenceError as error:
+        if synthetic_run_id is not None:
+            conn.execute(
+                "DELETE FROM task_runs WHERE id = ? AND task_id = ?",
+                (synthetic_run_id, task_id),
+            )
+        _kb._append_event(
+            conn,
+            task_id,
+            "completion_blocked_lifecycle",
+            {"reason": str(error)},
+            run_id=expected_run_id,
+        )
+        return metadata, None, error
+    return metadata, synthetic_run_id, None
+
+
+def _finalize_completion_run(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    synthetic_run_id: Optional[int],
+    handoff_kind: Optional[str],
+    handoff_summary: Optional[str],
+    metadata: Optional[dict],
+    summary: Optional[str],
+    result: Optional[str],
+    prior_status: Optional[str],
+    target_status: str,
+) -> Optional[int]:
+    """End the active run, synthesizing one for never-claimed review cards."""
+    run_outcome = handoff_kind or "completed"
+    run_id = _kb._end_run(
+        conn,
+        task_id,
+        outcome=run_outcome,
+        status=target_status,
+        summary=handoff_summary,
+        metadata=metadata,
+    )
+    if synthetic_run_id is not None:
+        _finish_synthetic_run(
+            conn,
+            task_id,
+            synthetic_run_id,
+            outcome=run_outcome,
+            summary=handoff_summary,
+            metadata=metadata,
+        )
+        return synthetic_run_id
+    # Never-claimed task: synthesize a run so the handoff fields survive.
+    if run_id is not None or not (
+        summary or metadata or result or prior_status == "review"
+    ):
+        return run_id
+    synth_summary, synth_metadata = handoff_summary, metadata
+    if prior_status == "review" and not synth_summary and not synth_metadata:
+        synth_summary = _kb._REVIEW_APPROVED_NOTE
+        synth_metadata = {"source_status": "review", "approval": "manual"}
+    return _kb._synthesize_ended_run(
+        conn,
+        task_id,
+        outcome=run_outcome,
+        summary=synth_summary,
+        metadata=synth_metadata,
+    )
+
+
+def _emit_completion_event(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    handoff_kind: Optional[str],
+    handoff_summary: Optional[str],
+    prior_status: Optional[str],
+    task_before: Any,
+    reviewer_profile: Optional[str],
+    handoff_reviewer: Optional[str],
+    result: Optional[str],
+    verified_cards: list[str],
+    metadata: Optional[dict],
+    run_id: Optional[int],
+    target_status: str,
+) -> None:
+    """Append the one lifecycle event this transition is about."""
+    event_summary = handoff_summary
+    if prior_status == "review" and not event_summary:
+        event_summary = _kb._REVIEW_APPROVED_NOTE
+    if handoff_kind == "changes_requested":
+        _kb._append_event(
+            conn,
+            task_id,
+            "changes_requested",
+            {
+                "reason": handoff_summary,
+                "implementer": reviewer_profile,
+                "reviewer": task_before.assignee if task_before else None,
+                "status": target_status,
+                "lifecycle": (
+                    metadata.get("lifecycle")
+                    if isinstance(metadata, dict)
+                    else None
+                ),
+            },
+            run_id=run_id,
+        )
+    elif handoff_kind == "review_requested":
+        _kb._append_event(
+            conn,
+            task_id,
+            "review_requested",
+            {
+                "summary": _kb._first_line(event_summary, 400) or None,
+                "implementer": task_before.assignee if task_before else None,
+                "reviewer": handoff_reviewer or reviewer_profile,
+                "lifecycle": (
+                    metadata.get("lifecycle")
+                    if isinstance(metadata, dict)
+                    else None
+                ),
+                **(
+                    {"candidate_supersession": metadata["candidate_supersession"]}
+                    if isinstance(metadata, dict) and "candidate_supersession" in metadata
+                    else {}
+                ),
+            },
+            run_id=run_id,
+        )
+    elif handoff_kind == "validation_requested":
+        _kb._append_event(
+            conn,
+            task_id,
+            "validation_requested",
+            {
+                "summary": _kb._first_line(event_summary, 400) or None,
+                "reviewer": handoff_reviewer,
+                "lifecycle": (
+                    metadata.get("lifecycle")
+                    if isinstance(metadata, dict)
+                    else None
+                ),
+            },
+            run_id=run_id,
+        )
+    else:
+        _kb._append_event(
+            conn,
+            task_id,
+            "completed",
+            _completed_event_payload(result, event_summary, verified_cards, metadata),
+            run_id=run_id,
+        )
 
 def _commit_completion(
     conn: sqlite3.Connection,
@@ -333,41 +524,18 @@ def _commit_completion(
                 verdict=verdict,
             )
             if typed_phase is not None:
-                stamp_run_id = expected_run_id or _kb._current_run_id(conn, task_id)
-                if stamp_run_id is None:
-                    synthetic_run_id = _kb._synthesize_ended_run(
-                        conn,
-                        task_id,
-                        outcome=handoff_kind or "completed",
-                        summary=handoff_summary,
-                        metadata=metadata,
-                    )
-                    stamp_run_id = synthetic_run_id
-                # Recheck the grant's candidate inside the completion write transaction;
-                # the preflight envelope cannot authorize a binding changed since then.
-                try:
-                    metadata = _kb._stamp_lifecycle_metadata(
-                        conn,
-                        task_id,
-                        metadata,
-                        phase=typed_phase,
-                        run_id=stamp_run_id,
-                        verdict=verdict,
-                    )
-                except LifecycleEvidenceError as error:
-                    if synthetic_run_id is not None:
-                        conn.execute(
-                            "DELETE FROM task_runs WHERE id = ? AND task_id = ?",
-                            (synthetic_run_id, task_id),
-                        )
-                    _kb._append_event(
-                        conn,
-                        task_id,
-                        "completion_blocked_lifecycle",
-                        {"reason": str(error)},
-                        run_id=expected_run_id,
-                    )
-                    return False, None, error, accepted_task_ids
+                metadata, synthetic_run_id, stamp_error = _stamp_completion_run(
+                    conn,
+                    task_id,
+                    metadata,
+                    typed_phase=typed_phase,
+                    verdict=verdict,
+                    expected_run_id=expected_run_id,
+                    handoff_kind=handoff_kind,
+                    handoff_summary=handoff_summary,
+                )
+                if stamp_error is not None:
+                    return False, None, stamp_error, accepted_task_ids
             prior_status = _kb._task_status(conn, task_id)
             implementation_routing = _implementation_routing(conn, task_id)
             target_status = (
@@ -443,111 +611,72 @@ def _commit_completion(
                 )
             if isinstance(metadata, dict):
                 staged_copies.extend(_stage_completion_artifacts(conn, task_id, metadata, now))
-            run_outcome = handoff_kind or "completed"
-            run_id = _kb._end_run(
+            run_id = _finalize_completion_run(
                 conn,
                 task_id,
-                outcome=run_outcome,
-                status=target_status,
-                summary=handoff_summary,
+                synthetic_run_id=synthetic_run_id,
+                handoff_kind=handoff_kind,
+                handoff_summary=handoff_summary,
                 metadata=metadata,
+                summary=summary,
+                result=result,
+                prior_status=prior_status,
+                target_status=target_status,
             )
-            if synthetic_run_id is not None:
-                run_id = synthetic_run_id
-                _finish_synthetic_run(
-                    conn,
-                    task_id,
-                    run_id,
-                    outcome=run_outcome,
-                    summary=handoff_summary,
-                    metadata=metadata,
-                )
-            # Never-claimed task: synthesize a run so the handoff fields survive.
-            elif run_id is None and (summary or metadata or result or prior_status == "review"):
-                synth_summary, synth_metadata = handoff_summary, metadata
-                if prior_status == "review" and not synth_summary and not synth_metadata:
-                    synth_summary = _kb._REVIEW_APPROVED_NOTE
-                    synth_metadata = {"source_status": "review", "approval": "manual"}
-                run_id = _kb._synthesize_ended_run(
-                    conn,
-                    task_id,
-                    outcome=run_outcome,
-                    summary=synth_summary,
-                    metadata=synth_metadata,
-                )
-            event_summary = handoff_summary
-            if prior_status == "review" and not event_summary:
-                event_summary = _kb._REVIEW_APPROVED_NOTE
-            if handoff_kind == "changes_requested":
-                _kb._append_event(
-                    conn,
-                    task_id,
-                    "changes_requested",
-                    {
-                        "reason": handoff_summary,
-                        "implementer": reviewer_profile,
-                        "reviewer": task_before.assignee if task_before else None,
-                        "status": target_status,
-                        "lifecycle": (
-                            metadata.get("lifecycle")
-                            if isinstance(metadata, dict)
-                            else None
-                        ),
-                    },
-                    run_id=run_id,
-                )
-            elif handoff_kind == "review_requested":
-                _kb._append_event(
-                    conn,
-                    task_id,
-                    "review_requested",
-                    {
-                        "summary": _kb._first_line(event_summary, 400) or None,
-                        "implementer": task_before.assignee if task_before else None,
-                        "reviewer": handoff_reviewer or reviewer_profile,
-                        "lifecycle": (
-                            metadata.get("lifecycle")
-                            if isinstance(metadata, dict)
-                            else None
-                        ),
-                        **(
-                            {"candidate_supersession": metadata["candidate_supersession"]}
-                            if isinstance(metadata, dict) and "candidate_supersession" in metadata
-                            else {}
-                        ),
-                    },
-                    run_id=run_id,
-                )
-            elif handoff_kind == "validation_requested":
-                _kb._append_event(
-                    conn,
-                    task_id,
-                    "validation_requested",
-                    {
-                        "summary": _kb._first_line(event_summary, 400) or None,
-                        "reviewer": handoff_reviewer,
-                        "lifecycle": (
-                            metadata.get("lifecycle")
-                            if isinstance(metadata, dict)
-                            else None
-                        ),
-                    },
-                    run_id=run_id,
-                )
-            else:
-                _kb._append_event(
-                    conn,
-                    task_id,
-                    "completed",
-                    _completed_event_payload(result, event_summary, verified_cards, metadata),
-                    run_id=run_id,
-                )
+            _emit_completion_event(
+                conn,
+                task_id,
+                handoff_kind=handoff_kind,
+                handoff_summary=handoff_summary,
+                prior_status=prior_status,
+                task_before=task_before,
+                reviewer_profile=reviewer_profile,
+                handoff_reviewer=handoff_reviewer,
+                result=result,
+                verified_cards=verified_cards,
+                metadata=metadata,
+                run_id=run_id,
+                target_status=target_status,
+            )
             accepted_task_ids = _emit_acceptance_changes(
                 conn, acceptance_before, source_task_id=task_id,
             )
     if contract_err is not None:
         raise contract_err
     return True, run_id, None, accepted_task_ids
+
+def _terminal_completion_verdict(
+    conn: sqlite3.Connection,
+    task_id: str,
+    task_before: Any,
+    typed_phase: Optional[str],
+    verdict: Optional[str],
+    metadata: Optional[dict],
+) -> Optional[bool]:
+    """Idempotency gate for an already-``done`` typed card; ``None`` when not terminal."""
+    if not (task_before and task_before.status == "done" and typed_phase is not None):
+        return None
+    projection = get_lifecycle_state(conn, task_id)
+    existing_verdict = (
+        projection.get("review_verdict")
+        if typed_phase == "review"
+        else projection.get("validation_verdict")
+        if typed_phase == "validation"
+        else None
+    )
+    if typed_phase in {"review", "validation"}:
+        normalized = str(verdict or "").strip().upper()
+        if normalized == existing_verdict:
+            return True
+        raise LifecycleEvidenceError("verdict_conflict: terminal lifecycle verdict differs from stored evidence")
+    supplied_head = (
+        metadata.get("head_sha")
+        if isinstance(metadata, dict)
+        else None
+    )
+    if supplied_head and projection.get("head_sha") and supplied_head != projection["head_sha"]:
+        raise LifecycleEvidenceError("verdict_conflict: terminal implementation head differs from stored evidence")
+    return True
 
 def complete_task(
     conn: sqlite3.Connection, task_id: str, *, result: Optional[str] = None,
@@ -572,28 +701,11 @@ def complete_task(
     typed_phase, same_card_handoff, same_card_changes = _completion_modes(
         conn, task_before, task_id, verdict,
     )
-    if task_before and task_before.status == "done" and typed_phase is not None:
-        projection = get_lifecycle_state(conn, task_id)
-        existing_verdict = (
-            projection.get("review_verdict")
-            if typed_phase == "review"
-            else projection.get("validation_verdict")
-            if typed_phase == "validation"
-            else None
-        )
-        if typed_phase in {"review", "validation"}:
-            normalized = str(verdict or "").strip().upper()
-            if normalized == existing_verdict:
-                return True
-            raise LifecycleEvidenceError("verdict_conflict: terminal lifecycle verdict differs from stored evidence")
-        supplied_head = (
-            metadata.get("head_sha")
-            if isinstance(metadata, dict)
-            else None
-        )
-        if supplied_head and projection.get("head_sha") and supplied_head != projection["head_sha"]:
-            raise LifecycleEvidenceError("verdict_conflict: terminal implementation head differs from stored evidence")
-        return True
+    terminal = _terminal_completion_verdict(
+        conn, task_id, task_before, typed_phase, verdict, metadata,
+    )
+    if terminal is not None:
+        return terminal
     now = int(time.time())
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
@@ -1118,6 +1230,214 @@ def edit_task(
             )
     return True
 
+def _review_request_refusal(
+    conn: sqlite3.Connection,
+    task_before: Any,
+    typed_code: Optional[dict],
+    reviewer: Optional[str],
+) -> Optional[str]:
+    """Typed-card refusals that make a review request inadmissible."""
+    if (
+        task_before
+        and task_before.lifecycle_contract
+        and task_before.lifecycle_contract.get("kind") in {"review", "validation"}
+    ):
+        return "typed review/validation cards complete with an explicit verdict"
+    if typed_code and typed_code.get("review_mode") == "separate_card":
+        return "separate-card code tasks complete implementation before dispatching the review card"
+    if typed_code and reviewer is not None:
+        requested_reviewer = _kb._canonical_assignee(reviewer)
+        if requested_reviewer != typed_code.get("reviewer"):
+            return "reviewer does not match the declared lifecycle reviewer"
+    # A typed review run may not hand off as implementation: the phase rubric
+    # (and the implementation evidence stamp below) only fit the implementation
+    # phase, so a reviewer must submit a review verdict instead.
+    #
+    # That guard is about a run that is handing off, so it needs a live run. An idle
+    # card can still report the review phase from a persisted verdict (its reviewer
+    # refused and the card was returned to the queue); refusing there made the review
+    # phase impossible to re-enter, so the same card could never be reviewed again.
+    if (
+        typed_code
+        and typed_code.get("review_mode") == "same_card"
+        and handoff_phase(conn, task_before) == "review"
+        and task_before.current_run_id is not None
+    ):
+        return "same-card review runs must submit a review verdict"
+    return None
+
+
+def _stamp_review_metadata(
+    conn: sqlite3.Connection,
+    task_id: str,
+    task_before: Any,
+    metadata: Optional[dict],
+    expected_run_id: Optional[int],
+) -> tuple[Optional[dict], Optional[str]]:
+    """Preflight implementation stamp outside the write transaction."""
+    stamp_run_id = expected_run_id or (
+        task_before.current_run_id if task_before else None
+    )
+    if stamp_run_id is not None:
+        try:
+            metadata = _kb._stamp_lifecycle_metadata(
+                conn, task_id, metadata, phase="implementation",
+                run_id=stamp_run_id, verdict=None,
+            )
+        except LifecycleEvidenceError as error:
+            with _kb.write_txn(conn):
+                _kb._append_event(
+                    conn, task_id, "completion_blocked_lifecycle",
+                    {"reason": str(error)}, run_id=expected_run_id,
+                )
+            return metadata, str(error)
+    return metadata, None
+
+
+def _same_card_live_review(
+    conn: sqlite3.Connection, task_id: str, typed_code: Optional[dict],
+) -> bool:
+    """Whether a same-card review run is still live inside the write txn."""
+    if not (typed_code and typed_code.get("review_mode") == "same_card"):
+        return False
+    current = _kb.get_task(conn, task_id)
+    # Same rule as the preflight above: the verdict guard is about a run
+    # handing off, so it needs a live run - not a phase left over on an idle card.
+    # A row deleted between the two reads has no phase to compare, so it falls
+    # through to the normal typed failure instead of raising.
+    return (
+        current is not None
+        and current.current_run_id is not None
+        and handoff_phase(conn, current) == "review"
+    )
+
+
+def _review_implementer(
+    conn: sqlite3.Connection,
+    task_id: str,
+    trow: sqlite3.Row,
+    reviewer: Optional[str],
+) -> Optional[str]:
+    """Resolve the profile the requested changes route back to."""
+    implementer = None
+    if trow["current_run_id"] is not None:
+        arow = conn.execute(
+            "SELECT profile FROM task_runs WHERE id = ?", (trow["current_run_id"],),
+        ).fetchone()
+        implementer = arow["profile"] if arow else None
+    if implementer is None and trow["assignee"] != reviewer:
+        implementer = trow["assignee"]
+    if implementer is None:
+        # An idle card can carry the reviewer as its assignee (that is what a
+        # refused review leaves behind), so the implementer comes from the
+        # candidate run that did the work.
+        candidate_row = conn.execute(
+            "SELECT r.profile FROM task_runs r JOIN tasks t ON t.candidate_run_id = r.id "
+            "WHERE t.id = ?",
+            (task_id,),
+        ).fetchone()
+        implementer = candidate_row["profile"] if candidate_row else None
+    return implementer
+
+
+def _drop_synthetic_run(
+    conn: sqlite3.Connection, task_id: str, synthetic_run_id: Optional[int],
+) -> None:
+    """Remove a synthesized run when its transition did not land."""
+    if synthetic_run_id is not None:
+        conn.execute(
+            "DELETE FROM task_runs WHERE id = ? AND task_id = ?",
+            (synthetic_run_id, task_id),
+        )
+
+
+def _stamp_review_request_run(
+    conn: sqlite3.Connection,
+    task_id: str,
+    metadata: Optional[dict],
+    expected_run_id: Optional[int],
+    trow: sqlite3.Row,
+    summary: Optional[str],
+) -> tuple[Optional[dict], Optional[int], Optional[str]]:
+    """Prepare and stamp the implementation handoff inside the review write txn.
+
+    Returns ``(metadata, synthetic_run_id, refusal_reason)``; a refusal
+    deletes the synthetic run and records its blocking event.
+    """
+    try:
+        metadata, _handoff = _kb._prepare_completion_handoff(
+            conn, task_id, metadata, phase="implementation",
+        )
+    except (_kb.HandoffValidationError, _kb.CompletionContractError) as error:
+        _kb._append_event(
+            conn, task_id,
+            "completion_blocked_handoff"
+            if isinstance(error, _kb.HandoffValidationError) else "completion_blocked_contract",
+            {"reason": error.reason}, run_id=expected_run_id,
+        )
+        return metadata, None, str(error)
+    stamp_run_id = expected_run_id or trow["current_run_id"]
+    if stamp_run_id is None:
+        # A restored candidate keeps its own run: it is the launch that
+        # holds the receipt, and synthesis here would replace it.
+        stamp_run_id = restored_candidate_run(conn, task_id, metadata)
+    synthetic_run_id: Optional[int] = None
+    if stamp_run_id is None:
+        synthetic_run_id = _kb._synthesize_ended_run(
+            conn, task_id, outcome="review_requested", summary=summary, metadata=metadata,
+        )
+        stamp_run_id = synthetic_run_id
+    try:
+        metadata = _kb._stamp_lifecycle_metadata(
+            conn, task_id, metadata, phase="implementation",
+            run_id=stamp_run_id, verdict=None,
+        )
+    except LifecycleEvidenceError as error:
+        _drop_synthetic_run(conn, task_id, synthetic_run_id)
+        _kb._append_event(
+            conn, task_id, "completion_blocked_lifecycle", {"reason": str(error)},
+            run_id=expected_run_id,
+        )
+        return metadata, None, str(error)
+    return metadata, synthetic_run_id, None
+
+
+def _finish_review_request_run(
+    conn: sqlite3.Connection,
+    task_id: str,
+    synthetic_run_id: Optional[int],
+    summary: Optional[str],
+    metadata: Optional[dict],
+    implementer: Optional[str],
+) -> Optional[int]:
+    """Close the run the review request refers to, synthesizing when absent."""
+    if synthetic_run_id is not None:
+        _finish_synthetic_run(
+            conn, task_id, synthetic_run_id,
+            outcome="review_requested", summary=summary, metadata=metadata,
+        )
+        return synthetic_run_id
+    return _kb._end_or_synthesize_run(
+        conn, task_id, outcome="review_requested", status="review",
+        summary=summary, metadata=metadata, synthesize=bool(summary or metadata),
+        profile=implementer,
+    )
+
+def _re_review_reviewer(
+    conn: sqlite3.Connection, task_id: str, reviewer: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """Default a re-review to the latest ``changes_requested`` provenance."""
+    if reviewer is not None:
+        return reviewer, None
+    provenance = _prior_reviewer(conn, task_id)
+    if provenance is False:
+        return None, (
+            "re-review has no durable reviewer provenance (the "
+            "latest changes_requested event is missing or "
+            "malformed); pass reviewer= explicitly"
+        )
+    return provenance, None
+
 def request_review(
     conn: sqlite3.Connection, task_id: str, *, summary: Optional[str] = None,
     metadata: Optional[dict] = None, reviewer: Optional[str] = None,
@@ -1140,35 +1460,11 @@ def request_review(
         if task_before and task_before.lifecycle_contract and task_before.lifecycle_contract.get("kind") == "code"
         else None
     )
-    if (
-        task_before
-        and task_before.lifecycle_contract
-        and task_before.lifecycle_contract.get("kind") in {"review", "validation"}
-    ):
-        return _ret(False, "typed review/validation cards complete with an explicit verdict")
-    if typed_code and typed_code.get("review_mode") == "separate_card":
-        return _ret(False, "separate-card code tasks complete implementation before dispatching the review card")
-    if typed_code and reviewer is not None:
-        requested_reviewer = _kb._canonical_assignee(reviewer)
-        if requested_reviewer != typed_code.get("reviewer"):
-            return _ret(False, "reviewer does not match the declared lifecycle reviewer")
+    refusal = _review_request_refusal(conn, task_before, typed_code, reviewer)
+    if refusal is not None:
+        return _ret(False, refusal)
     if typed_code:
         reviewer = typed_code.get("reviewer")
-    # A typed review run may not hand off as implementation: the phase rubric
-    # (and the implementation evidence stamp below) only fit the implementation
-    # phase, so a reviewer must submit a review verdict instead.
-    #
-    # That guard is about a run that is handing off, so it needs a live run. An idle
-    # card can still report the review phase from a persisted verdict (its reviewer
-    # refused and the card was returned to the queue); refusing there made the review
-    # phase impossible to re-enter, so the same card could never be reviewed again.
-    if (
-        typed_code
-        and typed_code.get("review_mode") == "same_card"
-        and handoff_phase(conn, task_before) == "review"
-        and task_before.current_run_id is not None
-    ):
-        return _ret(False, "same-card review runs must submit a review verdict")
 
     summary = _kb.redact_review_value(summary)
     metadata = _kb.redact_review_value(metadata)
@@ -1195,46 +1491,18 @@ def request_review(
             )
         return _ret(False, str(error))
     if typed_code:
-        stamp_run_id = expected_run_id or (
-            task_before.current_run_id if task_before else None
+        metadata, stamp_refusal = _stamp_review_metadata(
+            conn, task_id, task_before, metadata, expected_run_id,
         )
-        if stamp_run_id is not None:
-            try:
-                metadata = _kb._stamp_lifecycle_metadata(
-                    conn,
-                    task_id,
-                    metadata,
-                    phase="implementation",
-                    run_id=stamp_run_id,
-                    verdict=None,
-                )
-            except LifecycleEvidenceError as error:
-                with _kb.write_txn(conn):
-                    _kb._append_event(
-                        conn,
-                        task_id,
-                        "completion_blocked_lifecycle",
-                        {"reason": str(error)},
-                        run_id=expected_run_id,
-                    )
-                return _ret(False, str(error))
+        if stamp_refusal is not None:
+            return _ret(False, stamp_refusal)
     contract_err: Optional[_kb.CompletionContractError] = None
     synthetic_run_id: Optional[int] = None
     with _artifact_write_txn(conn) as staged_copies:
         # Re-read the card inside the txn: a review claim can land between the
         # preflight check above and the mutation below.
-        if typed_code and typed_code.get("review_mode") == "same_card":
-            current = _kb.get_task(conn, task_id)
-            # Same rule as the preflight above: the verdict guard is about a run
-            # handing off, so it needs a live run - not a phase left over on an idle card.
-            # A row deleted between the two reads has no phase to compare, so it falls
-            # through to the normal typed failure instead of raising.
-            if (
-                current is not None
-                and current.current_run_id is not None
-                and handoff_phase(conn, current) == "review"
-            ):
-                return _ret(False, "same-card review runs must submit a review verdict")
+        if _same_card_live_review(conn, task_id, typed_code):
+            return _ret(False, "same-card review runs must submit a review verdict")
         if _completion_contract_snapshot(conn, task_id) != preflight_contract:
             contract_err = _kb.CompletionContractError(
                 task_id,
@@ -1264,80 +1532,17 @@ def request_review(
                     "(worker ownership) or force=True (explicit operator "
                     "override) instead of clearing the live run's claim",
                 )
-            if reviewer is None:
-                reviewer = _prior_reviewer(conn, task_id)
-                if reviewer is False:
-                    return _ret(
-                        False, "re-review has no durable reviewer provenance (the "
-                        "latest changes_requested event is missing or "
-                        "malformed); pass reviewer= explicitly",
-                    )
+            reviewer, provenance_refusal = _re_review_reviewer(conn, task_id, reviewer)
+            if provenance_refusal is not None:
+                return _ret(False, provenance_refusal)
             reviewer = _kb._canonical_assignee(reviewer)
-            implementer = None
-            if trow["current_run_id"] is not None:
-                arow = conn.execute(
-                    "SELECT profile FROM task_runs WHERE id = ?", (trow["current_run_id"],),
-                ).fetchone()
-                implementer = arow["profile"] if arow else None
-            if implementer is None and trow["assignee"] != reviewer:
-                implementer = trow["assignee"]
-            if implementer is None:
-                # An idle card can carry the reviewer as its assignee (that is what a
-                # refused review leaves behind), so the implementer comes from the
-                # candidate run that did the work.
-                candidate_row = conn.execute(
-                    "SELECT r.profile FROM task_runs r JOIN tasks t ON t.candidate_run_id = r.id "
-                    "WHERE t.id = ?",
-                    (task_id,),
-                ).fetchone()
-                implementer = candidate_row["profile"] if candidate_row else None
+            implementer = _review_implementer(conn, task_id, trow, reviewer)
             if typed_code:
-                try:
-                    metadata, _handoff = _kb._prepare_completion_handoff(
-                        conn, task_id, metadata, phase="implementation",
-                    )
-                except (_kb.HandoffValidationError, _kb.CompletionContractError) as error:
-                    _kb._append_event(
-                        conn, task_id,
-                        "completion_blocked_handoff"
-                        if isinstance(error, _kb.HandoffValidationError) else "completion_blocked_contract",
-                        {"reason": error.reason}, run_id=expected_run_id,
-                    )
-                    return _ret(False, str(error))
-                stamp_run_id = expected_run_id or trow["current_run_id"]
-                if stamp_run_id is None:
-                    # A restored candidate keeps its own run: it is the launch that
-                    # holds the receipt, and synthesis here would replace it.
-                    stamp_run_id = restored_candidate_run(conn, task_id, metadata)
-                if stamp_run_id is None:
-                    synthetic_run_id = _kb._synthesize_ended_run(
-                        conn,
-                        task_id,
-                        outcome="review_requested",
-                        summary=summary,
-                        metadata=metadata,
-                    )
-                    stamp_run_id = synthetic_run_id
-                try:
-                    metadata = _kb._stamp_lifecycle_metadata(
-                        conn,
-                        task_id,
-                        metadata,
-                        phase="implementation",
-                        run_id=stamp_run_id,
-                        verdict=None,
-                    )
-                except LifecycleEvidenceError as error:
-                    if synthetic_run_id is not None:
-                        conn.execute(
-                            "DELETE FROM task_runs WHERE id = ? AND task_id = ?",
-                            (synthetic_run_id, task_id),
-                        )
-                    _kb._append_event(
-                        conn, task_id, "completion_blocked_lifecycle", {"reason": str(error)},
-                        run_id=expected_run_id,
-                    )
-                    return _ret(False, str(error))
+                metadata, synthetic_run_id, stamp_refusal = _stamp_review_request_run(
+                    conn, task_id, metadata, expected_run_id, trow, summary,
+                )
+                if stamp_refusal is not None:
+                    return _ret(False, stamp_refusal)
 
             assignee_sql = ", assignee = ?" if reviewer is not None else ""
             run_guard = "" if expected_run_id is None else " AND current_run_id = ?"
@@ -1362,11 +1567,7 @@ def request_review(
                 params,
             )
             if cur.rowcount != 1:
-                if synthetic_run_id is not None:
-                    conn.execute(
-                        "DELETE FROM task_runs WHERE id = ? AND task_id = ?",
-                        (synthetic_run_id, task_id),
-                    )
+                _drop_synthetic_run(conn, task_id, synthetic_run_id)
                 return _ret(
                     False, "task is not in running/ready (or expected_run_id did not match the current run)",
                 )
@@ -1374,22 +1575,9 @@ def request_review(
                 staged_copies.extend(_stage_completion_artifacts(
                     conn, task_id, metadata, int(time.time()), uploaded_by="kanban_request_review",
                 ))
-            if synthetic_run_id is not None:
-                run_id = synthetic_run_id
-                _finish_synthetic_run(
-                    conn,
-                    task_id,
-                    run_id,
-                    outcome="review_requested",
-                    summary=summary,
-                    metadata=metadata,
-                )
-            else:
-                run_id = _kb._end_or_synthesize_run(
-                    conn, task_id, outcome="review_requested", status="review",
-                    summary=summary, metadata=metadata, synthesize=bool(summary or metadata),
-                    profile=implementer,
-                )
+            run_id = _finish_review_request_run(
+                conn, task_id, synthetic_run_id, summary, metadata, implementer,
+            )
             lifecycle = metadata.get("lifecycle") if isinstance(metadata, dict) else None
             if isinstance(lifecycle, dict):
                 conn.execute(

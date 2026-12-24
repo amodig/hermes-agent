@@ -279,6 +279,7 @@ def resolve_plugin_command_result(result: Any) -> Any:
 
 
 class PluginDispatchMixin:
+    _hooks: dict[str, list[Callable]]
     _hook_owners: dict[tuple[str, int], str]
 
     @staticmethod
@@ -969,7 +970,7 @@ def dispatch_required_worker_execution(
                     return False, "a policy callback may not modify arguments"
                 continue
             return False, "another policy callback refused this invocation"
-    except (Exception, SystemExit) as exc:
+    except (Exception, SystemExit) as exc:  # health: allow BLE001 -- every plugin failure must deny approval
         return False, f"required approval callback failed: {str(exc)[:200]}"
     if not isinstance(result, Mapping):
         return False, "required approval callback returned no decision"

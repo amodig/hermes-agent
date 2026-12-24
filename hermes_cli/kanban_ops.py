@@ -11,12 +11,13 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
-from hermes_cli.kanban_output import _err, _fmt_ts, _print_json
+from hermes_cli.kanban_output import _err, _fmt_ts, _json_out, _print_json
 
 
 def _kanban_config() -> dict:
@@ -204,7 +205,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     HEALTH_WINDOW = 6  # ticks (default 30s at interval=5)
     # One limiter per alert class: a persistent guard hold must not consume the
     # slot that reports a profile/PATH failure, and vice versa.
-    health_state = {
+    health_state: dict[str, Any] = {
         "bad_ticks": 0, "guarded_ticks": 0, "guard_holds": [],
         "last_guard_warn_at": 0, "last_stuck_warn_at": 0,
     }
@@ -215,7 +216,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         try:
             with kbc.connect_closing() as conn:
                 return kbd.spawnable_lane_ids(conn)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- telemetry must fail open: any probe error reads as no pending work rather than killing the dispatch tick
             return []
 
     def _on_tick(res):
@@ -435,3 +436,41 @@ def _cmd_repair(args: argparse.Namespace) -> int:
         "further) or move the file aside to start a new board."
     )
     return 1
+
+
+def _profile_author() -> str:
+    """Best-effort author name for an interactive CLI call."""
+    from hermes_cli.profiles import current_profile_name
+    return current_profile_name("user") or "user"
+
+
+def _cmd_rework_review(args: argparse.Namespace) -> int:
+    board = str(getattr(args, "board", "") or "").strip()
+    if not board:
+        return _err("kanban rework-review requires an explicit --board <slug>", 2)
+    reason = " ".join(getattr(args, "reason", ()) or ())
+    reason = str(kb.redact_review_value(reason)).strip()
+    if not reason:
+        return _err("kanban rework-review requires a non-empty --reason", 2)
+    with kbc.connect_closing() as conn:
+        try:
+            outcome = kb.rework_review_graph(
+                conn,
+                args.implementation_id,
+                getattr(args, "reviewer_id", None),
+                getattr(args, "tester_id", None),
+                expected_implementation_version=args.expected_implementation_version,
+                expected_reviewer_version=getattr(args, "expected_reviewer_version", None),
+                expected_tester_version=getattr(args, "expected_tester_version", None),
+                reason=reason,
+                author=_profile_author(),
+            )
+        except (ValueError, kb.LifecycleEvidenceError) as exc:
+            return _err(f"kanban: rework-review: {exc}")
+    if _json_out(args, outcome):
+        return 0
+    print(
+        f"Reworked {args.implementation_id} -> {outcome['status']} "
+        f"(invalidated {len(outcome['invalidated'])} dependent card(s))"
+    )
+    return 0

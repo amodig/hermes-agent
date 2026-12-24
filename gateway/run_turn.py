@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- keep coordination completion and refusal on the same turn and cancellation paths
 """Agent-turn execution for GatewayRunner: _handle_message_with_agent, _run_agent*, proxy path,
 MCP reload. Bound onto ``GatewayRunner`` via the MRO; ``gateway.run`` internals
 are imported lazily inside method bodies (import cycle) so ``patch("gateway.run.X")`` still works.
@@ -1351,7 +1352,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         retain_worker = (
             turn_ctx.source is not None and
             getattr(turn_ctx.source.platform, "value", None) == "irc"
-            and getattr(self._delivery_adapter_for(turn_ctx.source), "coordination", False) is True)
+            and getattr(self._delivery_adapter_for(turn_ctx.source), "coordination", False) is True)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         try:
             while True:
                 done, _ = await asyncio.wait({worker.executor_task}, timeout=5.0)
@@ -1385,7 +1386,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                         await asyncio.shield(worker.executor_task)
                     except asyncio.CancelledError:
                         continue
-                    except Exception:
+                    except Exception:  # health: allow BLE001 -- the normal turn path reports the worker failure after cancellation settles
                         break  # The completed worker's failure is handled by the normal turn path.
 
     def _run_agent_evict_on_fallback(self, turn_ctx: TurnContext) -> None:
@@ -1980,7 +1981,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         Keys: "final_response", "messages", "api_calls", "completed"."""
         if self._get_proxy_url():
             if getattr(source.platform, "value", None) == "irc":
-                adapter = self._delivery_adapter_for(source)
+                adapter = self._delivery_adapter_for(source)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 if getattr(adapter, "coordination", False) is True:
                     # Remote API toolsets are independently configured; zero tools cannot be guaranteed.
                     await adapter.send(source.chat_id, "unavailable", metadata={

@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- coordination admission has to precede message routing on the existing inbound path
 """Inbound message pipeline (_handle_message, text/media preparation, durable-turn markers, plugin injection) for GatewayRunner.
 
 Split out of ``gateway/run.py``; bound onto ``GatewayRunner`` via the MRO.

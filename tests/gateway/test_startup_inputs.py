@@ -92,6 +92,7 @@ def test_startup_snapshot_refuses_changed_inputs_and_identity(tmp_path, monkeypa
     inputs.write_startup_inputs(home, snapshot)
     identity = {"pid": snapshot["pid"], "start_time": snapshot["start_time"]}
     snapshot_path = home / "gateway_startup_inputs.json"
+    # health: allow HX011 -- one mutation per parametrized startup identity check
     if change == "created":
         source.write_text("FIXTURE=after\n")
     elif change == "deleted":

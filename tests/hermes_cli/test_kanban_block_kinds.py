@@ -208,6 +208,7 @@ def test_dependency_block_with_terminal_parents_parks_then_escalates(
 
 
 def test_dependency_block_with_open_parent_stays_parked_across_dispatch_tick(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home: Path, all_assignees_spawnable,
 ) -> None:
@@ -562,6 +563,7 @@ def test_cli_fenced_unblock_requires_a_single_task(
 
 @pytest.mark.parametrize("reused", [False, True])
 def test_failed_launch_preparation_discards_its_prepared_worktree(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reused: bool,
 ) -> None:

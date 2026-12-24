@@ -62,7 +62,7 @@ _MAX_INFLIGHT_CALLS = 16
 
 def configured_external_prefetch_timeout(value: object) -> Optional[float]:
     """Normalize a profile override before it reaches Thread.join or the gateway cache key."""
-    if type(value) in (int, float) and 0 < value <= MAX_SAFE_TIMEOUT_S:
+    if (type(value) is int or type(value) is float) and 0 < value <= MAX_SAFE_TIMEOUT_S:
         return float(value)
     return None
 

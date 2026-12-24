@@ -175,8 +175,9 @@ def _submit() -> Optional[int]:
     try:
         params = {'board': os.environ['HERMES_KANBAN_BOARD'], 'task_id': os.environ['HERMES_KANBAN_TASK'],
             'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
-        if 'HERMES_KANBAN_ATTEMPT_ID' in os.environ:
-            params['attempt_id'] = os.environ['HERMES_KANBAN_ATTEMPT_ID']  # receipt selector, not a capability
+        attempt = os.environ.get('HERMES_KANBAN_ATTEMPT_ID')  # health: allow HX002 -- owner-issued receipt selector, not configuration
+        if attempt is not None:
+            params['attempt_id'] = attempt
         board_db = os.environ['HERMES_KANBAN_DB']
         if not _register_worker(params, board_db):
             # No exit trailer: the task log now belongs to the run that replaced this one.

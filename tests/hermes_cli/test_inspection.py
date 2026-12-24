@@ -52,6 +52,7 @@ def test_outer_main_captures_child_streams_before_forwarding(monkeypatch):
     monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_flag=0))
     def run(command, **kwargs):
         assert command[0] == "sandbox"
+        assert 0 < kwargs.pop("timeout") < float("inf")
         assert kwargs == {"close_fds": True, "capture_output": True, "text": True, "encoding": "utf-8", "check": False}
         return subprocess.CompletedProcess(command, 0, '{"protocol": 1}\n', "safe diagnostic\n")
     monkeypatch.setattr(subprocess, "run", run)
@@ -468,8 +469,8 @@ def test_inspection_refuses_selection_changes_after_the_domain_read(installation
 import hermes_cli.inspection as inspection
 import pm.environments
 original = inspection._config_get
-def changing(config, key):
-    value = original(config, key)
+def changing(key):
+    value = original(key)
     original_selection = pm.environments.committed_venv
     selections = 0
     def select(root):

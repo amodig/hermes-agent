@@ -31,7 +31,7 @@ from hermes_cli.kanban_output import (
 from hermes_cli.kanban_db_receipts import candidate_identity, rebind_candidate
 from hermes_cli.kanban_boards import _dispatch_boards
 from hermes_cli.kanban_ops import (
-    _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_repair, _cmd_tail, _cmd_watch,
+    _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_repair, _cmd_rework_review, _cmd_tail, _cmd_watch,
 )
 from hermes_cli.kanban_parser import build_parser
 
@@ -484,6 +484,49 @@ def _print_section(title: str, lines) -> None:
         print(line)
 
 
+def _show_field(label: str, value) -> None:
+    print(f"  {label + ':':<11}{value}")
+
+
+def _print_show_fields(task, display_title, effective_goal, lifecycle) -> None:
+    """The human ``show`` header: identity fields, then the effective retry threshold."""
+    print(f"Task {task.id}: {display_title}")
+    _show_field("version", task.version)
+    _show_field("revision", task.revision)
+    _show_field("goal-revision", task.goal_revision_id or "-")
+    if effective_goal:
+        _show_field("effective-goal",
+              f"v{effective_goal.get('version', effective_goal.get('goal_version', '?'))} "
+              f"by {effective_goal.get('author') or '-'}")
+        _show_field("goal-reason", effective_goal.get("reason") or "-")
+    _show_field("acceptance", lifecycle.get("acceptance", "unclassified"))
+    _show_field("lifecycle", lifecycle)
+    _show_field("status", task.status)
+    _show_field("assignee", task.assignee or "-")
+    if task.tenant:
+        _show_field("tenant", task.tenant)
+    _show_field("workspace", f"{task.workspace_kind}" + (f" @ {task.workspace_path}" if task.workspace_path else ""))
+    if task.branch_name:
+        _show_field("branch", task.branch_name)
+    if task.skills:
+        _show_field("skills", ", ".join(task.skills))
+    if task.model_override:
+        _prov = f" (provider: {task.provider_override})" if task.provider_override else ""
+        _show_field("model", f"{task.model_override}{_prov}")
+    if task.reasoning_effort:
+        _show_field("reasoning", task.reasoning_effort)
+    # Effective retry threshold (task > config > default) explains auto-blocks.
+    if task.max_retries is not None:
+        print(f"  max-retries: {task.max_retries} (task)")
+    else:
+        cfg_val = _kanban_config().get("failure_limit")
+        if cfg_val is not None and int(cfg_val) != kb.DEFAULT_FAILURE_LIMIT:
+            print(f"  max-retries: {int(cfg_val)} (config kanban.failure_limit)")
+        else:
+            print(f"  max-retries: {kb.DEFAULT_FAILURE_LIMIT} (default)")
+    _show_field("created", f"{_fmt_ts(task.created_at)} by {task.created_by or '-'}")
+
+
 def _cmd_show(args: argparse.Namespace) -> int:
     rsk, rc = _run_state_kwargs(args, "show")
     if rc:
@@ -557,44 +600,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
         })
         return 0
 
-    def field(label: str, value) -> None:
-        print(f"  {label + ':':<11}{value}")
-
-    print(f"Task {task.id}: {display_title}")
-    field("version", task.version)
-    field("revision", task.revision)
-    field("goal-revision", task.goal_revision_id or "-")
-    if effective_goal:
-        field("effective-goal",
-              f"v{effective_goal.get('version', effective_goal.get('goal_version', '?'))} "
-              f"by {effective_goal.get('author') or '-'}")
-        field("goal-reason", effective_goal.get("reason") or "-")
-    field("acceptance", lifecycle.get("acceptance", "unclassified"))
-    field("lifecycle", lifecycle)
-    field("status", task.status)
-    field("assignee", task.assignee or "-")
-    if task.tenant:
-        field("tenant", task.tenant)
-    field("workspace", f"{task.workspace_kind}" + (f" @ {task.workspace_path}" if task.workspace_path else ""))
-    if task.branch_name:
-        field("branch", task.branch_name)
-    if task.skills:
-        field("skills", ", ".join(task.skills))
-    if task.model_override:
-        _prov = f" (provider: {task.provider_override})" if task.provider_override else ""
-        field("model", f"{task.model_override}{_prov}")
-    if task.reasoning_effort:
-        field("reasoning", task.reasoning_effort)
-    # Effective retry threshold (task > config > default) explains auto-blocks.
-    if task.max_retries is not None:
-        print(f"  max-retries: {task.max_retries} (task)")
-    else:
-        cfg_val = _kanban_config().get("failure_limit")
-        if cfg_val is not None and int(cfg_val) != kb.DEFAULT_FAILURE_LIMIT:
-            print(f"  max-retries: {int(cfg_val)} (config kanban.failure_limit)")
-        else:
-            print(f"  max-retries: {kb.DEFAULT_FAILURE_LIMIT} (default)")
-    field("created", f"{_fmt_ts(task.created_at)} by {task.created_by or '-'}")
+    _print_show_fields(task, display_title, effective_goal, lifecycle)
 
     # Diagnostics up top so CLI users see distress signals before scrolling.
     from hermes_cli import kanban_diagnostics as kd
@@ -605,13 +611,13 @@ def _cmd_show(args: argparse.Namespace) -> int:
         print(f"\n  Diagnostics ({len(diags)}):")
         _print_diagnostics(diags, "    ", with_kind=False)
     if task.started_at:
-        field("started", _fmt_ts(task.started_at))
+        _show_field("started", _fmt_ts(task.started_at))
     if task.completed_at:
-        field("completed", _fmt_ts(task.completed_at))
+        _show_field("completed", _fmt_ts(task.completed_at))
     if parents:
-        field("parents", ", ".join(parents))
+        _show_field("parents", ", ".join(parents))
     if children:
-        field("children", ", ".join(children))
+        _show_field("children", ", ".join(children))
     if display_body:
         _print_section("Body:", [display_body])
     if task.result:
@@ -687,6 +693,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
         if not ok:
             return _err(f"no such task: {args.task_id}")
         task = kb.get_task(conn, args.task_id)
+        assert task is not None  # ok=True proves update_task matched a row that still exists
         effective_goal = kb.get_effective_goal(conn, args.task_id)
 
     task_payload = _task_to_dict(task)
@@ -1048,6 +1055,7 @@ def _cmd_claim(args: argparse.Namespace) -> int:
                         f"lock={existing.claim_lock or '(none)'} "
                         f"(the task changed while its workspace was resolved)")
         # A successful claim proves the row still existed, so resolution above ran.
+        assert pending is not None and workspace is not None
         # Persist the kind it was resolved as: a role card converted from the scratch
         # default is a worktree now, and completion cleanup follows the recorded kind.
         # Another operator can rebind the candidate card between resolution and this
@@ -1558,37 +1566,6 @@ def _cmd_request_changes(args: argparse.Namespace) -> int:
         if not ok:
             return _err(f"cannot request changes for {tid}: {detail or 'invalid review state'}")
         print(f"Requested changes for {tid}" + (f"; routed to {detail}" if detail else ""))
-    return 0
-
-def _cmd_rework_review(args: argparse.Namespace) -> int:
-    board = str(getattr(args, "board", "") or "").strip()
-    if not board:
-        return _err("kanban rework-review requires an explicit --board <slug>", 2)
-    reason = " ".join(getattr(args, "reason", ()) or ())
-    reason = str(kb.redact_review_value(reason)).strip()
-    if not reason:
-        return _err("kanban rework-review requires a non-empty --reason", 2)
-    with kbc.connect_closing() as conn:
-        try:
-            outcome = kb.rework_review_graph(
-                conn,
-                args.implementation_id,
-                getattr(args, "reviewer_id", None),
-                getattr(args, "tester_id", None),
-                expected_implementation_version=args.expected_implementation_version,
-                expected_reviewer_version=getattr(args, "expected_reviewer_version", None),
-                expected_tester_version=getattr(args, "expected_tester_version", None),
-                reason=reason,
-                author=_profile_author(),
-            )
-        except (ValueError, kb.LifecycleEvidenceError) as exc:
-            return _err(f"kanban: rework-review: {exc}")
-    if _json_out(args, outcome):
-        return 0
-    print(
-        f"Reworked {args.implementation_id} -> {outcome['status']} "
-        f"(invalidated {len(outcome['invalidated'])} dependent card(s))"
-    )
     return 0
 
 

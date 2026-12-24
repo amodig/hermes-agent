@@ -29,10 +29,19 @@ def _runtime_claim_metadata(
     worker_start_time: Optional[int] = None,
     preparation_id: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    values = (runtime_identity, worker_pid, worker_start_time, preparation_id)
-    if not any(value is not None for value in values):
+    if (
+        runtime_identity is None
+        and worker_pid is None
+        and worker_start_time is None
+        and preparation_id is None
+    ):
         return None
-    if not all(value is not None for value in values):
+    if (
+        runtime_identity is None
+        or worker_pid is None
+        or worker_start_time is None
+        or preparation_id is None
+    ):
         raise LifecycleContractError(
             "runtime identity, worker pid, worker start time, and preparation id are all required"
         )

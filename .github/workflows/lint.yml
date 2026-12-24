@@ -45,6 +45,9 @@ jobs:
     if: inputs.python || inputs.event_name == 'pull_request'
     runs-on: ${{ github.event_name == 'pull_request' && github.repository == 'amodig/hermes-agent' && 'ubuntu-24.04' || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: 20
+    env:
+      # Only the v1.0.8 import predates the fork's ruff.toml. Measure every fork change against the release.
+      PR_LINT_BASE: ${{ github.repository == 'amodig/hermes-agent' && github.event_name == 'pull_request' && github.event.number == 60 && github.base_ref == 'loota-main' && 'a6a705983d77be85fa50121eb5f7768f4f6c321d' || 'HEAD^1' }}
     steps:
       - name: Checkout code
         uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
@@ -116,11 +119,12 @@ jobs:
 
       # Per-unit ratchet: every function and file keeps its own cap (its value on main when it is
       # already over target, else the target) and pattern rules compare fingerprints, so a PR
-      # cannot trade one violation for another. The merge commit is compared with its first
-      # parent (current main), so an improvement that lands on main is locked in at once.
-      - name: Ratchet the PR against the base branch tip
+      # cannot trade one violation for another.
+      - name: Ratchet the PR against its lint baseline
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && inputs.event_name == 'pull_request' }}
-        run: just check --only health --base HEAD^1
+        run: |
+          git merge-base --is-ancestor "$PR_LINT_BASE" HEAD
+          just check --only health --base "$PR_LINT_BASE"
 
       # ── Main baseline cache (push to main, python lane) ───────────────────────────────────
 
@@ -151,8 +155,8 @@ jobs:
         id: base
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && inputs.event_name == 'pull_request' && inputs.python }}
         run: |
-          BASE_SHA=$(git rev-parse HEAD^1 2>/dev/null || git merge-base "origin/${{ github.base_ref }}" HEAD)
-          echo "ref=HEAD^1" >> "$GITHUB_OUTPUT"
+          BASE_SHA=$(git rev-parse --verify "$PR_LINT_BASE^{commit}")
+          echo "ref=$PR_LINT_BASE" >> "$GITHUB_OUTPUT"
           python scripts/ci/lint_baseline.py key --base-sha "$BASE_SHA"
 
       - name: Restore main lint baseline cache

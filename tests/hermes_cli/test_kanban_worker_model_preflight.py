@@ -274,10 +274,6 @@ def test_owner_policy_takes_the_card_model_or_refuses_before_a_receipt(tmp_path,
 
 
 def test_preflight_never_imports_the_gateway_runner(tmp_path):
-    import os
-    import subprocess
-    import sys
-
     root = tmp_path / ".hermes"
     profile = root / "profiles" / "worker"
     profile.mkdir(parents=True)

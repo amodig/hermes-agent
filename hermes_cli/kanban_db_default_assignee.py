@@ -30,8 +30,8 @@ def apply_default_assignee(
     """
     try:
         with nullcontext() if dry_run else _kb.write_txn(conn):
-            assignee = _kb._canonical_assignee(assignee)
-            if not assignee:
+            canonical = _kb._canonical_assignee(assignee)
+            if not canonical:
                 return False
             row = conn.execute(
                 "SELECT lifecycle_contract FROM tasks WHERE id = ? AND status = 'ready' "
@@ -40,21 +40,21 @@ def apply_default_assignee(
             if row is None:
                 return False
             _kb._validate_lifecycle_role_identity(
-                conn, _kb.safe_decode_contract(row["lifecycle_contract"]), assignee, task_id=task_id,
+                conn, _kb.safe_decode_contract(row["lifecycle_contract"]), canonical, task_id=task_id,
             )
             if dry_run:
                 return True
             updated = conn.execute(
                 "UPDATE tasks SET assignee = ? WHERE id = ? "
                 "AND (assignee IS NULL OR assignee = '')",
-                (assignee, task_id),
+                (canonical, task_id),
             )
             if updated.rowcount != 1:
                 # The card was assigned after the tick's read; do not log a phantom assignment.
                 return False
             _kb._append_event(
                 conn, task_id, "assigned",
-                {"assignee": assignee, "source": "kanban.default_assignee"},
+                {"assignee": canonical, "source": "kanban.default_assignee"},
             )
     except Exception:  # health: allow BLE001 -- per-card tick boundary moved from kanban_db_dispatch; logs exc_info
         _log.debug(

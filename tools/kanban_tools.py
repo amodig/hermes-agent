@@ -11,11 +11,13 @@ import functools
 import json
 import logging
 import os
+import sqlite3
 import time
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from typing import Any, Callable, Optional
 
-from agent.delegation_context import owned_kanban_task
+from agent.delegation_context import KANBAN_ENV_KEYS, is_delegated_child_process_context, owned_kanban_task
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import (
     BLOCKED_VERDICTS,
@@ -112,9 +114,9 @@ def _check_kanban_orchestrator_mode() -> bool:
 
 
 def _sealed_worker() -> bool:
-    from hermes_cli import worker_startup
+    from hermes_cli import worker_startup  # health: allow PLC0415 -- lazy so non-kanban agents never pay the verified-launcher import
 
-    return worker_startup._GRANT is not None or os.environ.get("HERMES_KANBAN_RUNTIME_FENCE") == "1"
+    return worker_startup._GRANT is not None or os.environ.get("HERMES_KANBAN_RUNTIME_FENCE") == "1"  # health: allow HX002 -- launcher-set runtime-fence fact the sealed worker reads, not a user setting
 
 
 @no_cache_check_fn
@@ -301,8 +303,8 @@ def _enforce_worker_task_ownership(tid: str) -> None:
 
 def _enforce_runtime_fence(tool_name: str) -> None:
     if (
-        os.environ.get("HERMES_KANBAN_RUNTIME_FENCE") == "1"
-        and os.environ.get("HERMES_KANBAN_RUNTIME_GRANTED") != "1"
+        os.environ.get("HERMES_KANBAN_RUNTIME_FENCE") == "1"  # health: allow HX002 -- launcher-set fence flag the worker reads, not a user setting
+        and os.environ.get("HERMES_KANBAN_RUNTIME_GRANTED") != "1"  # health: allow HX002 -- launcher-set grant flag the worker reads, not a user setting
     ):
         raise _Reject(f"{tool_name} refused before verified worker runtime grant")
 
@@ -345,7 +347,7 @@ def _resolved_board(board: Optional[str]) -> str:
     Resolved once per call: re-reading the current-board pointer after the
     connection was opened could name a different board.
     """
-    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db as kb  # health: allow PLC0415 -- kanban_db is heavy; this module must import without it (see _board)
 
     return board or kb.get_current_board()
 
@@ -457,6 +459,17 @@ def _parse_bool_arg(args: dict, name: str) -> bool:
 
 def _opt_int(value: Any, default: Optional[int] = None) -> Optional[int]:
     return int(value) if value is not None else default
+
+
+def _req_int(args: dict, name: str) -> int:
+    """A required integer argument (CAS versions): a clean ``_Reject``, never a raw TypeError."""
+    value = args.get(name)
+    if value is None or isinstance(value, bool):
+        raise _Reject(f"{name} must be an integer")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise _Reject(f"{name} must be an integer")
 
 
 _TASK_FIELDS = tuple(
@@ -758,10 +771,7 @@ def inject_new_comments_from_env(agent: Any) -> bool:
 
 def _handle_bounded_show(args: dict) -> str:
     """Authenticate before opening the retained board; never initialize a reader."""
-    import sqlite3
-    from pathlib import Path
-    from agent.delegation_context import KANBAN_ENV_KEYS, is_delegated_child_process_context
-    from hermes_cli import kanban_db as kb, kanban_db_evidence as evidence, worker_startup
+    from hermes_cli import kanban_db as kb, kanban_db_evidence as evidence, worker_startup  # health: allow PLC0415 -- lazy kanban/worker stack: only the bounded evidence reader pays this import
 
     def refuse(code):
         return tool_error(code, ok=False, code=code)
@@ -786,7 +796,7 @@ def _handle_bounded_show(args: dict) -> str:
             inherited_db = os.environ.get("HERMES_KANBAN_DB", "").strip()
             if inherited_db and os.path.abspath(os.path.expanduser(inherited_db)) != os.path.abspath(grant.db_path):
                 return refuse("invalid_evidence_request")
-            preparation = os.environ.get("HERMES_KANBAN_PREPARATION_ID")
+            preparation = os.environ.get("HERMES_KANBAN_PREPARATION_ID")  # health: allow HX002 -- cross-check the launcher preparation ID against the retained grant
             if preparation and preparation != grant.preparation_id:
                 return refuse("invalid_evidence_request")
         tid = _default_task_id(args.get("task_id"))
@@ -859,8 +869,8 @@ def _handle_show(args: dict, **kw) -> str:
     # Resolve the slug before connecting so the connection and the recovery
     # command cannot name different boards.
     board = _resolved_board(args.get("board"))
-    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
-    from hermes_cli.kanban_db_receipts import candidate_identity
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc  # health: allow PLC0415 -- lazy kanban stack: show runs only where the board is already installed
+    from hermes_cli.kanban_db_receipts import candidate_identity  # health: allow PLC0415 -- receipts ride the same lazy kanban stack as the line above
 
     db_path = kb.kanban_db_path(
         board=args.get("board") if os.environ.get("HERMES_KANBAN_DB", "").strip() else board,
@@ -1608,14 +1618,7 @@ def _handle_update(args: dict, **kw) -> str:
     _require_orchestrator_tool("kanban_update")
     tid = str(args.get("task_id") or "").strip()
     _check(tid, "task_id is required")
-    expected_version = args.get("expected_version")
-    _check(
-        not isinstance(expected_version, bool), "expected_version must be an integer"
-    )
-    try:
-        expected_version = int(expected_version)
-    except (TypeError, ValueError):
-        raise _Reject("expected_version must be an integer")
+    expected_version = _req_int(args, "expected_version")
     reason = str(args.get("reason") or "").strip()
     _check(reason, "reason is required")
     kwargs = {
@@ -1702,8 +1705,8 @@ def _handle_unlink(args: dict, **kw) -> str:
             conn,
             parent_id,
             child_id,
-            expected_parent_version=int(args.get("expected_parent_version")),
-            expected_child_version=int(args.get("expected_child_version")),
+            expected_parent_version=_req_int(args, "expected_parent_version"),
+            expected_child_version=_req_int(args, "expected_child_version"),
             reason=reason,
             author=_persisted_identity(),
         )
@@ -1726,7 +1729,7 @@ def _handle_archive(args: dict, **kw) -> str:
         archived = kb.repair_archive_task(
             conn,
             task_id,
-            expected_version=int(args.get("expected_version")),
+            expected_version=_req_int(args, "expected_version"),
             reason=reason,
             author=_persisted_identity(),
         )
@@ -1745,7 +1748,7 @@ def _handle_requeue_handoff(args: dict, **kw) -> str:
         kb.requeue_legacy_handoff(
             conn,
             task_id,
-            expected_version=int(args.get("expected_version")),
+            expected_version=_req_int(args, "expected_version"),
             reason=reason,
             base_sha=args.get("base_sha"),
             branch_name=args.get("branch_name"),

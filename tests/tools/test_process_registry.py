@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- foreground and background admission regressions share this registry’s process teardown and scope isolation
 """Tests for terminal_backends/process_registry.py — ProcessRegistry query methods, pruning, checkpoint."""
 
 import json

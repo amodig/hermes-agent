@@ -166,6 +166,7 @@ def extend_gateway_startup_inputs() -> None:
     global _pending
     if _pending is None or _published:
         return
+    assert _context is not None
     try:
         home = get_process_hermes_home()
         _pending["authority"] = _authority_selection(home)
@@ -195,6 +196,7 @@ def publish_gateway_startup_inputs() -> None:
     global _published
     if _pending is None or _published:
         return
+    assert _context is not None
     _published = True
     try:
         write_startup_inputs(_context[0], _pending)

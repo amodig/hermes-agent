@@ -1047,13 +1047,13 @@ def _role_repo_root(task: Task, board: Optional[str]) -> Path:
     return repo_root
 
 
-def _is_ancestor(repo: Path, commit: str, head: str) -> bool:
+def _is_ancestor(repo: Path, commit: Optional[str], head: str) -> bool:
     if not commit:
         return False
     return _git(repo, "merge-base", "--is-ancestor", commit, head, timeout=60).returncode == 0
 
 
-def _commit_referenced(repo: Path, commit: str) -> bool:
+def _commit_referenced(repo: Path, commit: Optional[str]) -> bool:
     """True when a ref that survives worktree removal still reaches ``commit``."""
     if not commit:
         return False
@@ -1173,7 +1173,7 @@ def _role_worktree(
     # Detaching leaves the branch ref behind, and the completion cleanup deletes a
     # ``wt/<id>`` branch once the *detached* HEAD is clean and pushed. So only move a
     # branch whose tip the candidate already contains: anything else is unique work.
-    if _git(target, "merge-base", "--is-ancestor", current, head, timeout=60).returncode != 0:
+    if _git(target, "merge-base", "--is-ancestor", current or "", head, timeout=60).returncode != 0:
         raise ValueError(
             f"{_CANDIDATE_WORKSPACE_UNAVAILABLE}: {target} is checked out on {branch} at "
             f"{current}, which the candidate {head} does not contain; detaching would "
@@ -1390,6 +1390,51 @@ def _worktree_removal_blockers(worktree: Path) -> list[str]:
         reasons.append("untracked entries (including ignored files or empty directories) are present")
     return reasons
 
+def _checkout_reflogs_survive_removal(worktree: Path, anchor_survives) -> bool:
+    """Every object a checkout-local reflog still anchors survives removal."""
+    # --single-worktree excludes sibling HEAD logs; shared branch logs survive
+    # removal and must not hold an otherwise disposable checkout hostage.
+    reflog = _git(
+        worktree, "reflog", "show", "--single-worktree", "--all",
+        "--format=%gD", timeout=60)
+    if reflog.returncode != 0:
+        _kb._log.warning("Preserving worktree at %s: cannot enumerate reflogs", worktree)
+        return False
+    checked = set()
+    for ref in dict.fromkeys(
+        entry.split("@{", 1)[0] for entry in (reflog.stdout or "").splitlines()
+    ):
+        if ref.startswith("refs/") and not ref.startswith(
+            ("refs/worktree/", "refs/bisect/", "refs/rewritten/")
+        ):
+            continue
+        # %H exposes only new IDs. The oldest retained record's old ID may be
+        # an object's sole anchor, so inspect both columns of the raw log.
+        log_path = _git(
+            worktree, "rev-parse", "--path-format=absolute", "--git-path", f"logs/{ref}",
+            timeout=60)
+        try:
+            if log_path.returncode != 0 or not (log_path.stdout or "").strip():
+                raise ValueError("cannot locate reflog")
+            with Path(log_path.stdout.strip()).open("rb") as entries:
+                for entry in entries:
+                    old, new, _ = entry.split(b" ", 2)
+                    for raw in (old, new):
+                        object_id = raw.decode("ascii")
+                        if not _COMMIT_ID.fullmatch(object_id):
+                            raise ValueError("invalid reflog object ID")
+                        if not object_id.strip("0") or object_id in checked:
+                            continue
+                        if not anchor_survives(f"{ref} reflog", object_id):
+                            return False
+                        checked.add(object_id)
+        except (OSError, ValueError):
+            _kb._log.warning(
+                "Preserving worktree at %s: cannot read reflog %s", worktree, ref)
+            return False
+    return True
+
+
 
 def _worktree_refs_survive_removal(repo_root: Path, worktree: Path) -> bool:
     """Preserve checkout refs and private recovery history until common refs reach them."""
@@ -1466,47 +1511,7 @@ def _worktree_refs_survive_removal(repo_root: Path, worktree: Path) -> bool:
     for ref, revision in revisions:
         if not anchor_survives(ref, revision):
             return False
-    # --single-worktree excludes sibling HEAD logs; shared branch logs survive
-    # removal and must not hold an otherwise disposable checkout hostage.
-    reflog = _git(
-        worktree, "reflog", "show", "--single-worktree", "--all",
-        "--format=%gD", timeout=60)
-    if reflog.returncode != 0:
-        _kb._log.warning("Preserving worktree at %s: cannot enumerate reflogs", worktree)
-        return False
-    checked = set()
-    for ref in dict.fromkeys(
-        entry.split("@{", 1)[0] for entry in (reflog.stdout or "").splitlines()
-    ):
-        if ref.startswith("refs/") and not ref.startswith(
-            ("refs/worktree/", "refs/bisect/", "refs/rewritten/")
-        ):
-            continue
-        # %H exposes only new IDs. The oldest retained record's old ID may be
-        # an object's sole anchor, so inspect both columns of the raw log.
-        log_path = _git(
-            worktree, "rev-parse", "--path-format=absolute", "--git-path", f"logs/{ref}",
-            timeout=60)
-        try:
-            if log_path.returncode != 0 or not (log_path.stdout or "").strip():
-                raise ValueError("cannot locate reflog")
-            with Path(log_path.stdout.strip()).open("rb") as entries:
-                for entry in entries:
-                    old, new, _ = entry.split(b" ", 2)
-                    for raw in (old, new):
-                        object_id = raw.decode("ascii")
-                        if not _COMMIT_ID.fullmatch(object_id):
-                            raise ValueError("invalid reflog object ID")
-                        if not object_id.strip("0") or object_id in checked:
-                            continue
-                        if not anchor_survives(f"{ref} reflog", object_id):
-                            return False
-                        checked.add(object_id)
-        except (OSError, ValueError):
-            _kb._log.warning(
-                "Preserving worktree at %s: cannot read reflog %s", worktree, ref)
-            return False
-    return True
+    return _checkout_reflogs_survive_removal(worktree, anchor_survives)
 
 
 def discard_prepared_worktree(
@@ -1557,7 +1562,7 @@ def discard_prepared_worktree(
                 target, (result.stderr or result.stdout or "").strip()[:300])
             return False
         return True
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- best-effort reclaim boundary: any git/fs/registration failure must leave the retry path usable
         _kb._log.warning("prepared workspace at %s was not removed: %s", path, exc)
         return False
 

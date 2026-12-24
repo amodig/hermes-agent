@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- the profile fixture must also isolate the account root from live gateway discovery
 """Tests for gateway service management helpers."""
 
 import json

@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- capture the immutable request before middleware and preserve it on both tool dispatch paths
 """Tool-call execution: sequential and concurrent dispatch, extracted from AIAgent.
 
 Functions take the parent ``AIAgent`` first; ``run_agent`` keeps thin wrappers and is

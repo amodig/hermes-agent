@@ -112,6 +112,7 @@ def borrowed_pool_root(provider: str) -> Optional[Path]:
 
 
 class CredentialPoolSelectionMixin:
+    _borrowed_root_ids: set[str]
     # The store's view of each row this pool owns, as last read or written (id -> health stamp), or None while it holds
     # rows it does not own (a profile reading the root's pool through the fallback), whose membership it never decides.
     _store_seen: Optional[dict] = None

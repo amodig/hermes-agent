@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- the worker evidence and mutation cases share the sealed board fixture and tool registration boundary
 """Tests for the Kanban tool surface (tools/kanban_tools.py).
 
 Verifies:

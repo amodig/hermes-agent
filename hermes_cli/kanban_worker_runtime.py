@@ -19,6 +19,7 @@ from typing import Any
 from typing import Callable
 from typing import Optional
 from typing import TYPE_CHECKING
+from typing import TypeVar
 
 from tools.autonomous_resources import CGROUP_ROOT, WORKER_SCOPE_PREFIX, WORKER_SCOPE_SUFFIX
 
@@ -129,6 +130,8 @@ def _bootstrap_phase_timeout(generation_root: Optional[Path] = None) -> float:
 
 def _set_windows_pipe_nonblocking(fd: int) -> None:
     """Python 3.11 lacks ``os.set_blocking`` support for Windows pipes."""
+    if sys.platform != "win32":
+        raise OSError("Windows pipe handles require Windows")
     import ctypes
     from ctypes import wintypes
     import msvcrt
@@ -199,7 +202,7 @@ def _stop_requested(should_stop: Optional[Callable[[], bool]]) -> bool:
         return False
     try:
         return bool(should_stop())
-    except Exception:
+    except Exception:  # health: allow BLE001 -- a broken cancellation callback must not wedge the dispatcher
         return False
 
 
@@ -297,7 +300,7 @@ def _reap_worker_execution_journals() -> None:
                 break
             _results, examined = reap_journals(directory, max_journals=remaining)
             remaining -= examined
-    except Exception:
+    except Exception:  # health: allow BLE001 -- failed journal cleanup leaves journals for the next sweep
         return
 
 
@@ -371,7 +374,7 @@ def reap_worker_zombies() -> list[int]:
         for pid, process in list(_worker_processes.items()):
             try:
                 returncode = process.poll()
-            except Exception:
+            except Exception:  # health: allow BLE001 -- an unreadable exit status is not evidence that the worker exited
                 continue
             if returncode is None:
                 continue
@@ -536,13 +539,13 @@ def _worker_profile_scope(hermes_home: str, *, bind_home: bool = True):
     is_launch_home = not _is_routed_home(home)
     home_token = secret_token = terminal_token = None
     try:
-        home_token = set_hermes_home_override(str(home)) if bind_home else None
-        secret_token = set_secret_scope(
+        home_token = set_hermes_home_override(str(home)) if bind_home else None  # health: allow HX016 -- worker launch binds home independently of secret routing and restores it in finally
+        secret_token = set_secret_scope(  # health: allow HX016 -- workers use launch secrets for the launch home and profile secrets otherwise
             launch_secret_scope(home) if is_launch_home else build_profile_secret_scope(home),
             profile_home=None if is_launch_home else str(home),
         )
         terminal_token = (
-            install_profile_terminal_scope(home, env_overlay=launch_terminal_env() if is_launch_home else None)
+            install_profile_terminal_scope(home, env_overlay=launch_terminal_env() if is_launch_home else None)  # health: allow HX016 -- terminal passthrough must retain the launch overlay and reset in finally
             if bind_home else None
         )
         yield
@@ -754,7 +757,7 @@ def _scope_activation_epoch(unit_name: str) -> Optional[int]:
 
     try:
         systemctl = locate_command("systemctl").command
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- an unavailable resolver falls back to the activation file, never a guessed time
         _kb()._log.debug("kanban worker scopes: systemctl cannot be resolved (%s)", exc)
         systemctl = ()
     if systemctl:
@@ -980,7 +983,8 @@ def _reconcile_worker_scope(
             canonical_dispatch_db(conn, board)
         except AuthorityRefusal:
             return _event("foreign_board", "refused", run_id=run_id)
-        if list(conn._hermes_kanban_file_identity[-2:]) != witness.get('board_file'):
+        identity = getattr(conn, '_hermes_kanban_file_identity', None)
+        if identity is None or list(identity[-2:]) != witness.get('board_file'):
             return _event("foreign_board", "refused", run_id=run_id)
         pid, started_at = witness['pid'], witness['started_at']
     else:
@@ -1102,7 +1106,7 @@ def reconcile_orphan_worker_scopes(
 
     try:
         inventory = systemd_scope.autonomous_boundary_inventory()
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- without a verified inventory no scope may be stopped
         # Unreadable boundary is not this scan's failure: no scope is stopped on
         # evidence that could not be gathered. The launch path refuses separately
         # with the operator-facing diagnostic.
@@ -1111,7 +1115,7 @@ def reconcile_orphan_worker_scopes(
     workers_group = str((inventory.get("workers") or {}).get("cgroup") or "")
     try:
         local_board = _kb()._normalize_board_slug(board or _kb().get_current_board())
-    except Exception:
+    except Exception:  # health: allow BLE001 -- an unresolved board must not confer scope ownership
         local_board = ""
     events: list[dict[str, Any]] = []
     for cgroup in inventory.get("worker_scopes") or []:
@@ -1124,7 +1128,7 @@ def reconcile_orphan_worker_scopes(
                 conn, unit=unit, cgroup=str(cgroup), owner=owner,
                 workers_group=workers_group, apply=apply, board=local_board,
             )
-        except Exception:
+        except Exception:  # health: allow BLE001 -- a failed ownership check leaves that scope untouched
             # One unreadable scope must not cost the tick its other work.
             _kb()._log.debug("kanban worker scopes: reconciliation failed for %s", unit, exc_info=True)
             continue
@@ -1213,6 +1217,8 @@ def _worker_launch_env(task: Task, workspace: str, board: Optional[str] = None) 
     """Project the assigned profile and claim onto an environment; grants are never inherited."""
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
 
+    if task.assignee is None:
+        raise ValueError("worker launch requires an assigned profile")
     profile_arg = normalize_profile_name(task.assignee)
 
     from agent.secret_scope import is_multiplex_active
@@ -1329,7 +1335,10 @@ def _pid_alive(pid: Optional[int]) -> bool:
             # If the secondary probe fails, keep the kill(0) answer.
             pass
     return True
-def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
+_Default = TypeVar("_Default", int, None)
+
+
+def _positive_int(value: Any, default: _Default, *, minimum: int = 1) -> int | _Default:
     try:
         parsed = int(value)
     except (TypeError, ValueError):
@@ -1347,7 +1356,7 @@ def worker_log_rotation_config(kanban_cfg: Optional[dict] = None) -> tuple[int, 
             from hermes_cli.config import load_config
 
             kanban_cfg = (load_config().get("kanban") or {})
-        except Exception:
+        except Exception:  # health: allow BLE001 -- log rotation still needs bounded defaults when configuration cannot be read
             kanban_cfg = {}
     kanban_cfg = kanban_cfg or {}
     max_bytes = _positive_int(

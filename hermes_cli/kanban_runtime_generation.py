@@ -84,14 +84,14 @@ def installation_mutation_lock(module_root=None, *, blocking=True):
         module_root = project_root_str()
     root = Path(module_root).resolve()
     keys = {root, Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()}
-    target = os.environ.get("HERMES_LAZY_INSTALL_TARGET", "").strip()
+    target = os.environ.get("HERMES_LAZY_INSTALL_TARGET", "").strip()  # health: allow HX002 -- installation lock and capture must use the launcher-selected target
     if target:
         keys.add(Path(target).resolve())
     # Survives the updater evicting and reimporting first-party modules.
     state = getattr(sys, "_hermes_installation_locks", None)
     if state is None:
         state = (threading.RLock(), {})
-        sys._hermes_installation_locks = state
+        sys._hermes_installation_locks = state  # ty: ignore[missing-attribute]  # shared across generation imports in this interpreter
     mutex, held = state
     if not mutex.acquire(blocking=blocking):
         raise BlockingIOError(errno.EWOULDBLOCK, "runtime installation is being mutated")
@@ -404,7 +404,7 @@ def _is_interpreter_or_install_root(path: Path, source: Path, *, profile_home=No
         *(Path(sysconfig.get_path(key)).resolve() for key in ("purelib", "platlib")),
         *_dependency_environment_roots(source),
     }
-    target = os.environ.get("HERMES_LAZY_INSTALL_TARGET", "").strip()
+    target = os.environ.get("HERMES_LAZY_INSTALL_TARGET", "").strip()  # health: allow HX002 -- installation lock and capture must use the launcher-selected target
     if target:
         roots.add(Path(target).resolve())
     return any(
@@ -457,7 +457,7 @@ def _runtime_import_roots(source: Path, *, profile_home=None, project_plugins_en
         ))
     for key in ("purelib", "platlib"):
         candidates.append((Path(sysconfig.get_path(key)).resolve(), f"sysconfig {key}"))
-    target = os.environ.get("HERMES_LAZY_INSTALL_TARGET", "").strip()
+    target = os.environ.get("HERMES_LAZY_INSTALL_TARGET", "").strip()  # health: allow HX002 -- installation lock and capture must use the launcher-selected target
     if target:
         candidates.append((Path(target).resolve(), "lazy install target"))
     candidates.extend(
@@ -569,7 +569,7 @@ def cleanup_runtime_generation(root, *, force=False):
                 return
         except (OSError, ValueError, KeyError, TypeError):
             return
-        except Exception:
+        except Exception:  # health: allow BLE001 -- an unreadable process identity requires a second liveness witness before deletion
             # Only positive OS evidence of exit permits cleanup when probing fails.
             if sys.platform.startswith("linux"):
                 if Path(f"/proc/{pid}").exists():
@@ -644,12 +644,96 @@ def _installed_resources(roots, mappings):
             continue
         for distribution in importlib.metadata.distributions(path=[str(root)]):
             for entry in distribution.files or ():
-                path = Path(os.path.abspath(distribution.locate_file(entry)))
+                path = Path(os.path.abspath(str(distribution.locate_file(entry))))
                 if not path.is_file() or not path.is_relative_to(prefix) or path.is_relative_to(root):
                     continue
                 if path.name == ".env" or path.name.startswith(".env."):
                     continue
                 mappings.setdefault(str(path), str(Path(destination) / path.relative_to(prefix)))
+
+
+def _generation_roots(source, workspace, profile_home, project_plugins_enabled):
+    profiles = _profile_home_paths(profile_home)
+    roots = _runtime_import_roots(
+        source, profile_home=profile_home, project_plugins_enabled=project_plugins_enabled,
+    )
+    optional_roots = _optional_plugin_roots(
+        workspace, profile_home=profile_home, project_plugins_enabled=project_plugins_enabled,
+    )
+    for plugins in sorted(optional_roots):
+        covered = False
+        for root in (source, *roots):
+            if plugins == root:
+                covered = True
+                break
+            if plugins.is_relative_to(root) and not _profile_state_exclusions(
+                Path(root), profile_homes=profiles, plugin_roots=optional_roots, source=source,
+            ):
+                covered = True
+                break
+        if not covered:
+            roots.append(plugins)
+    return profiles, roots, optional_roots
+
+
+def _generation_resources(source, profiles, mappings, resource_dirs):
+    resources = {}
+    for directory, variable in resource_dirs:
+        origin = Path(os.environ.get(variable) or source / directory).resolve()
+        if origin.is_dir():
+            if origin in profiles:
+                raise _error(
+                    f"runtime resource {variable} cannot capture an entire profile home "
+                    f"(origin={json.dumps(str(origin))})"
+                )
+            if not origin.is_relative_to(source) or any(
+                origin.is_relative_to(home) and home.is_relative_to(source)
+                for home in profiles
+            ):
+                mappings.setdefault(str(origin), f"resources/{directory}")
+            resources[variable] = str(origin)
+    return resources
+
+
+def _generation_library_env(root):
+    env = {_GENERATION_ENV: str(root), "HERMES_DISABLE_LAZY_INSTALLS": "1", "HERMES_LAZY_INSTALL_TARGET": ""}
+    library_variable = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+    library_roots = [root / "python"] if os.name == "nt" else [root / "python" / "lib", root / "python" / "lib64"]
+    env[library_variable] = os.pathsep.join(map(str, library_roots))
+    return env
+
+
+def _copy_generation_inputs(mappings, fingerprints, staging, source, exclusions):
+    for origin, destination in mappings.items():
+        if fingerprints[origin] is None:
+            continue
+        _copy_members(
+            Path(origin),
+            staging / destination,
+            first_party=origin == str(source),
+            exclude=exclusions.get(origin, ()),
+        )
+        copied = (
+            (
+                name,
+                staging / destination / name if name else staging / destination,
+            )
+            for name, _ in _members(
+                Path(origin),
+                source=origin == str(source),
+                exclude=exclusions.get(origin, ()),
+            )
+        )
+        if _digest_members(copied) != fingerprints[origin]:
+            provenance = (
+                "source runtime"
+                if origin == str(source)
+                else _RUNTIME_ROOT_PROVENANCE.get(origin, "runtime input")
+            )
+            raise _error(
+                f"runtime changed while copying {json.dumps(provenance)} "
+                f"(origin={json.dumps(origin)}): payload differs; member detail unavailable"
+            )
 
 
 def prepare_runtime_generation(expected_identity, *, workspace=None, profile_home=None, project_plugins_enabled: bool | None = None):
@@ -668,45 +752,12 @@ def prepare_runtime_generation(expected_identity, *, workspace=None, profile_hom
         current = runtime_identity(source)
         if not same_code_identity(expected, current):
             raise _error("source runtime changed before generation preparation")
-        profiles = _profile_home_paths(profile_home)
-        roots = _runtime_import_roots(
-            source, profile_home=profile_home, project_plugins_enabled=project_plugins_enabled,
-        )
-        optional_roots = _optional_plugin_roots(
-            workspace, profile_home=profile_home, project_plugins_enabled=project_plugins_enabled,
-        )
-        for plugins in sorted(optional_roots):
-            covered = False
-            for root in (source, *roots):
-                if plugins == root:
-                    covered = True
-                    break
-                if plugins.is_relative_to(root) and not _profile_state_exclusions(
-                    Path(root), profile_homes=profiles, plugin_roots=optional_roots, source=source,
-                ):
-                    covered = True
-                    break
-            if not covered:
-                roots.append(plugins)
+        profiles, roots, optional_roots = _generation_roots(source, workspace, profile_home, project_plugins_enabled)
         native_paths, exclusions, executable = _python_runtime_inputs()
         mappings = {**native_paths, str(source): "source"}
         mappings.update((str(root), _installed_root_location(root, index)[2]) for index, root in enumerate(roots))
         _installed_resources(roots, mappings)
-        resources = {}
-        for directory, variable in _RUNTIME_RESOURCE_ROOTS:
-            origin = Path(os.environ.get(variable) or source / directory).resolve()
-            if origin.is_dir():
-                if origin in profiles:
-                    raise _error(
-                        f"runtime resource {variable} cannot capture an entire profile home "
-                        f"(origin={json.dumps(str(origin))})"
-                    )
-                if not origin.is_relative_to(source) or any(
-                    origin.is_relative_to(home) and home.is_relative_to(source)
-                    for home in profiles
-                ):
-                    mappings.setdefault(str(origin), f"resources/{directory}")
-                resources[variable] = str(origin)
+        resources = _generation_resources(source, profiles, mappings, _RUNTIME_RESOURCE_ROOTS)
         resource_roots = {Path(origin) for origin in resources.values()}
         # Apply the same boundary after every mapping source, including native
         # layouts, installed RECORD resources, and explicit bundled resources.
@@ -764,36 +815,7 @@ def prepare_runtime_generation(expected_identity, *, workspace=None, profile_hom
         if not cache.exists():
             staging = Path(tempfile.mkdtemp(prefix=".preparing-", dir=cache_base))
             try:
-                for origin, destination in mappings.items():
-                    if fingerprints[origin] is None:
-                        continue
-                    _copy_members(
-                        Path(origin),
-                        staging / destination,
-                        first_party=origin == str(source),
-                        exclude=exclusions.get(origin, ()),
-                    )
-                    copied = (
-                        (
-                            name,
-                            staging / destination / name if name else staging / destination,
-                        )
-                        for name, _ in _members(
-                            Path(origin),
-                            source=origin == str(source),
-                            exclude=exclusions.get(origin, ()),
-                        )
-                    )
-                    if _digest_members(copied) != fingerprints[origin]:
-                        provenance = (
-                            "source runtime"
-                            if origin == str(source)
-                            else _RUNTIME_ROOT_PROVENANCE.get(origin, "runtime input")
-                        )
-                        raise _error(
-                            f"runtime changed while copying {json.dumps(provenance)} "
-                            f"(origin={json.dumps(origin)}): payload differs; member detail unavailable"
-                        )
+                _copy_generation_inputs(mappings, fingerprints, staging, source, exclusions)
                 shutil.copy2(__file__, staging / "bootstrap.py")
                 identity = replace(current, dependency_fingerprint=dependency_fingerprint)
                 manifest = {"identity": identity.as_dict(), "paths": mappings, "imports": ["source", *(mappings[str(root)] for root in roots)], "resources": resources, "executable": executable}
@@ -844,16 +866,13 @@ def prepare_runtime_generation(expected_identity, *, workspace=None, profile_hom
             _remove_runtime_tree(root)
             raise
         _prune_runtime_content(cache, source)
-        env = {_GENERATION_ENV: str(root), "HERMES_DISABLE_LAZY_INSTALLS": "1", "HERMES_LAZY_INSTALL_TARGET": ""}
-        library_variable = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
-        library_roots = [root / "python"] if os.name == "nt" else [root / "python" / "lib", root / "python" / "lib64"]
-        env[library_variable] = os.pathsep.join(map(str, library_roots))
+        env = _generation_library_env(root)
         for variable, origin in resources.items():
             env[variable] = str(_mapped_path(Path(origin), root, mappings))
         return RuntimeGeneration(root, [str(root / executable), "-I", "-S", str(root / "bootstrap.py")], env, identity)
 
 
-def _mapped_path(path: Path, root: Path, mappings):
+def _mapped_path(path: Path, root: Path, mappings: dict[str, str]):
     path = Path(os.path.abspath(path))
     # Match captured names before following links added to the mutable installation.
     for resolve in (False, True):
@@ -892,7 +911,7 @@ def _mapped_search_path(entry, root, mappings):
     # Path hooks also own opaque tokens, not just filesystem paths. Keep their
     # exact spelling; any origins/locations they return still cross the fence.
     # Probe current hooks: deleted filesystem roots can retain cached FileFinders.
-    if entry and not os.path.exists(entry) and importlib.machinery.PathFinder._path_hooks(entry) is not None:
+    if entry and not os.path.exists(entry) and importlib.machinery.PathFinder._path_hooks(entry) is not None:  # ty: ignore[missing-attribute]  # CPython hook probe bypasses stale finder caches
         return entry
     return str(_mapped_path(Path(entry or os.getcwd()), root, mappings))
 
@@ -1025,12 +1044,12 @@ def _bootstrap():
                               preparation_id=sys.argv[2], runtime_identity=actual.as_dict())), flush=True)
         try:
             managed = _managed_activation(actual, sys.argv[2], sys.argv[3])
-        except Exception:
+        except Exception:  # health: allow BLE001 -- reject every activation failure without disclosing grant contents
             raise SystemExit("kanban_executor_grant_unavailable") from None
         stream = io.FileIO(os.dup(sys.stdout.fileno()), "wb")
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())  # .pth output is never a protocol frame.
         os.environ["HERMES_HOME"] = managed["home"]
-    elif os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH") or os.environ.get("HERMES_KANBAN_RUNTIME_FENCE"):
+    elif os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH") or os.environ.get("HERMES_KANBAN_RUNTIME_FENCE"):  # health: allow HX002 -- pre-import executor grant handshake
         # Executable .pth files are startup code just as much as the CLI is.
         # Do not let a captured package shadow the stdlib used for attestation.
         # Linux proves process birth via procfs; other platforms also need the sealed psutil.
@@ -1048,7 +1067,7 @@ def _bootstrap():
     if managed is not None:
         if assert_runtime_import_root(expected=actual) != actual:
             raise SystemExit("invalid post-import runtime")
-        os.environ["HERMES_KANBAN_RUNTIME_GRANTED"] = "1"
+        os.environ["HERMES_KANBAN_RUNTIME_GRANTED"] = "1"  # health: allow HX002 -- pre-import executor grant handshake
         from agent.managed_worker import _run_framed
         raise SystemExit(_run_framed(stream, managed))
     import runpy

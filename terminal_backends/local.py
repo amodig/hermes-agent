@@ -31,7 +31,7 @@ from terminal_backends.environment_output import _pipe_stdin
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.process_identity import own_process_groups, release_process_groups
 from gateway import systemd_scope
-from gateway.status import _pid_exists
+from gateway.status import _pid_exists, get_process_start_time
 from gateway.bridged_env import BRIDGED_ENV_MARKER_PREFIX, bridged_env_digest, drop_bridge_markers
 from terminal_backends.local_env_policy import (
     _ALWAYS_STRIP_FOLDED, _ALWAYS_STRIP_KEYS, _HERMES_PROVIDER_ENV_BLOCKLIST,
@@ -1690,10 +1690,9 @@ class LocalEnvironment(BaseEnvironment):
             # Never read back with getpgid: a leader that already exited (a fast `cmd &; exit`) has
             # no pgid on macOS, and the stop could then never reach the descendants it left behind.
             proc._hermes_pgid = proc._hermes_owned_pgid = proc.pid
-            from gateway.status import get_process_start_time
-            proc._hermes_pgid_start = get_process_start_time(proc.pid)
+            proc._hermes_pgid_start = get_process_start_time(proc.pid)  # ty: ignore[missing-attribute]  # dynamic pgid start-time metadata read via getattr by the kill path
         if scope_unit:
-            proc._hermes_scope_unit = scope_unit
+            proc._hermes_scope_unit = scope_unit  # ty: ignore[missing-attribute]  # dynamic scope metadata read via getattr by the stop/ownership paths
         return proc
 
     def _start_graceful_kill(self, proc):

@@ -184,7 +184,7 @@ def _borrowed_pool_root() -> Optional[Path]:
     """Guarded global-root auth.json in profile mode, else None."""
     try:
         return _guarded_global_root(_global_auth_file_path())
-    except Exception:
+    except Exception:  # health: allow BLE001 -- never borrow credentials if profile root resolution fails
         return None
 
 

@@ -42,7 +42,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional
+from typing import Dict, List, Mapping, NoReturn, Optional
 
 GIB = 1024 ** 3
 PROC_ROOT = Path("/proc")
@@ -119,7 +119,7 @@ class AutonomousWorkerBusy(AutonomousResourceUnavailable):
     """
 
 
-def _fail(detail: str, *, slot: bool = False) -> None:
+def _fail(detail: str, *, slot: bool = False) -> NoReturn:
     prefix = SLOT_DIAGNOSTIC if slot else BOUNDARY_DIAGNOSTIC
     raise (AutonomousWorkerBusy if slot else AutonomousResourceUnavailable)(
         f"{prefix}: {detail}"
@@ -448,16 +448,19 @@ def _oomd_dump() -> str:
             env={"PATH": os.environ.get("PATH", os.defpath),
                  "LC_ALL": "C", "SYSTEMD_COLORS": "0"},
         ) as process:
+            stdout = process.stdout
+            if stdout is None:  # stdout=PIPE above; a lost pipe is a capture failure, fail closed
+                _fail("oomctl dump has no stdout pipe")
             try:
                 data = bytearray()
                 deadline = time.monotonic() + 15
                 with selectors.DefaultSelector() as selector:
-                    selector.register(process.stdout, selectors.EVENT_READ)
+                    selector.register(stdout, selectors.EVENT_READ)
                     while True:
                         remaining = deadline - time.monotonic()
                         _require(remaining > 0 and selector.select(remaining),
                                  "oomctl dump timed out")
-                        chunk = os.read(process.stdout.fileno(),
+                        chunk = os.read(stdout.fileno(),
                                         min(65536, OOMD_DUMP_MAX_BYTES + 1 - len(data)))
                         if not chunk:
                             break
@@ -482,15 +485,16 @@ def _valid_cgroup_path(path: str) -> bool:
     )
 
 
-def _parse_oomd_dump(text: str) -> dict:
+def _parse_oomd_dump(text: Optional[str]) -> dict:
     """The complete systemd textual format, not a grep of possibly partial paths.
 
     Root pressure records omit protection/pgscan fields; root swap records refer
     to System Context. Unknown format versions refuse until explicitly reviewed.
     """
-    _require(isinstance(text, str) and text.endswith("\n")
-             and len(text.encode("utf-8")) <= OOMD_DUMP_MAX_BYTES,
-             "oomctl dump is missing, truncated or oversized")
+    if not (isinstance(text, str) and text.endswith("\n")
+            and len(text.encode("utf-8")) <= OOMD_DUMP_MAX_BYTES):
+        _fail("oomctl dump is missing, truncated or oversized")
+
     lines = iter(text.splitlines())
     number = r"\d+(?:\.\d+)?"
     size = rf"{number}[BKMGTPE]"
@@ -570,7 +574,8 @@ def _live_snapshot(contract: _Contract = _LIVE_CONTRACT) -> _Snapshot:
 
 def _unit(snapshot: _Snapshot, name: str) -> Mapping[str, str]:
     properties = snapshot.units.get(name)
-    _require(properties is not None, f"host policy for {name} was not read")
+    if properties is None:
+        _fail(f"host policy for {name} was not read")
     return properties
 
 
@@ -656,7 +661,8 @@ def _require_shared_ancestors_clean(
         table = snapshot.system_units if owner == "system" else snapshot.units
         unit = table.get(name)
         label = f"{owner} {name} ({cgroup})"
-        _require(unit is not None, f"{label}: shared ancestor policy was not read")
+        if unit is None:
+            _fail(f"{label}: shared ancestor policy was not read")
         _require(unit.get("Id") == name and unit.get("ControlGroup") == cgroup,
                  f"{label}: shared ancestor identity mismatch")
         _require(unit.get("LoadState") == "loaded", f"{label}: shared ancestor is not loaded")

@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- runner owns the shared coordination lifecycle alongside its existing platform registry
 """Gateway runner - entry point for messaging platform integrations.
 
 Provides ``start_gateway()`` (start all configured adapters) and ``GatewayRunner`` (lifecycle).

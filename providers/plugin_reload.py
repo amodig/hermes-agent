@@ -211,6 +211,7 @@ def import_into_layer(plugin_dir: Path, source: str, base_name: str, *, host_con
     import providers as P
 
     layer = P._REGISTRATION_TARGET.get()
+    assert layer is not None  # _import_user_plugin_dir dispatches here only during a scan
     live = layer.trees.get(base_name)
     # A config edit during extraction cannot re-import the same refused tree in-process on a nested scan.
     if host_config is not None or (live is not None and live[1] in layer.hosted):
@@ -282,6 +283,7 @@ def _import_and_publish(layer, plugin_dir: Path, source: str, base_name: str, mo
         else:
             # Workers already read a sealed tree. Moving it into a mutable snapshot would put
             # deferred imports outside the worker's generation fence.
+            # health: allow HX002 -- the launcher pins the sealed worker tree, not a profile setting
             code = plugin_dir if os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION") else _snapshot(plugin_dir, module_name)
             P._exec_plugin_module(code, source, module_name)
     except OSError as exc:  # the frozen copy could not be made: keep serving the previous version

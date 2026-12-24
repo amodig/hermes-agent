@@ -914,7 +914,7 @@ class _PluginSourceFinder:
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
         if spec is not None and isinstance(spec.loader, importlib.machinery.SourceFileLoader):
-            spec.loader = _PluginSourceLoader(fullname, spec.origin)
+            spec.loader = _PluginSourceLoader(fullname, spec.loader.path)
             return spec
         return None
 

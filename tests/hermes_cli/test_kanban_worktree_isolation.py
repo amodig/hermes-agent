@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- the native worktree matrix shares one board, repository and guarded dispatch fixture
 """Per-task worktree isolation for decompose siblings.
 
 Decompose children used to inherit the root's literal ``workspace_path``,
@@ -2837,6 +2838,7 @@ def test_retention_failure_is_fenced_to_the_claimed_run(
 @pytest.mark.parametrize("entered", [False, True])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_custom_spawn_discard_stops_at_callback_entry(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, tmp_path, monkeypatch, reused, entered, interrupted,
 ):

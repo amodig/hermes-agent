@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- both new defaults belong in the canonical config map; worker execution defaults to no grant
 """Default configuration data for Hermes Agent: DEFAULT_CONFIG and OPTIONAL_ENV_VARS.
 
 Pure-data leaf module — must not import from hermes_cli.config. Comments are the user-facing

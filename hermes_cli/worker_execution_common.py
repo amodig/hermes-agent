@@ -23,23 +23,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Optional
-
-import json
-import os
-import posixpath
-import re
-import shutil
-import stat
-import subprocess
-import sys
-import tempfile
-import threading
-import time
-import uuid
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, NoReturn, Optional
 
 TOOL_INSPECT = "kanban_worker_inspect"
 TOOL_VERIFY = "kanban_worker_verify"
@@ -104,7 +88,7 @@ class WorkerExecutionRefused(WorkerExecutionError):
     """Authority exists but the requested operation is not permitted, or inputs are unsafe."""
 
 
-def _refuse(code: str, message: str) -> None:
+def _refuse(code: str, message: str) -> NoReturn:
     raise WorkerExecutionRefused(code, message)
 
 
@@ -218,9 +202,7 @@ class FrozenDict(Mapping):
         return hash(tuple(sorted((key, repr(value)) for key, value in self._data.items())))
 
 
-def _freeze_mapping(value: Any) -> Optional[FrozenDict]:
-    if value is None:
-        return None
+def _freeze_mapping(value: Any) -> FrozenDict:
     if not isinstance(value, Mapping):
         raise WorkerExecutionUnavailable("worker_execution_malformed", "worker execution grant section is malformed")
     return FrozenDict(value.items())
@@ -258,18 +240,18 @@ class ExecutionAuthority:
     workspace_path: str
     workspace_device: int
     workspace_inode: int
-    git: Optional[dict[str, Any]]
-    image_store: Optional[dict[str, Any]]
+    git: Optional[Mapping[str, Any]]
+    image_store: Optional[Mapping[str, Any]]
     inspect: bool
     role: str
     extra_source_paths: tuple[str, ...]
-    recipes: tuple[dict[str, Any], ...]
-    review: Optional[dict[str, Any]]
-    policy_plugin: dict[str, Any]
-    runtime: dict[str, Any]
-    execution_parent: dict[str, Any]
-    journal_dir: dict[str, Any]
-    runtime_parent: dict[str, Any]
+    recipes: tuple[Mapping[str, Any], ...]
+    review: Optional[Mapping[str, Any]]
+    policy_plugin: Mapping[str, Any]
+    runtime: Mapping[str, Any]
+    execution_parent: Mapping[str, Any]
+    journal_dir: Mapping[str, Any]
+    runtime_parent: Mapping[str, Any]
     runtime_identity: Any
     bound_digest: str
 
@@ -334,7 +316,7 @@ class ExecutionAuthority:
             ):
                 raise WorkerExecutionUnavailable("image_store_changed", "image store identity changed")
 
-    def recipe(self, recipe_id: str) -> dict[str, Any]:
+    def recipe(self, recipe_id: str) -> Mapping[str, Any]:
         for recipe in self.recipes:
             if recipe.get("id") == recipe_id:
                 return recipe

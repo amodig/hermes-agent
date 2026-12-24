@@ -130,7 +130,7 @@ def _calver_release_version(repo_dir: Path | Callable[..., str | None]) -> tuple
     checkout past such a release would compare as "unknown" against plugins'
     ``requires_hermes``.
     """
-    git = repo_dir if callable(repo_dir) else partial(_run_git, repo_dir)
+    git = partial(_run_git, repo_dir) if isinstance(repo_dir, Path) else repo_dir
     described = _parse_describe(
         git("describe", "--tags", "--long", "--match", "v2[0-9][0-9][0-9].*", "HEAD"))
     if described is None:

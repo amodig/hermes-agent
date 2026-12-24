@@ -143,6 +143,7 @@ def test_max_in_progress_counts_other_boards(
 
 
 def test_max_in_progress_partial_budget_across_boards(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, all_assignees_spawnable,
 ):
@@ -176,6 +177,7 @@ def test_count_running_tasks_other_boards_fails_open(
     assert kbd.count_running_tasks_other_boards() == 0
 
 
+# health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
 def test_max_spawn_stays_per_board(fake_executor_dispatch, kanban_home, all_assignees_spawnable):
     """``max_spawn`` keeps its historical per-board semantics."""
     kb.create_board("second")
@@ -207,6 +209,7 @@ def _park_in_review(conn: sqlite3.Connection, title: str, assignee: str) -> str:
 
 
 def test_review_lane_gets_first_service_under_ready_backlog(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
@@ -254,6 +257,7 @@ def _cap_review_row(conn: sqlite3.Connection, review_id: str) -> dict:
 
 @pytest.mark.parametrize("make_unspawnable", [_guard_review_row, _cap_review_row])
 def test_unspawnable_review_does_not_consume_the_only_ready_slot(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch, make_unspawnable,
 ):
@@ -278,6 +282,7 @@ def test_unspawnable_review_does_not_consume_the_only_ready_slot(
 
 
 def test_unguarded_review_gets_the_only_ready_slot(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
@@ -301,6 +306,7 @@ def test_unguarded_review_gets_the_only_ready_slot(
 
 
 def test_ready_gets_full_budget_when_no_review_work(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
@@ -323,6 +329,7 @@ def test_ready_gets_full_budget_when_no_review_work(
 
 
 def test_nonspawnable_review_does_not_tax_ready_budget(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, monkeypatch,
 ):
@@ -353,6 +360,7 @@ def test_nonspawnable_review_does_not_tax_ready_budget(
 
 
 def test_review_budget_still_bounded_by_shared_cap(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
@@ -378,6 +386,7 @@ def test_review_budget_still_bounded_by_shared_cap(
 
 @pytest.mark.parametrize("change", ["moved", "unavailable", "claimed_elsewhere"])
 def test_handoff_change_during_preparation_cancels_without_grant(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch, tmp_path, change,
 ):

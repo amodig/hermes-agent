@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- settle outstanding coordination requests within the existing gateway drain sequence
 """Stop/drain/restart, scale-to-zero and active-work accounting methods for GatewayRunner.
 
 Split out of ``gateway/run.py``; bound onto ``GatewayRunner`` via the MRO.
@@ -478,10 +479,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         abstains."""
         from gateway.scale_to_zero import messaging_is_relay_only_or_absent
         await asyncio.sleep(min(interval, 30.0))  # let startup settle
-        while self._running:
+        while self._running:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             try:
                 await asyncio.sleep(interval)
-                if not self._running:
+                if not self._running:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                     return
                 if time.time() < self._scale_to_zero_cooldown_until or not self._scale_to_zero_is_idle():
                     continue
@@ -639,7 +640,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         self._scale_to_zero_hold_redial(False)
         # Same guard as _exit_external_drain: a real shutdown drain must win, so never resurrect
         # a stopping gateway to `running`.
-        if not getattr(self, "_draining", False) and self._running:
+        if not getattr(self, "_draining", False) and self._running:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             self._scale_to_zero_status(self._serving_state(), "scale-to-zero: status restore failed")
         # An abort before the cooldown is set would otherwise retry every tick.
         self._scale_to_zero_cooldown_until = max(
@@ -667,7 +668,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
     # the watcher flips between accepting and refusing NEW turns WITHOUT exiting (reversible).
     def _enter_external_drain(self) -> None:
         """Begin external drain: refuse NEW turns (in-flight ones are NOT interrupted). Idempotent."""
-        if self._external_drain_active:
+        if self._external_drain_active:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return
         _apply_lifecycle_flags(self, _external_drain_active=True)
         logger.info(
@@ -679,10 +680,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
     def _exit_external_drain(self) -> None:
         """Cancel external drain: re-accept new turns. Idempotent; never resurrects a stopping gateway."""
-        if not self._external_drain_active:
+        if not self._external_drain_active:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return
         _apply_lifecycle_flags(self, _external_drain_active=False)
-        if self._draining or not self._running:
+        if self._draining or not self._running:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             logger.info(
                 "External drain marker cleared during shutdown — not reverting "
                 "to running (shutdown takes precedence)."
@@ -697,7 +698,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
     async def _drain_control_watcher(self, interval: float = 1.0) -> None:
         """Poll ``.drain_request.json`` at 1s: present -> enter drain, absent -> exit; a stale epoch = absent."""
         from gateway.drain_control import drain_requested
-        while self._running:
+        while self._running:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             try:
                 # Off-thread: a synchronous marker read at 1s cadence can stall 30s+ under host I/O
                 # pressure and take every platform heartbeat down.
@@ -1497,7 +1498,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
     def _start_systemd_watchdog(self) -> bool:
         """Start sd_notify only after a configured gateway is truly running."""
-        if not self._running or self.config.systemd_watchdog_seconds <= 0:
+        if not self._running or self.config.systemd_watchdog_seconds <= 0:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return False
         if self._systemd_watchdog is not None:
             return True
@@ -1971,8 +1972,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         """State dumped by the thread-based shutdown watchdog when teardown hangs."""
         return {
             "restart_requested": bool(self._restart_requested),
-            "draining": bool(self._draining),
-            "running": bool(self._running),
+            "draining": bool(self._draining),  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            "running": bool(self._running),  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             "active_agents": self._running_agent_count(),
             "active_cron_jobs": self._active_cron_job_count(),
             "active_api_runs": self._active_api_run_count(),

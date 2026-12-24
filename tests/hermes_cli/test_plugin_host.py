@@ -132,7 +132,7 @@ async def register(ctx):
         assert "registration failed" in str(manager._plugins["failedprobe"].error)
         assert (home / "cleaned").exists()
         (home / "release").touch()
-        time.sleep(0.1)
+        time.sleep(0.1)  # health: allow HX013 -- observe several poll intervals for forbidden work after release
         assert not (home / "unexpected-side-effect").exists()
         assert manager._plugin_host().alive
     finally:
@@ -847,7 +847,7 @@ def test_concurrent_retained_provider_refresh_reuses_one_instance(tmp_path, monk
     reloads = []
     def before_reload():
         reloads.append(True)
-        time.sleep(0.1)  # let all first callers encounter the stale slot
+        time.sleep(0.1)  # health: allow HX013 -- hold the reload open while concurrent callers see the stale slot
     try:
         provider = host.load_instance(
             provider_dir, module_name="_hermes_memory_memprobe",

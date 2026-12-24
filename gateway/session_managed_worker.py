@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from typing import TypedDict
 
 from agent.managed_worker import ACTIVITY_FRAME, accept_result, activity_interval, encode_frame, read_frame
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
@@ -32,7 +33,12 @@ LOSS_RECORD_WAIT_S = 10
 # _die_with_owner), at once or, with gateway.detached_workers, once no new owner reattached it
 # within its grace; on Windows it exits itself.
 # detached-spawn: ok — covered: the worker kills its own group when no owner holds it (_die_with_owner)
-WORKER_POPEN = {'start_new_session': True, 'close_fds': True}
+class _WorkerPopen(TypedDict):
+    start_new_session: bool
+    close_fds: bool
+
+
+WORKER_POPEN: _WorkerPopen = {'start_new_session': True, 'close_fds': True}
 
 logger = logging.getLogger(__name__)
 
@@ -960,7 +966,7 @@ async def execute_managed(authority, ref, row, policy, *, attempt=None):
                 admission_id=row['admission_id'], process=process, hello=hello)))
             try:
                 scope = await asyncio.shield(reserve)
-            except BaseException:
+            except BaseException:  # health: allow BLE001 -- settle the submitted reservation even when its waiter is cancelled
                 # A cancelled waiter or a lost reply cannot turn a committed reservation into a failed turn.
                 with suppress(Exception):
                     await reserve

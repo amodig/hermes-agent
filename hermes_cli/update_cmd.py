@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- the installation lock spans source movement through activation; release it before restarting gateways
 """Hermes update pipeline: dispatchers (``_cmd_update_impl``/``_cmd_update_check``) + git plumbing.
 
 Each concern lives in ``update_cmd_<concern>.py`` and is re-imported here so

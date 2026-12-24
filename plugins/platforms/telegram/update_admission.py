@@ -264,7 +264,7 @@ class TelegramApplication(Application):
     def _durable_dispatch_allowed(self):
         adapter = self.adapter
         inbox = self._polling_inbox
-        return (adapter._app is self and not inbox.parked and not inbox.held()
+        return (inbox is not None and adapter._app is self and not inbox.parked and not inbox.held()
                 and (not adapter._teardown_started or (
                     adapter._settling_for_restart is self and not adapter._should_drop_delayed_delivery())))
 

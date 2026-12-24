@@ -70,7 +70,7 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
     from hermes_cli import kanban_db as _kb
     from hermes_cli import kanban_db_connect as _kbc
     from hermes_cli.goals import DEFAULT_MAX_TURNS as _DEF_TURNS, run_kanban_goal_loop as _run_loop
-    from hermes_cli.goals.manager import render_effective_goal as _render_goal
+    from hermes_cli.goals import render_effective_goal as _render_goal
 
     # Judge the authoritative revision, not stale title/body fields.
     with _kbc.connect_closing() as conn:

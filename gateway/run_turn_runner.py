@@ -1532,6 +1532,20 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 )
             return result
 
+    @staticmethod
+    def _api_turn_settings(reasoning_config, service_tier):
+        from gateway.session_api_turn import api_execution
+        api = api_execution.get()
+        if api is not None:
+            from gateway.platforms.api_server import _request_reasoning_config, _request_service_tier, _REQUEST_OPTION_MISSING
+            requested_reasoning = _request_reasoning_config(api['settings'].get('model_options'))
+            if requested_reasoning is not None:
+                reasoning_config = requested_reasoning
+            tier = _request_service_tier(api['settings'].get('model_options'))
+            if tier is not _REQUEST_OPTION_MISSING:
+                service_tier = tier
+        return reasoning_config, service_tier
+
     def _run_sync_scoped(self):
         """Executor-thread body of the turn; returns the gateway result dict.
 
@@ -1633,16 +1647,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         reasoning_config = one_turn_reasoning(self, reasoning_config)  # `/model --once --reasoning X`
         service_tier = (policy.current_service_tier(runner, ctx.session_key) if policy else
             runner._resolve_session_service_tier(source=ctx.source, session_key=ctx.session_key))
-        from gateway.session_api_turn import api_execution
-        api = api_execution.get()
-        if api is not None:
-            from gateway.platforms.api_server import _request_reasoning_config, _request_service_tier, _REQUEST_OPTION_MISSING
-            requested_reasoning = _request_reasoning_config(api['settings'].get('model_options'))
-            if requested_reasoning is not None:
-                reasoning_config = requested_reasoning
-            tier = _request_service_tier(api['settings'].get('model_options'))
-            if tier is not _REQUEST_OPTION_MISSING:
-                service_tier = tier
+        reasoning_config, service_tier = self._api_turn_settings(reasoning_config, service_tier)
         # The tier stays turn-local (turn_route): one runner serves concurrent turns of every profile.
         runner._reasoning_config = reasoning_config
         stream_consumer, stream_delta_cb, interim_cb, want_interim = self._setup_stream_consumer(platform_key)

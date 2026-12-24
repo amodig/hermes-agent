@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- the installed verifier runs this single unittest module and checks its complete scenario inventory
 """Hermetic end-to-end contract proof for the typed Kanban lifecycle.
 
 This file is intentionally runnable with ``python -m unittest`` as well as the
@@ -3153,7 +3154,7 @@ class _PhaseJudge:
     reported regression — surfaces as a rejected transition instead of a pass.
     """
 
-    def __init__(self, *pairs: tuple[Optional[str], str]):
+    def __init__(self, *pairs: tuple[str | None, str]):
         self.pairs = list(pairs)
         self.calls: list[tuple[str, str, str, str]] = []
 
@@ -3291,7 +3292,7 @@ class KanbanPhaseAwareHandoff(MODULE.KanbanConformanceFixture):
         with kbc.connect_closing() as conn:
             return kb.handoff_phase(conn, kb.get_task(conn, tid))
 
-    def _judge(self, *pairs: tuple[Optional[str], str]):
+    def _judge(self, *pairs: tuple[str | None, str]):
         """Patch the auxiliary model reply, keeping the real prompt builder."""
         judge = _PhaseJudge(*pairs)
         return judge, patch.multiple(

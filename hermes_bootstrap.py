@@ -705,6 +705,7 @@ from hermes_cli._parser import command_argv
 
 # Repair needs only stdlib. Do not activate the damaged tree to reach it.
 _pm_repair = command_argv(sys.argv[1:])[:2] == ["pm", "repair"]
+# health: allow HX002 HX005 -- the launcher pins this tree before imports; activation would replace it
 if not _pm_repair and not os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION"):
     from hermes_cli.venv_sync import prepare_launch, relaunch_command
 

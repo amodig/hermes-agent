@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- credential fallback must distinguish borrowed root rows from profile-owned rows under the store lock
 """Multi-provider authentication system for Hermes Agent.
 
 - ``ProviderConfig`` / ``PROVIDER_REGISTRY`` describe every known inference provider.
@@ -519,8 +520,9 @@ def _load_global_auth_store() -> dict[str, Any]:
             if os.path.normcase(os.path.abspath(global_path)) == os.path.normcase(os.path.abspath(real_root)):
                 _global_auth_store_cache = None
                 return {}
-        except Exception:
-            pass
+        except (OSError, ValueError):
+            _global_auth_store_cache = None
+            return {}
     if not global_path.exists():
         _global_auth_store_cache = None
         return {}

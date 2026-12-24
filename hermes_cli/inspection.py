@@ -82,6 +82,7 @@ class _MutationGuard:
             "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty",
             "shutil.copyfile", "shutil.copymode", "shutil.copystat", "shutil.rmtree",
         }
+        # health: allow HX011 -- CPython audit events have distinct positional argument layouts
         if event == "open":
             path, _mode, flags = args
             denied = not isinstance(path, int) and bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
@@ -174,7 +175,7 @@ def _admit(root: Path, launcher: Path, guard: _MutationGuard) -> Path:
             os.environ["HERMES_HOME"] = home
 
 
-def _config_get(config: dict, key: str) -> dict:
+def _config_get(key: str) -> dict:
     from hermes_cli.config import get_config_value
     output = StringIO()
     with redirect_stdout(output):
@@ -223,7 +224,7 @@ def _memory_status(config: dict) -> dict:
                     raise RuntimeError("memory provider returned invalid backend health")
             return {"provider": name, "installed": provider is not None, "available": available,
                     "backend_health": backend, "distributions": distributions}
-    except BaseException:
+    except BaseException:  # health: allow BLE001 -- provider failures, including exits, may carry secrets
         raise RuntimeError("memory provider inspection failed") from None
 
 
@@ -266,10 +267,12 @@ def inspect(root: Path, launcher: Path, home: Path, profile: str, operation: str
         config = load_config_readonly()
         if isinstance(config, FailedConfigRead):
             raise RuntimeError("inspection config could not be read")
-        readers = {"config-get": lambda: _config_get(config, key),
-                   "memory-status": lambda: _memory_status(config),
-                   "gateway-definition": _gateway_definition}
-        result = readers[operation]()
+        if key is not None:
+            result = _config_get(key)
+        elif operation == "memory-status":
+            result = _memory_status(config)
+        else:
+            result = _gateway_definition()
     guard.require_clean()
     if get_hermes_home().resolve() != home:
         raise RuntimeError("inspection reader changed the profile binding")
@@ -300,14 +303,14 @@ def main(argv=None) -> int:
                        "from hermes_cli.inspection import main; raise SystemExit(main())",
                        project_root_str(), *(argv if argv is not None else sys.argv[1:])]
             child = subprocess.run(_sandbox_command(command), close_fds=True, capture_output=True,
-                                   text=True, encoding="utf-8", check=False)
+                                   text=True, encoding="utf-8", check=False, timeout=60)
             sys.stdout.write(child.stdout)
             sys.stderr.write(child.stderr)
             return child.returncode
         with redirect_stdout(sys.stderr):
             result = inspect(args.root, args.launcher, args.home, args.profile, args.operation, args.key)
         print(json.dumps(result))
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- refuse without emitting a traceback from the inspected profile
         print(f"native inspection refused: {exc}", file=sys.stderr)
         return 1
     return 0

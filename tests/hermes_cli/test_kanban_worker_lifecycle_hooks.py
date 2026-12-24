@@ -58,6 +58,7 @@ def captured_hooks(monkeypatch):
         mgr._hooks = saved
 
 def test_dispatch_spawn_fires_worker_spawned(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, captured_hooks,
 ):
@@ -99,6 +100,7 @@ def test_dispatch_spawn_fires_worker_spawned(
     assert "board" in kw
     assert pid_at_fire_time == [4242]
 
+# health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
 def test_failed_spawn_callback_is_not_replayed(fake_executor_dispatch, kanban_home, all_assignees_spawnable):
     seen = []
 
@@ -167,6 +169,7 @@ def test_stale_claim_reclaim_fires_hook(kanban_home, captured_hooks):
     assert "board" in kw
 
 def test_raising_callbacks_never_break_worker_lifecycle(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):

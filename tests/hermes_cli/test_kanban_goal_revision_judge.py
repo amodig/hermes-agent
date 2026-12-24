@@ -102,6 +102,26 @@ def _git_handoff_task(
     return task_id, base, head
 
 
+def test_quiet_worker_judges_current_revision_and_refreshes_between_turns(kanban_home, monkeypatch):
+    from hermes_cli import goals
+    from hermes_cli.cli_single_query import _run_kanban_goal_loop_q
+
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="Plan only", assignee="worker", goal_mode=True)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", task_id)
+    prompt = {}
+    monkeypatch.setattr(goals, "run_kanban_goal_loop", prompt.update)
+    _run_kanban_goal_loop_q(SimpleNamespace(), "Plan ready")
+    assert "Plan only" in prompt["goal_text"]
+
+    with kbc.connect_closing() as conn:
+        assert kb.update_task(conn, task_id, title="Implement now", expected_version=1,
+                              reason="plan approved", author="cto")
+    current = prompt["goal_text_fn"]()
+    assert "Implement now" in current and "plan approved" in current
+    assert "Plan only" not in current
+
+
 def test_plan_only_gate_then_authorization_revision_allows_completion(
     kanban_home, monkeypatch
 ):

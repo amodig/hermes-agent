@@ -538,7 +538,7 @@ def tool_selection_key(enabled: Optional[list[str]], disabled: Optional[list[str
     """The toolset selection a tools[] snapshot was built from, order-free. Recorded next to the registry
     generation: the tools[] freeze (``agent.tool_snapshot``) holds new tools back only while neither moved."""
     # The constructor's provisional selection ends at grant handoff, before the first turn.
-    bootstrapping = bool(os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH"))
+    bootstrapping = bool(os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH"))  # health: allow HX002 -- sealed worker bootstrap handshake set by the launcher, not a user setting
     return (frozenset(enabled) if enabled is not None else None, frozenset(disabled or ()), bootstrapping)
 
 
@@ -682,7 +682,7 @@ def _select_tool_names(enabled_toolsets: Optional[list[str]], disabled_toolsets:
     # disabled toolset are strictly stripped out. See issue #17309.
     if disabled_toolsets:
         _apply_toolset_selection(tools, disabled_toolsets, quiet_mode, disable=True)
-    if os.environ.get("HERMES_KANBAN_RUNTIME_FENCE") == "1":
+    if os.environ.get("HERMES_KANBAN_RUNTIME_FENCE") == "1":  # health: allow HX002 -- dispatcher-set worker fence marking the sealed grant, not a user setting
         tools.discard("kanban_schedule")  # The sealed grant cannot end a run as scheduled.
     return tools
 

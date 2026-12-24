@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- keep the public board transaction API intact while quarantining unstartable reviews by version
 """SQLite-backed Kanban board shared across profiles (the cross-profile coordination primitive).
 
 Lives under the shared Hermes root: ``default`` board DB at ``<root>/kanban.db`` (pre-boards
@@ -1206,7 +1207,7 @@ def _ensure_goal_revision_schema(conn: sqlite3.Connection) -> None:
                     created_at,
                 ),
             )
-            revision_id = int(revision.lastrowid)
+            revision_id = int(revision.lastrowid or 0)
         else:
             revision_id = int(revision["id"])
         conn.execute(
@@ -2125,7 +2126,7 @@ def _end_run(
                         or outcome not in {"completed", "review_requested", "validation_requested", "changes_requested", "blocked"}
                         or not grant.dispatch or (grant.task_id, grant.run_id) != (task_id, run_id)
                         or canonical_dispatch_db(conn, grant.board) != Path(grant.db_path)
-                        or conn._hermes_kanban_file_identity[-2:] != tuple(json.loads(grant.dispatch[0])["board_file"])):
+                        or getattr(conn, "_hermes_kanban_file_identity", ())[-2:] != tuple(json.loads(grant.dispatch[0])["board_file"])):
                     raise WorkerStartupUnavailable("not this executor's terminal transition")
                 # The task row was rewritten inside this write transaction. A second read-only
                 # snapshot sees the locked, pre-transition claim and the immutable reservation.
@@ -2935,6 +2936,40 @@ def _is_ancestor(path: Path, base: str, head: str) -> bool:
 
 
 
+def _legacy_patch_hash(task_id, handoff, patch_artifact, patch_sha256):
+    recorded_patch = handoff.get("patch_artifact")
+    artifact = str(patch_artifact or recorded_patch or "").strip() or None
+    expected_hash = (
+        str(patch_sha256 or handoff.get("patch_sha256") or "").strip() or None
+    )
+    if (
+        recorded_patch
+        and artifact
+        and Path(artifact).expanduser().resolve()
+        != Path(recorded_patch).expanduser().resolve()
+    ):
+        raise HandoffValidationError(
+            task_id, "supplied patch_artifact does not match recorded evidence"
+        )
+    if artifact:
+        path = Path(artifact).expanduser()
+        if not path.is_file():
+            raise HandoffValidationError(
+                task_id, f"patch_artifact {artifact!r} does not exist"
+            )
+        if (
+            expected_hash
+            and hashlib.sha256(path.read_bytes()).hexdigest().casefold()
+            != expected_hash.casefold()
+        ):
+            raise HandoffValidationError(
+                task_id, "patch_artifact SHA-256 does not match recorded evidence"
+            )
+    elif expected_hash:
+        raise HandoffValidationError(task_id, "patch_sha256 has no patch_artifact")
+    return expected_hash
+
+
 def requeue_legacy_handoff(
     conn: sqlite3.Connection,
     task_id: str,
@@ -3016,36 +3051,7 @@ def requeue_legacy_handoff(
         raise HandoffValidationError(
             task_id, "base_sha is not an ancestor of the task branch head"
         )
-    recorded_patch = handoff.get("patch_artifact")
-    artifact = str(patch_artifact or recorded_patch or "").strip() or None
-    expected_hash = (
-        str(patch_sha256 or handoff.get("patch_sha256") or "").strip() or None
-    )
-    if (
-        recorded_patch
-        and artifact
-        and Path(artifact).expanduser().resolve()
-        != Path(recorded_patch).expanduser().resolve()
-    ):
-        raise HandoffValidationError(
-            task_id, "supplied patch_artifact does not match recorded evidence"
-        )
-    if artifact:
-        path = Path(artifact).expanduser()
-        if not path.is_file():
-            raise HandoffValidationError(
-                task_id, f"patch_artifact {artifact!r} does not exist"
-            )
-        if (
-            expected_hash
-            and hashlib.sha256(path.read_bytes()).hexdigest().casefold()
-            != expected_hash.casefold()
-        ):
-            raise HandoffValidationError(
-                task_id, "patch_artifact SHA-256 does not match recorded evidence"
-            )
-    elif expected_hash:
-        raise HandoffValidationError(task_id, "patch_sha256 has no patch_artifact")
+    expected_hash = _legacy_patch_hash(task_id, handoff, patch_artifact, patch_sha256)
     actor = str(author or os.environ.get("HERMES_PROFILE") or "orchestrator")
     with write_txn(conn):
         row = conn.execute(
@@ -3161,6 +3167,59 @@ _REVIEW_APPROVED_NOTE = "Review approved without additional evidence."
 
 
 
+def _quarantine_review(conn, task_id, kind, reason, expected_version, expected_run_id) -> bool:
+    if kind != "capability":
+        raise ValueError("review quarantine requires kind='capability'")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("review quarantine requires a nonempty reason")
+    if (
+        isinstance(expected_version, bool)
+        or not isinstance(expected_version, int)
+        or expected_version < 1
+    ):
+        raise ValueError("review quarantine requires expected_version >= 1")
+    if expected_run_id is not None:
+        raise ValueError("review quarantine cannot use expected_run_id")
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT block_kind, block_recurrences FROM tasks "
+            "WHERE id = ? AND status = 'review' AND version = ? "
+            "AND claim_lock IS NULL AND current_run_id IS NULL AND worker_pid IS NULL",
+            (task_id, expected_version),
+        ).fetchone()
+        if row is None:
+            return False
+        error = _parent_handoff_start_error(conn, task_id, phase="review")
+        if not error or error.get("kind") not in {
+            "handoff_head_moved", "handoff_unverifiable",
+        }:
+            return False
+        previous_recurrences = int(row["block_recurrences"] or 0)
+        previous_kind = normalize_block_kind(row["block_kind"])
+        if previous_kind is None and previous_recurrences > 0:
+            previous_kind = _latest_block_cause(conn, task_id)
+        _, _, set_sql, params, payload = _route_block(
+            kind, reason, "review",
+            prev_kind=previous_kind, prev_recurrences=previous_recurrences,
+        )
+        # Quarantine stays sticky even after repeated operator recovery attempts.
+        payload.pop("limit", None)
+        payload["handoff_error"] = error
+        changed = conn.execute(
+            f"UPDATE tasks SET status = 'blocked', version = version + 1, {set_sql} "
+            "WHERE id = ? AND status = 'review' AND version = ? "
+            "AND claim_lock IS NULL AND current_run_id IS NULL AND worker_pid IS NULL",
+            (*params, task_id, expected_version),
+        ).rowcount
+        if changed != 1:
+            return False
+        _record_parent_handoff_start_error(conn, task_id, error)
+        _append_event(conn, task_id, "blocked", payload, run_id=None)
+        blocked_task = get_task(conn, task_id)
+    _fire_task_hook("kanban_task_blocked", blocked_task, task_id, None, reason=reason)
+    return True
+
+
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
@@ -3179,56 +3238,7 @@ def block_task(
     if expected_version is not None and not quarantine_review:
         raise ValueError("expected_version requires quarantine_review")
     if quarantine_review:
-        if kind != "capability":
-            raise ValueError("review quarantine requires kind='capability'")
-        if not isinstance(reason, str) or not reason.strip():
-            raise ValueError("review quarantine requires a nonempty reason")
-        if (
-            isinstance(expected_version, bool)
-            or not isinstance(expected_version, int)
-            or expected_version < 1
-        ):
-            raise ValueError("review quarantine requires expected_version >= 1")
-        if expected_run_id is not None:
-            raise ValueError("review quarantine cannot use expected_run_id")
-        with write_txn(conn):
-            row = conn.execute(
-                "SELECT block_kind, block_recurrences FROM tasks "
-                "WHERE id = ? AND status = 'review' AND version = ? "
-                "AND claim_lock IS NULL AND current_run_id IS NULL AND worker_pid IS NULL",
-                (task_id, expected_version),
-            ).fetchone()
-            if row is None:
-                return False
-            error = _parent_handoff_start_error(conn, task_id, phase="review")
-            if not error or error.get("kind") not in {
-                "handoff_head_moved", "handoff_unverifiable",
-            }:
-                return False
-            previous_recurrences = int(row["block_recurrences"] or 0)
-            previous_kind = normalize_block_kind(row["block_kind"])
-            if previous_kind is None and previous_recurrences > 0:
-                previous_kind = _latest_block_cause(conn, task_id)
-            _, _, set_sql, params, payload = _route_block(
-                kind, reason, "review",
-                prev_kind=previous_kind, prev_recurrences=previous_recurrences,
-            )
-            # Quarantine stays sticky even after repeated operator recovery attempts.
-            payload.pop("limit", None)
-            payload["handoff_error"] = error
-            changed = conn.execute(
-                f"UPDATE tasks SET status = 'blocked', version = version + 1, {set_sql} "
-                "WHERE id = ? AND status = 'review' AND version = ? "
-                "AND claim_lock IS NULL AND current_run_id IS NULL AND worker_pid IS NULL",
-                (*params, task_id, expected_version),
-            ).rowcount
-            if changed != 1:
-                return False
-            _record_parent_handoff_start_error(conn, task_id, error)
-            _append_event(conn, task_id, "blocked", payload, run_id=None)
-            blocked_task = get_task(conn, task_id)
-        _fire_task_hook("kanban_task_blocked", blocked_task, task_id, None, reason=reason)
-        return True
+        return _quarantine_review(conn, task_id, kind, reason, expected_version, expected_run_id)
     normalized_kind = normalize_block_kind(kind, reason)
     if kind is not None and str(kind).strip() and normalized_kind is None:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
@@ -3453,14 +3463,14 @@ def specify_triage_task(
             and current_version != int(expected_goal_revision_version)
         ):
             raise GoalRevisionConflict(task_id, current_version or 1, ("goal revision",))
-        if effective and current_version > 1:
+        if effective and (current_version or 0) > 1:
             conflicts = []
             if title is not None and title.strip() != (effective.get("title") or ""):
                 conflicts.append("title")
             if body is not None and (body or "") != (effective.get("body") or ""):
                 conflicts.append("body")
             if conflicts:
-                raise GoalRevisionConflict(task_id, current_version, conflicts)
+                raise GoalRevisionConflict(task_id, current_version or 1, conflicts)
         old_title, old_body = existing["title"] or "", existing["body"]
         new_title = title.strip() if title is not None else old_title
         new_body = body if body is not None else old_body
@@ -3493,7 +3503,7 @@ def specify_triage_task(
                     current_version or None,
                 ),
             )
-            goal_revision_id = int(cur.lastrowid)
+            goal_revision_id = int(cur.lastrowid or 0)
         task_version = int(_row_get(existing, "version", 1) or 1)
         sets = ["status = 'todo'", "version = ?", "goal_revision_id = ?"]
         params: list[Any] = [task_version + 1, goal_revision_id]
@@ -3515,7 +3525,7 @@ def specify_triage_task(
         if cur.rowcount != 1:
             raise TaskUpdateConflict(f"task {task_id} update conflict while specifying")
         if "title" in changed or "body" in changed:
-            goal_revision = get_effective_goal(conn, task_id)
+            goal_revision = get_effective_goal(conn, task_id) or {}  # the revision row was just inserted above
             goal_fields = [field for field in ("title", "body") if field in changed]
             old_goal = {
                 "id": current_id,

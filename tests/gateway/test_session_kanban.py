@@ -106,6 +106,7 @@ def test_late_launcher_cannot_stamp_replacement_claim(tmp_path, monkeypatch):
         assert conn.execute('SELECT worker_pid FROM task_runs WHERE id=?', (new.current_run_id,)).fetchone()[0] is None
 
 
+# health: allow F811 -- pytest injects kanban_owner by imported fixture name
 def test_claim_reclaimed_before_admission_marker_is_refused(kanban_owner):
     import asyncio
     from contextlib import closing

@@ -25,31 +25,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-import json
-import os
-import posixpath
-import re
-import shutil
-import stat
-import subprocess
-import sys
-import tempfile
-import threading
-import time
-import uuid
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Mapping, Optional
-
-TOOL_INSPECT = "kanban_worker_inspect"
-TOOL_VERIFY = "kanban_worker_verify"
-EXECUTION_TOOLS = frozenset({TOOL_INSPECT, TOOL_VERIFY})
-
-#: The frozen plugin identity that must supply the mandatory pre-execution approval.
-POLICY_PLUGIN_ID = "cto-consequence-guard"
-POLICY_PLUGIN_MODULE = "__init__.py"
-POLICY_PLUGIN_MANIFEST = "plugin.yaml"
-REQUIRED_HOOK = "pre_worker_execution"
 from hermes_cli.worker_execution_common import (
     CONFIG_KEY, EXECUTION_TOOLS, GIT_TIMEOUT_SECONDS, LIST_DEFAULT_LIMIT, MAX_ARGV_BYTES,
     MAX_ARGV_ELEMENTS, MAX_GIT_OUTPUT_BYTES, MAX_INVENTORY_BYTES, MAX_INVENTORY_ENTRIES,
@@ -176,6 +151,60 @@ def _policy_relative_path(value: Any, label: str) -> str:
     return text
 
 
+def _parse_recipes(recipes_raw, label: str, seen_recipe_ids: set[str]) -> list[RecipePolicy]:
+    if not isinstance(recipes_raw, Mapping):
+        _refuse("policy_malformed", f"{label}.recipes must be a mapping")
+    recipes: list[RecipePolicy] = []
+    for recipe_id, recipe in recipes_raw.items():
+        if not isinstance(recipe_id, str) or not _SERVICE_ID_RE.match(recipe_id):
+            _refuse("policy_malformed", f"{label}.recipes key {recipe_id!r} is not a valid id")
+        if recipe_id in seen_recipe_ids:
+            total = len(seen_recipe_ids)
+            if total >= MAX_RECIPES:
+                _refuse("policy_malformed", "too many recipes")
+        _strict_keys(recipe, _RECIPE_KEYS, f"{label}.recipes.{recipe_id}")
+        image = _policy_image(recipe["image"], f"{label}.recipes.{recipe_id}.image")
+        argv = _policy_argv(recipe["argv"], f"{label}.recipes.{recipe_id}.argv")
+        timeout = recipe["timeout_seconds"]
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= MAX_TIMEOUT_SECONDS:
+            _refuse("policy_malformed", f"{label}.recipes.{recipe_id}.timeout_seconds is out of range")
+        services_raw = recipe["services"]
+        if not isinstance(services_raw, list) or len(services_raw) > MAX_SERVICES_PER_RECIPE:
+            _refuse("policy_malformed", f"{label}.recipes.{recipe_id}.services is invalid")
+        services: list[ServicePolicy] = []
+        ids: set[str] = set()
+        ports: set[int] = set()
+        normalized: set[str] = set()
+        for service_index, service in enumerate(services_raw):
+            slabel = f"{label}.recipes.{recipe_id}.services[{service_index}]"
+            _strict_keys(service, _SERVICE_KEYS, slabel)
+            service_id = service["id"]
+            if not isinstance(service_id, str) or not _SERVICE_ID_RE.match(service_id):
+                _refuse("policy_malformed", f"{slabel}.id is invalid")
+            if service_id in ids:
+                _refuse("policy_malformed", f"{slabel}.id is duplicated")
+            ids.add(service_id)
+            folded = service_id.upper().replace("-", "_")
+            if folded in normalized:
+                _refuse("policy_malformed", f"{slabel}.id normalizes onto another service")
+            normalized.add(folded)
+            s_image = _policy_image(service["image"], f"{slabel}.image")
+            s_argv = _policy_argv(service["argv"], f"{slabel}.argv")
+            s_ready = _policy_argv(service["ready_argv"], f"{slabel}.ready_argv")
+            port = service["port"]
+            if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535:
+                _refuse("policy_malformed", f"{slabel}.port is out of range")
+            if port in ports:
+                _refuse("policy_malformed", f"{slabel}.port is duplicated")
+            ports.add(port)
+            services.append(ServicePolicy(service_id, s_image, s_argv, s_ready, port))
+        recipes.append(RecipePolicy(recipe_id, image, argv, int(timeout), tuple(services)))
+        seen_recipe_ids.add(recipe_id)
+    if len(seen_recipe_ids) > MAX_RECIPES:
+        _refuse("policy_malformed", "too many recipes")
+    return recipes
+
+
 def parse_policy(section: Any) -> WorkerExecutionPolicy:
     """Validate one ``kanban.worker_execution`` section into a frozen policy."""
     _strict_keys(section, _POLICY_KEYS, "kanban.worker_execution")
@@ -216,56 +245,7 @@ def parse_policy(section: Any) -> WorkerExecutionPolicy:
         if len(set(extras)) != len(extras):
             _refuse("policy_malformed", f"{label}.extra_source_paths contains duplicates")
         recipes_raw = entry["recipes"]
-        if not isinstance(recipes_raw, Mapping):
-            _refuse("policy_malformed", f"{label}.recipes must be a mapping")
-        recipes: list[RecipePolicy] = []
-        for recipe_id, recipe in recipes_raw.items():
-            if not isinstance(recipe_id, str) or not _SERVICE_ID_RE.match(recipe_id):
-                _refuse("policy_malformed", f"{label}.recipes key {recipe_id!r} is not a valid id")
-            if recipe_id in seen_recipe_ids:
-                total = len(seen_recipe_ids)
-                if total >= MAX_RECIPES:
-                    _refuse("policy_malformed", "too many recipes")
-            _strict_keys(recipe, _RECIPE_KEYS, f"{label}.recipes.{recipe_id}")
-            image = _policy_image(recipe["image"], f"{label}.recipes.{recipe_id}.image")
-            argv = _policy_argv(recipe["argv"], f"{label}.recipes.{recipe_id}.argv")
-            timeout = recipe["timeout_seconds"]
-            if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= MAX_TIMEOUT_SECONDS:
-                _refuse("policy_malformed", f"{label}.recipes.{recipe_id}.timeout_seconds is out of range")
-            services_raw = recipe["services"]
-            if not isinstance(services_raw, list) or len(services_raw) > MAX_SERVICES_PER_RECIPE:
-                _refuse("policy_malformed", f"{label}.recipes.{recipe_id}.services is invalid")
-            services: list[ServicePolicy] = []
-            ids: set[str] = set()
-            ports: set[int] = set()
-            normalized: set[str] = set()
-            for service_index, service in enumerate(services_raw):
-                slabel = f"{label}.recipes.{recipe_id}.services[{service_index}]"
-                _strict_keys(service, _SERVICE_KEYS, slabel)
-                service_id = service["id"]
-                if not isinstance(service_id, str) or not _SERVICE_ID_RE.match(service_id):
-                    _refuse("policy_malformed", f"{slabel}.id is invalid")
-                if service_id in ids:
-                    _refuse("policy_malformed", f"{slabel}.id is duplicated")
-                ids.add(service_id)
-                folded = service_id.upper().replace("-", "_")
-                if folded in normalized:
-                    _refuse("policy_malformed", f"{slabel}.id normalizes onto another service")
-                normalized.add(folded)
-                s_image = _policy_image(service["image"], f"{slabel}.image")
-                s_argv = _policy_argv(service["argv"], f"{slabel}.argv")
-                s_ready = _policy_argv(service["ready_argv"], f"{slabel}.ready_argv")
-                port = service["port"]
-                if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535:
-                    _refuse("policy_malformed", f"{slabel}.port is out of range")
-                if port in ports:
-                    _refuse("policy_malformed", f"{slabel}.port is duplicated")
-                ports.add(port)
-                services.append(ServicePolicy(service_id, s_image, s_argv, s_ready, port))
-            recipes.append(RecipePolicy(recipe_id, image, argv, int(timeout), tuple(services)))
-            seen_recipe_ids.add(recipe_id)
-        if len(seen_recipe_ids) > MAX_RECIPES:
-            _refuse("policy_malformed", "too many recipes")
+        recipes = _parse_recipes(recipes_raw, label, seen_recipe_ids)
         workspaces.append(
             WorkspacePolicy(path, inspect, extras, tuple(recipes), include_worktrees))
     if image_store is None and any(workspace.recipes for workspace in workspaces):
@@ -288,10 +268,10 @@ def load_policy() -> Optional[WorkerExecutionPolicy]:
     from hermes_cli.config import load_config_readonly
     from hermes_constants import get_routing_process_hermes_home, reset_hermes_home_override, set_hermes_home_override
 
-    token = set_hermes_home_override(get_routing_process_hermes_home())
+    token = set_hermes_home_override(get_routing_process_hermes_home())  # health: allow HX016 -- policy is read from the dispatcher home only, with the override restored in finally
     try:
         config = load_config_readonly()
-    except Exception as exc:  # a broken config must grant nothing
+    except Exception as exc:  # health: allow BLE001 -- unreadable policy cannot grant authority
         raise WorkerExecutionUnavailable("policy_malformed", f"worker execution config is unavailable: {_bounded(exc)}")
     finally:
         reset_hermes_home_override(token)
@@ -609,7 +589,7 @@ def resolve_review_context(db_path: str, task_id: str) -> tuple[str, Optional[di
     try:
         with contextlib.closing(_open_board(db_path)) as connection:
             return _review_context(connection, task_id)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- failure to read a claim conveys no review authority
         return "unknown", None
 
 
@@ -663,8 +643,36 @@ def _review_context(connection, task_id):
         if not _OBJECT_ID_RE.match(base) or not _OBJECT_ID_RE.match(head):
             return role, None
         return role, {"base": base, "head": head}
-    except Exception:
+    except Exception:  # health: allow BLE001 -- missing or malformed evidence must yield no review pair
         return "unknown", None
+
+
+def _worktree_drift(resolved_workspace, git, held) -> str | None:
+    if held is not None:
+        # Recheck the identities the match was made on before anything is granted: a
+        # checkout swapped between the decision and the grant is not that checkout.
+        again = _held_directory(resolved_workspace["path"])
+        if again is None or (
+            again["device"], again["inode"]
+        ) != (resolved_workspace["device"], resolved_workspace["inode"]):
+            return "workspace_not_granted: opted-in worktree moved during resolution"
+        if git is None or git["git_dir"] != held["git_dir"] or (
+            git["common_dir"], git["common_device"], git["common_inode"]
+        ) != (held["common_dir"], held["common_device"], held["common_inode"]):
+            return "workspace_not_granted: opted-in worktree Git identity changed during resolution"
+    return None
+
+
+def _matching_workspaces(policy, canonical_workspace):
+    matches = []
+    for entry in policy.workspaces:
+        if entry.path != canonical_workspace and os.path.realpath(entry.path) != os.path.realpath(canonical_workspace):
+            continue
+        resolved = _resolve_workspace(entry)
+        if resolved is None:
+            continue
+        matches.append((entry, resolved))
+    return matches
 
 
 def resolve_execution_intent(
@@ -686,14 +694,7 @@ def resolve_execution_intent(
     if policy is None:
         return None, None
     canonical_workspace = os.path.normpath(workspace)
-    matches = []
-    for entry in policy.workspaces:
-        if entry.path != canonical_workspace and os.path.realpath(entry.path) != os.path.realpath(canonical_workspace):
-            continue
-        resolved = _resolve_workspace(entry)
-        if resolved is None:
-            continue
-        matches.append((entry, resolved))
+    matches = _matching_workspaces(policy, canonical_workspace)
     # An exact configuration match is the authority that was written down, including
     # `inspect: false`; a repository-level opt-in never overrides or widens it.
     if len(matches) > 1:
@@ -704,7 +705,7 @@ def resolve_execution_intent(
     else:
         entry, resolved_workspace, git, reason = _resolve_worktree_opt_in(
             policy, canonical_workspace, task_id)
-        if entry is None:
+        if entry is None or resolved_workspace is None:
             return None, reason
         held = git
     try:
@@ -712,18 +713,9 @@ def resolve_execution_intent(
         git = capture_git_identity(resolved_workspace["path"])
     except WorkerExecutionError as exc:
         return None, f"{exc.code}: {exc.message}"
-    if held is not None:
-        # Recheck the identities the match was made on before anything is granted: a
-        # checkout swapped between the decision and the grant is not that checkout.
-        again = _held_directory(resolved_workspace["path"])
-        if again is None or (
-            again["device"], again["inode"]
-        ) != (resolved_workspace["device"], resolved_workspace["inode"]):
-            return None, "workspace_not_granted: opted-in worktree moved during resolution"
-        if git is None or git["git_dir"] != held["git_dir"] or (
-            git["common_dir"], git["common_device"], git["common_inode"]
-        ) != (held["common_dir"], held["common_device"], held["common_inode"]):
-            return None, "workspace_not_granted: opted-in worktree Git identity changed during resolution"
+    drift = _worktree_drift(resolved_workspace, git, held)
+    if drift:
+        return None, drift
     # The image store must live outside the workspace, profile and live state roots.
     if image_store is not None:
         store = Path(image_store["path"])
@@ -887,13 +879,13 @@ def parse_grant_section(section: Any, grant: Any) -> ExecutionAuthority:
         workspace_path=grant.workspace,
         workspace_device=int(workspace["device"]),
         workspace_inode=int(workspace["inode"]),
-        git=_freeze_mapping(body.get("git")),
-        image_store=_freeze_mapping(body.get("image_store")),
+        git=_freeze_mapping(body["git"]) if body.get("git") is not None else None,
+        image_store=_freeze_mapping(body["image_store"]) if body.get("image_store") is not None else None,
         inspect=bool(body.get("inspect")),
         role=str(body.get("role") or "unknown"),
         extra_source_paths=tuple(str(item) for item in body.get("extra_source_paths") or ()),
         recipes=_freeze_recipes(body.get("recipes")),
-        review=_freeze_mapping(body.get("review")),
+        review=_freeze_mapping(body["review"]) if body.get("review") is not None else None,
         policy_plugin=_freeze_mapping(body.get("policy_plugin")),
         runtime=_freeze_mapping(body.get("runtime")),
         execution_parent=_freeze_mapping(body.get("execution_parent")),

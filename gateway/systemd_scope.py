@@ -209,7 +209,8 @@ def _slice_inherit_supported(binary: str) -> bool:
                     env=systemd_user_bus_env(),
                 )
                 supported = result.returncode == 0
-        except Exception as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
+            supported = False
             logger.debug("systemd-run --slice-inherit capability probe failed: %s", exc)
     _SLICE_INHERIT_SUPPORTED = supported
     return supported

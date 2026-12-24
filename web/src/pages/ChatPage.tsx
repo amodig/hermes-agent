@@ -319,10 +319,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   const { theme } = useTheme();
   const terminalBg = theme.terminalBackground ?? DEFAULT_TERMINAL_BACKGROUND;
   const terminalFg = theme.terminalForeground ?? DEFAULT_TERMINAL_FOREGROUND;
-  const terminalTheme = useMemo(
-    () => buildTerminalTheme(terminalBg, terminalFg),
-    [terminalBg, terminalFg],
-  );
+  const terminalTheme = useMemo(() => buildTerminalTheme(terminalBg, terminalFg), [terminalBg, terminalFg]);
   // Read the latest palette at PTY creation without reconnecting on theme changes.
   const currentTerminalTheme = useEffectEvent(() => terminalTheme);
   // The dashboard keeps ChatPage mounted persistently so the PTY survives tab

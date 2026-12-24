@@ -11,6 +11,7 @@ from tests.hermes_cli.test_kanban_gateway_restart_handoff import _capture_compon
 
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("pythonpath", [None, ".", "./", "{extra}:", ":{extra}", "{workspace}"])
+# health: allow F811 -- pytest injects worker_setup by imported fixture name
 def test_managed_executor_ignores_workspace_imports(worker_setup, pythonpath):
     workspace, task = worker_setup
     generation, env = _capture_component(workspace, task)

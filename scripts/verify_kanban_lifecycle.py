@@ -59,6 +59,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Any
 from xml.etree.ElementTree import ParseError
 
 
@@ -231,7 +232,7 @@ def _probe_identity(runtime_root: Path, python: str, *, layer: str) -> dict:
         result = subprocess.run(
             command,
             check=False, cwd=runtime_root,
-            env=env,
+            env=env, timeout=60,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -347,8 +348,10 @@ def _native_controller(command, runtime, env, proof_root, cleanup):
             stdout, stderr = controller.communicate(timeout=600)
             return subprocess.CompletedProcess(command, controller.returncode, stdout, stderr)
         finally:
-            controller.stdout.close()
-            controller.stderr.close()
+            if controller.stdout is not None:
+                controller.stdout.close()
+            if controller.stderr is not None:
+                controller.stderr.close()
             if controller.poll() is None:
                 controller.kill()
                 controller.wait(timeout=5)
@@ -405,6 +408,68 @@ def recheck_maintenance(root: Path, policy: Path, evidence: dict) -> dict:
     if error := _native_evidence_error(evidence, identity, root, guard):
         raise RuntimeError(error)
     return {"identity": identity, "binding": driver["maintenance_binding"](root)}
+
+
+def _probe_payload(result, diagnostics) -> dict | None:
+    marker = "__HERMES_DISPATCHER_PROBE__"
+    payload = None
+    for line in reversed(result.stdout.splitlines()):
+        if line.startswith(marker):
+            try:
+                payload = json.loads(line[len(marker):])
+            except json.JSONDecodeError:
+                payload = None
+            break
+    if not isinstance(payload, dict):
+        diagnostics.append(
+            f"dispatcher materialization probe exited with status {result.returncode}"
+        )
+        if result.stderr.strip():
+            diagnostics.append(
+                f"probe stderr: {result.stderr.strip()[-2000:]}"
+            )
+        if result.stdout.strip():
+            diagnostics.append(
+                f"probe stdout: {result.stdout.strip()[-2000:]}"
+            )
+        return None
+    return payload
+
+
+def _check_probe_identity(evidence, raw_evidence, identity, runtime_root, diagnostics) -> None:
+    required_identity = (
+        "protocol",
+        "code_sha",
+        "version",
+        "module_root",
+        "fingerprint",
+        "generation",
+        "dependency_fingerprint",
+    )
+    observed = evidence["runtime_identity"]
+    if not isinstance(raw_evidence, dict) or not isinstance(raw_evidence.get("runtime_identity"), dict):
+        diagnostics.append("worker did not report its runtime identity")
+    elif any(not observed.get(key) for key in required_identity):
+        diagnostics.append("worker evidence omitted runtime identity fields")
+    elif (observed["module_root"] != str(runtime_root.resolve())
+            or any(observed[key] != identity.get(key) for key in required_identity[:5])):
+        diagnostics.append("worker evidence does not match the selected layer identity")
+
+
+def _probe_failure(exc, diagnostics):
+    detail = (
+        f"after {exc.timeout}s" if isinstance(exc, subprocess.TimeoutExpired)
+        else str(exc)
+    )
+    diagnostics.append(
+        f"dispatcher materialization probe raised {type(exc).__name__}: {detail}"
+    )
+    for stream in ("stderr", "stdout"):
+        partial = getattr(exc, stream, None)
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", errors="replace")
+        if partial and partial.strip():
+            diagnostics.append(f"probe {stream}: {partial.strip()[-4000:]}")
 
 
 def _dispatcher_materialization_check(
@@ -485,58 +550,28 @@ def _dispatcher_materialization_check(
                 timeout=600,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            detail = (
-                f"after {exc.timeout}s" if isinstance(exc, subprocess.TimeoutExpired)
-                else str(exc)
-            )
-            diagnostics.append(
-                f"dispatcher materialization probe raised {type(exc).__name__}: {detail}"
-            )
-            for stream in ("stderr", "stdout"):
-                partial = getattr(exc, stream, None)
-                if isinstance(partial, bytes):
-                    partial = partial.decode("utf-8", errors="replace")
-                if partial and partial.strip():
-                    diagnostics.append(f"probe {stream}: {partial.strip()[-4000:]}")
+            _probe_failure(exc, diagnostics)
             return {
                 "status": "failed",
                 "diagnostics": diagnostics,
                 "evidence": evidence,
             }
-        marker = "__HERMES_DISPATCHER_PROBE__"
-        payload = None
-        for line in reversed(result.stdout.splitlines()):
-            if line.startswith(marker):
-                try:
-                    payload = json.loads(line[len(marker):])
-                except json.JSONDecodeError:
-                    payload = None
-                break
-        if not isinstance(payload, dict):
-            diagnostics.append(
-                f"dispatcher materialization probe exited with status {result.returncode}"
-            )
-            if result.stderr.strip():
-                diagnostics.append(
-                    f"probe stderr: {result.stderr.strip()[-2000:]}"
-                )
-            if result.stdout.strip():
-                diagnostics.append(
-                    f"probe stdout: {result.stdout.strip()[-2000:]}"
-                )
+        payload = _probe_payload(result, diagnostics)
+        if payload is None:
             return {
                 "status": "failed",
                 "diagnostics": diagnostics,
                 "evidence": evidence,
             }
         raw_evidence = payload.get("evidence")
-        if isinstance(raw_evidence, dict):
-            for key in evidence.keys() - {"runtime_identity"}:
-                evidence[key] = raw_evidence.get(key) is True
-            evidence["placement"] = raw_evidence.get("placement")
-            evidence["bootstrap_phase"] = raw_evidence.get("bootstrap_phase")
-            if isinstance(raw_evidence.get("runtime_identity"), dict):
-                evidence["runtime_identity"] = dict(raw_evidence["runtime_identity"])
+        if not isinstance(raw_evidence, dict):
+            return {"status": "failed", "diagnostics": ["missing dispatcher evidence"], "evidence": evidence}
+        for key in evidence.keys() - {"runtime_identity"}:
+            evidence[key] = raw_evidence.get(key) is True
+        evidence["placement"] = raw_evidence.get("placement")
+        evidence["bootstrap_phase"] = raw_evidence.get("bootstrap_phase")
+        if isinstance(raw_evidence.get("runtime_identity"), dict):
+            evidence["runtime_identity"] = dict(raw_evidence["runtime_identity"])
         diagnostics.extend(
             value for value in payload.get("diagnostics", ())
             if isinstance(value, str)
@@ -559,23 +594,7 @@ def _dispatcher_materialization_check(
                     evidence[key] = raw_evidence[key]
                 _committed_interpreter(runtime_root, python, maintenance)
                 evidence["installed_interpreter"] = python
-        required_identity = (
-            "protocol",
-            "code_sha",
-            "version",
-            "module_root",
-            "fingerprint",
-            "generation",
-            "dependency_fingerprint",
-        )
-        observed = evidence["runtime_identity"]
-        if not isinstance(raw_evidence, dict) or not isinstance(raw_evidence.get("runtime_identity"), dict):
-            diagnostics.append("worker did not report its runtime identity")
-        elif any(not observed.get(key) for key in required_identity):
-            diagnostics.append("worker evidence omitted runtime identity fields")
-        elif (observed["module_root"] != str(runtime_root.resolve())
-                or any(observed[key] != identity.get(key) for key in required_identity[:5])):
-            diagnostics.append("worker evidence does not match the selected layer identity")
+        _check_probe_identity(evidence, raw_evidence, identity, runtime_root, diagnostics)
         if result.returncode != 0:
             diagnostics.append(
                 f"dispatcher materialization probe exited with status {result.returncode}"
@@ -620,7 +639,7 @@ def _empty_materialization_check() -> dict:
 
 def _pytest_available(python: str) -> bool:
     return subprocess.run(
-        [python, "-c", "import pytest"], capture_output=True, check=False
+        [python, "-c", "import pytest"], capture_output=True, check=False, timeout=60
     ).returncode == 0
 
 
@@ -770,6 +789,20 @@ def _write_receipt(path: Path, receipt: dict) -> Path:
     return path
 
 
+def _initial_receipt(layer, created, runtime_root) -> dict[str, Any]:
+    return {
+        "schema_version": 2,
+        "created_at": created,
+        "reference": {
+            "layer": layer,
+            "protocol": PROTOCOL,
+            "runtime_root": str(runtime_root),
+            "policy_digest": None,
+        },
+        "result": {"status": "incomplete", "scenarios": [], "diagnostics": []},
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--layer", choices=("source", "installed", "active"), required=True)
@@ -790,17 +823,7 @@ def main(argv: list[str] | None = None) -> int:
 
     runtime_root = (args.runtime_root or REPO_ROOT).resolve()
     created = datetime.now(UTC).isoformat()
-    receipt = {
-        "schema_version": 2,
-        "created_at": created,
-        "reference": {
-            "layer": args.layer,
-            "protocol": PROTOCOL,
-            "runtime_root": str(runtime_root),
-            "policy_digest": None,
-        },
-        "result": {"status": "incomplete", "scenarios": [], "diagnostics": []},
-    }
+    receipt = _initial_receipt(args.layer, created, runtime_root)
     if args.layer != "active":
         receipt["result"]["checks"] = {
             "dispatcher_materialization": _empty_materialization_check(),

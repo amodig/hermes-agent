@@ -55,6 +55,122 @@ def initial_task_state(
     return "ready", tenant
 
 
+def _validate_code_child_contract(children: list, idx: int, contract: dict) -> None:
+    """A code child's declared review/validation topology must match its children."""
+    review_children = [
+        role_idx
+        for role_idx, role in enumerate(children)
+        if (
+            isinstance(role.get("lifecycle_contract"), dict)
+            and str(
+                role["lifecycle_contract"].get("kind") or ""
+            ).strip().casefold() == "review"
+            and role["lifecycle_contract"].get("candidate_task_index") == idx
+        )
+    ]
+    review_mode = str(contract.get("review_mode") or "").strip().casefold()
+    if review_mode == "separate_card":
+        if len(review_children) != 1:
+            raise ValueError(
+                f"child[{idx}] separate-card code contract requires exactly one review child"
+            )
+    elif review_children:
+        raise ValueError(
+            f"child[{idx}] same-card code contract must not have a review child"
+        )
+    validation_children = [
+        role_idx
+        for role_idx, role in enumerate(children)
+        if (
+            isinstance(role.get("lifecycle_contract"), dict)
+            and str(
+                role["lifecycle_contract"].get("kind") or ""
+            ).strip().casefold() == "validation"
+            and role["lifecycle_contract"].get("candidate_task_index") == idx
+        )
+    ]
+    if bool(contract.get("validation_required")):
+        if len(validation_children) != 1:
+            raise ValueError(
+                f"child[{idx}] code contract requires exactly one validation child"
+            )
+    elif validation_children:
+        raise ValueError(
+            f"child[{idx}] code contract must not have a validation child"
+        )
+
+
+def _separate_card_review_parent(
+    children: list, parents_idx: list, candidate_idx: int,
+) -> bool:
+    """Whether a listed parent is the candidate's separate-card review child."""
+    return any(
+        isinstance(children[parent_idx].get("lifecycle_contract"), dict)
+        and str(
+            children[parent_idx]["lifecycle_contract"].get("kind") or ""
+        ).strip().casefold() == "review"
+        and children[parent_idx]["lifecycle_contract"].get("candidate_task_index")
+        == candidate_idx
+        for parent_idx in parents_idx
+    )
+
+
+def _validate_role_child_contract(
+    children: list, idx: int, kind: str, contract: dict, parents_idx: list,
+) -> None:
+    """A review/validation child must sit on the correct candidate edges."""
+    candidate_idx = contract.get("candidate_task_index")
+    if (
+        isinstance(candidate_idx, bool)
+        or not isinstance(candidate_idx, int)
+        or candidate_idx < 0
+        or candidate_idx >= len(children)
+        or candidate_idx == idx
+    ):
+        raise ValueError(f"child[{idx}] has an invalid candidate_task_index")
+    candidate_contract = children[candidate_idx].get("lifecycle_contract")
+    separate_validation = (
+        kind == "validation"
+        and isinstance(candidate_contract, dict)
+        and str(candidate_contract.get("kind") or "").strip().casefold() == "code"
+        and str(candidate_contract.get("review_mode") or "").strip().casefold()
+        == "separate_card"
+    )
+    if kind == "review" or not separate_validation:
+        if candidate_idx not in parents_idx:
+            raise ValueError(
+                f"child[{idx}] role lifecycle contract must list "
+                "candidate_task_index as a parent"
+            )
+    elif (
+        candidate_idx in parents_idx
+        or not _separate_card_review_parent(children, parents_idx, candidate_idx)
+    ):
+        raise ValueError(
+            f"child[{idx}] separate-card validation must depend on its review parent"
+        )
+
+
+def _reject_sibling_cycles(children: list) -> None:
+    """Kahn's algorithm over the sibling graph; a cycle would deadlock every
+    involved child in ``todo`` forever."""
+    in_deg = [0] * len(children)
+    adj: list[list[int]] = [[] for _ in children]
+    for i, c in enumerate(children):
+        for p in (c.get("parents") or []):
+            adj[p].append(i)
+            in_deg[i] += 1
+    queue = [i for i in range(len(children)) if in_deg[i] == 0]
+    seen = 0
+    while queue:
+        seen += 1
+        for nb in adj[queue.pop()]:
+            in_deg[nb] -= 1
+            if in_deg[nb] == 0:
+                queue.append(nb)
+    if seen != len(children):
+        raise ValueError("cyclic dependency detected in decomposed children list")
+
 def _validate_children_graph(children: list) -> None:
     """DB-free shape check + Kahn's cycle check on the sibling graph (a cycle
     would deadlock every involved child in ``todo`` forever)."""
@@ -79,103 +195,10 @@ def _validate_children_graph(children: list) -> None:
             else ""
         )
         if kind == "code":
-            review_children = [
-                role_idx
-                for role_idx, role in enumerate(children)
-                if (
-                    isinstance(role.get("lifecycle_contract"), dict)
-                    and str(
-                        role["lifecycle_contract"].get("kind") or ""
-                    ).strip().casefold() == "review"
-                    and role["lifecycle_contract"].get("candidate_task_index") == idx
-                )
-            ]
-            review_mode = str(contract.get("review_mode") or "").strip().casefold()
-            if review_mode == "separate_card":
-                if len(review_children) != 1:
-                    raise ValueError(
-                        f"child[{idx}] separate-card code contract requires exactly one review child"
-                    )
-            elif review_children:
-                raise ValueError(
-                    f"child[{idx}] same-card code contract must not have a review child"
-                )
-            validation_children = [
-                role_idx
-                for role_idx, role in enumerate(children)
-                if (
-                    isinstance(role.get("lifecycle_contract"), dict)
-                    and str(
-                        role["lifecycle_contract"].get("kind") or ""
-                    ).strip().casefold() == "validation"
-                    and role["lifecycle_contract"].get("candidate_task_index") == idx
-                )
-            ]
-            if bool(contract.get("validation_required")):
-                if len(validation_children) != 1:
-                    raise ValueError(
-                        f"child[{idx}] code contract requires exactly one validation child"
-                    )
-            elif validation_children:
-                raise ValueError(
-                    f"child[{idx}] code contract must not have a validation child"
-                )
+            _validate_code_child_contract(children, idx, contract)
         if kind in {"review", "validation"}:
-            candidate_idx = contract.get("candidate_task_index")
-            if (
-                isinstance(candidate_idx, bool)
-                or not isinstance(candidate_idx, int)
-                or candidate_idx < 0
-                or candidate_idx >= len(children)
-                or candidate_idx == idx
-            ):
-                raise ValueError(f"child[{idx}] has an invalid candidate_task_index")
-            candidate_contract = children[candidate_idx].get("lifecycle_contract")
-            separate_validation = (
-                kind == "validation"
-                and isinstance(candidate_contract, dict)
-                and str(candidate_contract.get("kind") or "").strip().casefold() == "code"
-                and str(candidate_contract.get("review_mode") or "").strip().casefold()
-                == "separate_card"
-            )
-            if kind == "review" or not separate_validation:
-                if candidate_idx not in parents_idx:
-                    raise ValueError(
-                        f"child[{idx}] role lifecycle contract must list "
-                        "candidate_task_index as a parent"
-                    )
-            elif (
-                candidate_idx in parents_idx
-                or not any(
-                    isinstance(children[parent_idx].get("lifecycle_contract"), dict)
-                    and str(
-                        children[parent_idx]["lifecycle_contract"].get("kind") or ""
-                    ).strip().casefold() == "review"
-                    and children[parent_idx]["lifecycle_contract"].get("candidate_task_index")
-                    == candidate_idx
-                    for parent_idx in parents_idx
-                )
-            ):
-                raise ValueError(
-                    f"child[{idx}] separate-card validation must depend on its review parent"
-                )
-
-    in_deg = [0] * len(children)
-    adj: list[list[int]] = [[] for _ in children]
-    for i, c in enumerate(children):
-        for p in (c.get("parents") or []):
-            adj[p].append(i)
-            in_deg[i] += 1
-    queue = [i for i in range(len(children)) if in_deg[i] == 0]
-    seen = 0
-    while queue:
-        seen += 1
-        for nb in adj[queue.pop()]:
-            in_deg[nb] -= 1
-            if in_deg[nb] == 0:
-                queue.append(nb)
-    if seen != len(children):
-        raise ValueError("cyclic dependency detected in decomposed children list")
+            _validate_role_child_contract(children, idx, kind, contract, parents_idx)
+    _reject_sibling_cycles(children)
 
 
 def decompose_triage_task(
@@ -394,7 +417,7 @@ def _insert_decomposed_child(
     )
     conn.execute(
         "UPDATE tasks SET goal_revision_id = ? WHERE id = ?",
-        (int(child_goal_cur.lastrowid), new_id),
+        (int(child_goal_cur.lastrowid or 0), new_id),
     )
     _append_event(
         conn,

@@ -23,7 +23,7 @@ _CONTROLS = re.compile(r"[\x00-\x1f\x7f]+")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
-def is_request_id(value: str) -> bool:
+def is_request_id(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(_UUID, value) is not None
 
 

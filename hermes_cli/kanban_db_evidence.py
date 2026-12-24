@@ -217,7 +217,7 @@ def _node(base, value, *, item, pointer, parts, offset, limit, chars):
         else:
             raise _Unavailable("invalid_pointer")
     if isinstance(value, str):
-        from agent.redact import redaction_safe_bounds
+        from agent.redact_paging import redaction_safe_bounds
 
         _require(offset <= len(value))
 
@@ -363,7 +363,8 @@ def read_evidence(conn, *, board: str, task_id: str, section: str, after: int = 
         token = _fingerprint(conn, board, task_id, watermark)
         _require(snapshot is None or snapshot == token, "stale_snapshot")
         task = kb.get_task(conn, task_id)
-        _require(task is not None, "task_not_found")
+        if task is None:
+            raise _Unavailable("task_not_found")
         base = {"ok": True, "task_id": task_id, "board": board, "version": task.version,
                 "section": section, "snapshot": token, "evaluated_at": int(time.time())}
         _require(_fits(base), "evidence_unavailable")

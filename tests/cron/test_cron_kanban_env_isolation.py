@@ -358,6 +358,7 @@ class TestRunJobKanbanIsolation:
         assert after == before, "worker identity must survive concurrent cron jobs"
 
 
+# health: allow F811 -- pytest injects worker_setup by imported fixture name
 def test_projected_environment_replaces_parent_identity_without_grant(worker_setup, monkeypatch):
     from hermes_cli.kanban_worker_runtime import _worker_launch_env
 

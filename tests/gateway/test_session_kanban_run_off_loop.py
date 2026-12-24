@@ -12,6 +12,7 @@ from tests.gateway.test_kanban_finite_admission import kanban_owner
 HOLD_S = 3.0
 
 
+# health: allow F811 -- pytest injects kanban_owner by imported fixture name
 def test_private_kanban_write_never_blocks_the_loop(kanban_owner):
     from gateway.session_kanban_dispatch import admit_dispatch_attempt
     from hermes_cli.kanban_db_connect import connect

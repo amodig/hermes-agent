@@ -195,7 +195,7 @@ def lazy_installs_allowed() -> bool:
     """
     import os
 
-    if os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION"):
+    if paths.in_worker_generation():
         return False
     if os.environ.get("HERMES_DISABLE_LAZY_INSTALLS", "").strip().lower() in (
         "1",
@@ -702,7 +702,7 @@ def ensure(
         else:
             _refresh_found_env(package, location, target, _operation)
             checked.add(identity)
-    if missing and (not explicit or os.environ.get("HERMES_KANBAN_RUNTIME_GENERATION")) and not lazy_installs_allowed():
+    if missing and (not explicit or paths.in_worker_generation()) and not lazy_installs_allowed():
         raise _refuse_lazy(name, ", ".join(p.name for p in missing))
     if missing:
         store = _operation.lock() if _operation is not None else Store(paths.writable_store_root())

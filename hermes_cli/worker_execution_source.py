@@ -23,34 +23,9 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Optional
-
-import json
-import os
-import posixpath
-import re
-import shutil
-import stat
-import subprocess
-import sys
-import tempfile
-import threading
-import time
-import uuid
-from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
 
-TOOL_INSPECT = "kanban_worker_inspect"
-TOOL_VERIFY = "kanban_worker_verify"
-EXECUTION_TOOLS = frozenset({TOOL_INSPECT, TOOL_VERIFY})
 from hermes_cli.worker_execution_policy import _minimal_git_env
-
-#: The frozen plugin identity that must supply the mandatory pre-execution approval.
-POLICY_PLUGIN_ID = "cto-consequence-guard"
-POLICY_PLUGIN_MODULE = "__init__.py"
-POLICY_PLUGIN_MANIFEST = "plugin.yaml"
-REQUIRED_HOOK = "pre_worker_execution"
 from hermes_cli.worker_execution_common import (
     CONFIG_KEY, EXECUTION_TOOLS, GIT_TIMEOUT_SECONDS, LIST_DEFAULT_LIMIT, MAX_ARGV_BYTES,
     MAX_ARGV_ELEMENTS, MAX_GIT_OUTPUT_BYTES, MAX_INVENTORY_BYTES, MAX_INVENTORY_ENTRIES,
@@ -159,7 +134,7 @@ class SafeRoot:
             os.close(parent)
 
 
-def _split_relative(path: str, label: str = "path") -> list[str]:
+def _split_relative(path: str | None, label: str = "path") -> list[str]:
     text = str(path or "").strip()
     if not text:
         return []
@@ -589,6 +564,157 @@ def _committed_blobs(git: SyntheticGit, oids: list[str]) -> Iterator[tuple[int, 
         yield original_size, data
 
 
+def _source_head(git, authority):
+    head_result = git.run(["rev-parse", "HEAD"])
+    if head_result.returncode != 0:
+        raise WorkerExecutionRefused("workspace_not_a_repository", "granted workspace has no HEAD commit")
+    try:
+        head = head_result.stdout.decode("ascii").strip()
+    except UnicodeDecodeError:
+        raise WorkerExecutionRefused("git_unsupported", "Git HEAD is malformed")
+    if not _OBJECT_ID_RE.match(head):
+        raise WorkerExecutionRefused("git_unsupported", "Git HEAD is not an object id")
+    symbolic = git.run(["symbolic-ref", "--quiet", "HEAD"])
+    branch = None
+    if symbolic.returncode == 0:
+        try:
+            branch = symbolic.stdout.decode("utf-8", "strict").strip().removeprefix("refs/heads/")
+        except UnicodeDecodeError:
+            raise WorkerExecutionRefused("git_unsupported", "Git branch is malformed")
+    if authority.role == "review":
+        # A review's source is the bound commit: inspection, paging and the recipe
+        # must describe the same bytes, not checkout normalization or staged edits.
+        # Enforce this at inspection and the final scan, not just before copying.
+        if authority.review is None:
+            raise WorkerExecutionRefused(
+                "source_changed", "no immutable candidate handoff is bound to this claim")
+        granted_head = str(_record_value(authority.review, "head", "")).lower()
+        if not granted_head or head.lower() != granted_head:
+            raise WorkerExecutionRefused(
+                "source_changed", "the granted workspace HEAD is not the reviewed head")
+        # The diff guard alone is not proof: ``assume-unchanged`` and
+        # ``skip-worktree`` make a modified file report clean, and the copy would then
+        # carry bytes that are not in the reviewed commit. Sparse checkouts are refused
+        # for the same reason — a copy missing tracked paths is not the commit either.
+        _reject_index_flags(git)
+        dirty = git.run([
+            "diff", "--quiet", "--no-ext-diff", "--no-textconv",
+            "--ignore-submodules=all", "HEAD", "--",
+        ])
+        if dirty.returncode == 1:
+            raise WorkerExecutionRefused(
+                "source_changed",
+                "the reviewed candidate has tracked or staged modifications; a copy of it "
+                "would not be the reviewed commit")
+        if dirty.returncode != 0:
+            # An unreadable comparison is not a clean tree.
+            raise WorkerExecutionRefused(
+                "git_unsupported", "Git could not verify the candidate is unmodified")
+    return head, branch
+
+
+def _source_paths(git, authority):
+    tracked = _git_tracked(git)
+    extras = [list(_split_relative(item, "extra_source_paths")) for item in authority.extra_source_paths]
+    reserved_tracked = [path for path in tracked if _reserved(path.split("/"))]
+    reserved_extras = [parts for parts in extras if _reserved(parts)]
+    if reserved_tracked or reserved_extras:
+        raise WorkerExecutionRefused(
+            "reserved_source_paths",
+            f"the granted source set contains {len(reserved_tracked) + len(reserved_extras)} reserved path(s); "
+            "verification cannot run against a silently reduced tree",
+        )
+    for path, (mode, _oid) in tracked.items():
+        if mode == "160000":
+            raise WorkerExecutionRefused("submodule_source", "the granted source set contains a submodule gitlink")
+        if mode not in {"100644", "100755", "120000"}:
+            raise WorkerExecutionRefused("unsupported_source_mode", "the granted source set contains an unsupported file mode")
+    accepted: dict[str, str] = {}
+    for path, (mode, _oid) in tracked.items():
+        accepted[path] = "link" if mode == "120000" else "file"
+    for parts in extras:
+        name = "/".join(parts)
+        if name in accepted:
+            continue
+        accepted[name] = "file"
+    return tracked, accepted
+
+
+def _record_source_link(parts, target, name, accepted, link_targets, entries, materialize):
+    parent = "/".join(parts[:-1])
+    joined = posixpath.normpath(posixpath.join(parent, target)) if parent else posixpath.normpath(target)
+    normalized = joined.replace(os.sep, "/")
+    if (
+        os.path.isabs(target) or "\x00" in target
+        or normalized in ("", ".", "..") or normalized.startswith("../")
+    ):
+        raise WorkerExecutionRefused("unsafe_symlink", "the granted source set contains an escaping symlink")
+    if normalized not in accepted:
+        raise WorkerExecutionRefused("unsafe_symlink", "the granted source set contains an unaccepted symlink target")
+    if normalized == name:
+        raise WorkerExecutionRefused("unsafe_symlink", "the granted source set contains a symlink cycle")
+    # The digest binds the exact link text that is copied; normalization
+    # is only for containment and graph validation.
+    digest = "sha256:" + sha256_hex(target.encode("utf-8", "surrogateescape"))
+    link_targets[name] = (target, normalized)
+    entries.append(SourceEntry(name, "link", False, len(target), digest))
+    if materialize is not None:
+        target_path = materialize / name
+        target_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.symlink(target, target_path)
+
+
+def _record_source_file(root, parts, name, entries, materialize, total_bytes):
+    try:
+        fd = root.open_file(parts)
+    except OSError as exc:
+        raise WorkerExecutionRefused("source_unreadable", _bounded(exc))
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or int(opened.st_nlink) != 1:
+            raise WorkerExecutionRefused("hardlinked_source", "the granted source set changed during inspection")
+        digest = hashlib.sha256()
+        written = None
+        if materialize is not None:
+            target_path = materialize / name
+            target_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            written = open(target_path, "xb")
+        try:
+            while True:
+                chunk = os.read(fd, 1024 * 1024)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_INVENTORY_BYTES:
+                    raise WorkerExecutionRefused("source_too_large", "the granted source set exceeds the byte bound")
+                digest.update(chunk)
+                if written is not None:
+                    written.write(chunk)
+        finally:
+            if written is not None:
+                written.close()
+        after = os.fstat(fd)
+        if (after.st_size, after.st_mtime_ns, after.st_ino) != (opened.st_size, opened.st_mtime_ns, opened.st_ino):
+            raise WorkerExecutionRefused("source_changed", "source changed during inspection")
+    finally:
+        os.close(fd)
+    executable = bool(opened.st_mode & 0o111)
+    entries.append(SourceEntry(name, "file", executable, int(opened.st_size), "sha256:" + digest.hexdigest()))
+    if materialize is not None:
+        with contextlib.suppress(OSError):
+            os.chmod(materialize / name, 0o755 if executable else 0o644)
+    return total_bytes
+
+
+def _materialize_blob(materialize, name, data, entry_mode):
+    target_path = materialize / name
+    target_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(target_path, "xb") as written_commit:
+        written_commit.write(data)
+    with contextlib.suppress(OSError):
+        os.chmod(target_path, 0o755 if entry_mode == "100755" else 0o644)
+
+
 def _scan_source(
     authority: ExecutionAuthority,
     *,
@@ -601,74 +727,8 @@ def _scan_source(
     from_commit = from_commit or authority.role == "review"
     git = SyntheticGit(authority.workspace_path, authority.git)
     try:
-        head_result = git.run(["rev-parse", "HEAD"])
-        if head_result.returncode != 0:
-            raise WorkerExecutionRefused("workspace_not_a_repository", "granted workspace has no HEAD commit")
-        try:
-            head = head_result.stdout.decode("ascii").strip()
-        except UnicodeDecodeError:
-            raise WorkerExecutionRefused("git_unsupported", "Git HEAD is malformed")
-        if not _OBJECT_ID_RE.match(head):
-            raise WorkerExecutionRefused("git_unsupported", "Git HEAD is not an object id")
-        symbolic = git.run(["symbolic-ref", "--quiet", "HEAD"])
-        branch = None
-        if symbolic.returncode == 0:
-            try:
-                branch = symbolic.stdout.decode("utf-8", "strict").strip().removeprefix("refs/heads/")
-            except UnicodeDecodeError:
-                raise WorkerExecutionRefused("git_unsupported", "Git branch is malformed")
-        if authority.role == "review":
-            # A review's source is the bound commit: inspection, paging and the recipe
-            # must describe the same bytes, not checkout normalization or staged edits.
-            # Enforce this at inspection and the final scan, not just before copying.
-            if authority.review is None:
-                raise WorkerExecutionRefused(
-                    "source_changed", "no immutable candidate handoff is bound to this claim")
-            granted_head = str(_record_value(authority.review, "head", "")).lower()
-            if not granted_head or head.lower() != granted_head:
-                raise WorkerExecutionRefused(
-                    "source_changed", "the granted workspace HEAD is not the reviewed head")
-            # The diff guard alone is not proof: ``assume-unchanged`` and
-            # ``skip-worktree`` make a modified file report clean, and the copy would then
-            # carry bytes that are not in the reviewed commit. Sparse checkouts are refused
-            # for the same reason — a copy missing tracked paths is not the commit either.
-            _reject_index_flags(git)
-            dirty = git.run([
-                "diff", "--quiet", "--no-ext-diff", "--no-textconv",
-                "--ignore-submodules=all", "HEAD", "--",
-            ])
-            if dirty.returncode == 1:
-                raise WorkerExecutionRefused(
-                    "source_changed",
-                    "the reviewed candidate has tracked or staged modifications; a copy of it "
-                    "would not be the reviewed commit")
-            if dirty.returncode != 0:
-                # An unreadable comparison is not a clean tree.
-                raise WorkerExecutionRefused(
-                    "git_unsupported", "Git could not verify the candidate is unmodified")
-        tracked = _git_tracked(git)
-        extras = [list(_split_relative(item, "extra_source_paths")) for item in authority.extra_source_paths]
-        reserved_tracked = [path for path in tracked if _reserved(path.split("/"))]
-        reserved_extras = [parts for parts in extras if _reserved(parts)]
-        if reserved_tracked or reserved_extras:
-            raise WorkerExecutionRefused(
-                "reserved_source_paths",
-                f"the granted source set contains {len(reserved_tracked) + len(reserved_extras)} reserved path(s); "
-                "verification cannot run against a silently reduced tree",
-            )
-        for path, (mode, _oid) in tracked.items():
-            if mode == "160000":
-                raise WorkerExecutionRefused("submodule_source", "the granted source set contains a submodule gitlink")
-            if mode not in {"100644", "100755", "120000"}:
-                raise WorkerExecutionRefused("unsupported_source_mode", "the granted source set contains an unsupported file mode")
-        accepted: dict[str, str] = {}
-        for path, (mode, _oid) in tracked.items():
-            accepted[path] = "link" if mode == "120000" else "file"
-        for parts in extras:
-            name = "/".join(parts)
-            if name in accepted:
-                continue
-            accepted[name] = "file"
+        head, branch = _source_head(git, authority)
+        tracked, accepted = _source_paths(git, authority)
         entries: list[SourceEntry] = []
         link_targets: dict[str, tuple[str, str]] = {}
         total_bytes = 0
@@ -705,12 +765,7 @@ def _scan_source(
                         target = data.decode("utf-8", "surrogateescape")
                     else:
                         if materialize is not None:
-                            target_path = materialize / name
-                            target_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                            with open(target_path, "xb") as written_commit:
-                                written_commit.write(data)
-                            with contextlib.suppress(OSError):
-                                os.chmod(target_path, 0o755 if entry_mode == "100755" else 0o644)
+                            _materialize_blob(materialize, name, data, entry_mode)
                         entries.append(SourceEntry(
                             name, "file", entry_mode == "100755", len(data),
                             "sha256:" + sha256_hex(data),
@@ -732,66 +787,9 @@ def _scan_source(
                     elif int(info.st_nlink) != 1:
                         raise WorkerExecutionRefused("hardlinked_source", "the granted source set contains a hard-linked file")
                 if target is not None:
-                    parent = "/".join(parts[:-1])
-                    joined = posixpath.normpath(posixpath.join(parent, target)) if parent else posixpath.normpath(target)
-                    normalized = joined.replace(os.sep, "/")
-                    if (
-                        os.path.isabs(target) or "\x00" in target
-                        or normalized in ("", ".", "..") or normalized.startswith("../")
-                    ):
-                        raise WorkerExecutionRefused("unsafe_symlink", "the granted source set contains an escaping symlink")
-                    if normalized not in accepted:
-                        raise WorkerExecutionRefused("unsafe_symlink", "the granted source set contains an unaccepted symlink target")
-                    if normalized == name:
-                        raise WorkerExecutionRefused("unsafe_symlink", "the granted source set contains a symlink cycle")
-                    # The digest binds the exact link text that is copied; normalization
-                    # is only for containment and graph validation.
-                    digest = "sha256:" + sha256_hex(target.encode("utf-8", "surrogateescape"))
-                    link_targets[name] = (target, normalized)
-                    entries.append(SourceEntry(name, "link", False, len(target), digest))
-                    if materialize is not None:
-                        target_path = materialize / name
-                        target_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                        os.symlink(target, target_path)
+                    _record_source_link(parts, target, name, accepted, link_targets, entries, materialize)
                     continue
-                try:
-                    fd = root.open_file(parts)
-                except OSError as exc:
-                    raise WorkerExecutionRefused("source_unreadable", _bounded(exc))
-                try:
-                    opened = os.fstat(fd)
-                    if not stat.S_ISREG(opened.st_mode) or int(opened.st_nlink) != 1:
-                        raise WorkerExecutionRefused("hardlinked_source", "the granted source set changed during inspection")
-                    digest = hashlib.sha256()
-                    written = None
-                    if materialize is not None:
-                        target_path = materialize / name
-                        target_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                        written = open(target_path, "xb")
-                    try:
-                        while True:
-                            chunk = os.read(fd, 1024 * 1024)
-                            if not chunk:
-                                break
-                            total_bytes += len(chunk)
-                            if total_bytes > MAX_INVENTORY_BYTES:
-                                raise WorkerExecutionRefused("source_too_large", "the granted source set exceeds the byte bound")
-                            digest.update(chunk)
-                            if written is not None:
-                                written.write(chunk)
-                    finally:
-                        if written is not None:
-                            written.close()
-                    after = os.fstat(fd)
-                    if (after.st_size, after.st_mtime_ns, after.st_ino) != (opened.st_size, opened.st_mtime_ns, opened.st_ino):
-                        raise WorkerExecutionRefused("source_changed", "source changed during inspection")
-                finally:
-                    os.close(fd)
-                executable = bool(opened.st_mode & 0o111)
-                entries.append(SourceEntry(name, "file", executable, int(opened.st_size), "sha256:" + digest.hexdigest()))
-                if materialize is not None:
-                    with contextlib.suppress(OSError):
-                        os.chmod(materialize / name, 0o755 if executable else 0o644)
+                total_bytes = _record_source_file(root, parts, name, entries, materialize, total_bytes)
         _validate_link_graph(link_targets, accepted)
         digests = sorted(entry.digest_line() for entry in entries)
         source_digest = "sha256:" + sha256_hex(b"".join(digests) + b"HEAD\x00" + head.encode("ascii"))
@@ -881,6 +879,25 @@ def _bounded_int(value: Any, label: str, *, default: int, minimum: int, maximum:
     return value
 
 
+def _normalize_diff_args(args, normalized) -> None:
+    has_pair = "base" in args or "head" in args
+    has_mode = "mode" in args
+    if has_pair == has_mode:
+        _refuse("invalid_arguments", "diff requires either base/head or mode, not both")
+    if has_pair:
+        for key in ("base", "head"):
+            value = args.get(key)
+            if not isinstance(value, str) or not _OBJECT_ID_RE.match(value):
+                _refuse("invalid_arguments", f"{key} must be a full lowercase object id")
+        normalized["base"] = args["base"]
+        normalized["head"] = args["head"]
+    else:
+        mode = args.get("mode")
+        if mode not in ("working", "staged"):
+            _refuse("invalid_arguments", "mode must be working or staged")
+        normalized["mode"] = mode
+
+
 def _validate_inspect_args(args: Any) -> tuple[str, dict[str, Any]]:
     if not isinstance(args, Mapping):
         _refuse("invalid_arguments", "arguments must be a JSON object")
@@ -894,22 +911,7 @@ def _validate_inspect_args(args: Any) -> tuple[str, dict[str, Any]]:
     if operation == "summary":
         return operation, normalized
     if operation == "diff":
-        has_pair = "base" in args or "head" in args
-        has_mode = "mode" in args
-        if has_pair == has_mode:
-            _refuse("invalid_arguments", "diff requires either base/head or mode, not both")
-        if has_pair:
-            for key in ("base", "head"):
-                value = args.get(key)
-                if not isinstance(value, str) or not _OBJECT_ID_RE.match(value):
-                    _refuse("invalid_arguments", f"{key} must be a full lowercase object id")
-            normalized["base"] = args["base"]
-            normalized["head"] = args["head"]
-        else:
-            mode = args.get("mode")
-            if mode not in ("working", "staged"):
-                _refuse("invalid_arguments", "mode must be working or staged")
-            normalized["mode"] = mode
+        _normalize_diff_args(args, normalized)
     if args.get("path") is not None:
         normalized["path"] = "/".join(_split_relative(args["path"]))
     if "start_line" in args:
@@ -959,6 +961,29 @@ def _line_page(data: bytes, start_line: int, line_count: int) -> tuple[list[str]
     return rendered, next_line
 
 
+def _render_file_page(page, wanted_start, total_lines) -> tuple[str, Optional[int]]:
+    rendered: list[str] = []
+    for line in page:
+        try:
+            rendered.append(line.decode("utf-8", "strict"))
+        except UnicodeDecodeError:
+            _refuse("not_utf8", "requested source is not valid UTF-8")
+    consumed = wanted_start + len(rendered)
+    next_line = consumed + 1 if consumed < total_lines else None
+    return "".join(rendered), next_line
+
+
+def _check_page_source(fd, info, binary, digest, entry):
+    if fd is not None:
+        after = os.fstat(fd)
+        if (after.st_size, after.st_mtime_ns, after.st_ino) != (info.st_size, info.st_mtime_ns, info.st_ino):
+            raise WorkerExecutionRefused("source_changed", "requested source changed during inspection")
+    if binary:
+        raise WorkerExecutionRefused("binary_content", "requested source is binary")
+    if "sha256:" + digest.hexdigest() != entry.digest:
+        raise WorkerExecutionRefused("source_changed", "requested source changed during inspection")
+
+
 def _read_file_page(
     root: SafeRoot, parts: list[str], entry: SourceEntry, start_line: int, line_count: int,
     *, blob: Optional[bytes] = None,
@@ -987,7 +1012,11 @@ def _read_file_page(
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or int(info.st_nlink) != 1:
                 _refuse("unsupported_source_type", "requested source is not a single regular file")
-        if (info.st_size if fd is not None else len(blob)) > MAX_INVENTORY_BYTES:
+            size = info.st_size
+        else:
+            assert blob is not None
+            size = len(blob)
+        if size > MAX_INVENTORY_BYTES:
             _refuse("source_too_large", "requested source exceeds the byte bound")
         while True:
             chunk = reader.read(1024 * 1024)
@@ -1025,23 +1054,8 @@ def _read_file_page(
                 _refuse("page_too_large", "the requested page exceeds the byte bound")
             page.append(bytes(pending))
         total_lines = completed_lines + (1 if last_chunk and not last_chunk.endswith(b"\n") else 0)
-        if fd is not None:
-            after = os.fstat(fd)
-            if (after.st_size, after.st_mtime_ns, after.st_ino) != (info.st_size, info.st_mtime_ns, info.st_ino):
-                raise WorkerExecutionRefused("source_changed", "requested source changed during inspection")
-    if binary:
-        raise WorkerExecutionRefused("binary_content", "requested source is binary")
-    if "sha256:" + digest.hexdigest() != entry.digest:
-        raise WorkerExecutionRefused("source_changed", "requested source changed during inspection")
-    rendered: list[str] = []
-    for line in page:
-        try:
-            rendered.append(line.decode("utf-8", "strict"))
-        except UnicodeDecodeError:
-            _refuse("not_utf8", "requested source is not valid UTF-8")
-    consumed = wanted_start + len(rendered)
-    next_line = consumed + 1 if consumed < total_lines else None
-    return "".join(rendered), next_line
+        _check_page_source(fd, info if fd is not None else None, binary, digest, entry)
+    return _render_file_page(page, wanted_start, total_lines)
 
 
 def _diff_preflight(git: SyntheticGit, scope: list[str], path: Optional[str]) -> None:
@@ -1088,6 +1102,18 @@ def _diff_preflight(git: SyntheticGit, scope: list[str], path: Optional[str]) ->
             _refuse("diff_too_large", "the diff preflight exceeds the bounded output")
 
 
+def _drain_diff_tail(fd, sink, drained: int) -> int:
+    with contextlib.suppress(BlockingIOError):
+        chunk = os.read(fd, 1024 * 1024)
+        while chunk:
+            drained += len(chunk)
+            if drained > MAX_GIT_OUTPUT_BYTES:
+                raise WorkerExecutionRefused("diff_too_large", "the diff exceeds the drained output bound")
+            sink.write(chunk)
+            chunk = os.read(fd, 1024 * 1024)
+    return drained
+
+
 def _diff_text(git: SyntheticGit, scope: list[str], path: Optional[str], target: Path) -> int:
     from hermes_cli._subprocess_compat import harden_git_argv
 
@@ -1129,14 +1155,7 @@ def _diff_text(git: SyntheticGit, scope: list[str], path: Optional[str], target:
                 if not ready:
                     if process.poll() is not None:
                         # Drain whatever is buffered, then finish.
-                        with contextlib.suppress(BlockingIOError):
-                            chunk = os.read(fd, 1024 * 1024)
-                            while chunk:
-                                drained += len(chunk)
-                                if drained > MAX_GIT_OUTPUT_BYTES:
-                                    raise WorkerExecutionRefused("diff_too_large", "the diff exceeds the drained output bound")
-                                sink.write(chunk)
-                                chunk = os.read(fd, 1024 * 1024)
+                        drained = _drain_diff_tail(fd, sink, drained)
                         break
                     continue
                 chunk = os.read(fd, 1024 * 1024)
@@ -1210,6 +1229,8 @@ def _inspect_read(args: Mapping[str, Any], authority: ExecutionAuthority) -> dic
     line_count = int(args.get("line_count", PAGE_DEFAULT_LINES))
     blob = None
     if authority.role == "review":
+        if authority.git is None:
+            _refuse("workspace_not_a_repository", "granted workspace is not a Git repository")
         git = SyntheticGit(authority.workspace_path, authority.git)
         try:
             if name in _git_tracked(git):
@@ -1292,7 +1313,7 @@ def _inspect_diff(args: Mapping[str, Any], authority: ExecutionAuthority) -> dic
     if authority.git is None:
         _refuse("workspace_not_a_repository", "granted workspace is not a Git repository")
     snapshot = _scan_source(authority)
-    if mode == "commit" and snapshot.head.lower() != str(_record_value(authority.review, "head", "")).lower():
+    if mode == "commit" and snapshot.head.lower() != scope[1].lower():
         _refuse("source_changed", "the granted workspace HEAD is not the reviewed head")
     _check_expected(args, "expected_source_digest", snapshot.source_digest)
     git = SyntheticGit(authority.workspace_path, authority.git)

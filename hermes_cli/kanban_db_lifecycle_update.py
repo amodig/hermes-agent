@@ -236,7 +236,9 @@ def _ensure_goal_revision(
                 int(_kb._row_get(row, "created_at") or now),
             ),
         )
-        goal_revision_id = int(goal_cur.lastrowid)
+        if goal_cur.lastrowid is None:
+            raise RuntimeError("goal revision was not inserted")
+        goal_revision_id = goal_cur.lastrowid
         goal_row = conn.execute(
             "SELECT * FROM task_goal_revisions WHERE id = ?", (goal_revision_id,)
         ).fetchone()
@@ -245,6 +247,101 @@ def _ensure_goal_revision(
             (goal_revision_id, row["id"]),
         )
     return int(goal_revision_id), goal_row
+
+
+def _reclassify_edges(conn, row, new_lifecycle):
+    conn.execute(
+        "UPDATE tasks SET lifecycle_contract = ? WHERE id = ?",
+        (encode_contract(new_lifecycle, default_on_none=False), row["id"]),
+    )
+    rebound_edges: list[dict[str, Any]] = []
+    for edge in conn.execute(
+        "SELECT parent_id, child_id, requirement FROM task_links "
+        "WHERE parent_id = ? OR child_id = ? ORDER BY parent_id, child_id",
+        (row["id"], row["id"]),
+    ).fetchall():
+        endpoints = conn.execute(
+            "SELECT lifecycle_contract FROM tasks WHERE id IN (?, ?)",
+            (edge["parent_id"], edge["child_id"]),
+        ).fetchall()
+        if any(safe_decode_contract(endpoint["lifecycle_contract"]) is None for endpoint in endpoints):
+            continue
+        requirement = edge["requirement"]
+        if requirement:
+            validate_edge(conn, edge["parent_id"], edge["child_id"], requirement)
+            continue
+        requirement = infer_edge_requirement(conn, edge["parent_id"], edge["child_id"])
+        conn.execute(
+            "UPDATE task_links SET requirement = ? WHERE parent_id = ? AND child_id = ?",
+            (requirement, edge["parent_id"], edge["child_id"]),
+        )
+        other_task_id = (
+            edge["child_id"] if edge["parent_id"] == row["id"] else edge["parent_id"]
+        )
+        conn.execute("UPDATE tasks SET version = version + 1 WHERE id = ?", (other_task_id,))
+        rebound_edges.append(
+            {
+                "parent": edge["parent_id"],
+                "child": edge["child_id"],
+                "old_requirement": None,
+                "requirement": requirement,
+            }
+        )
+    return rebound_edges
+
+
+def _updated_status(conn, row, request, lifecycle_changed, new_lifecycle):
+    new_status = row["status"]
+    if request.transition_text == "continue_existing_pr":
+        # Explicit, audited acknowledgment of already-published PR work. It only
+        # re-queues an unclaimed, not-yet-started card; every other status keeps
+        # its own recovery path (unblock / reopen / reclaim) so this transition
+        # can never bypass a gate.
+        if row["status"] not in {"triage", "todo", "ready"}:
+            raise ValueError(
+                "transition 'continue_existing_pr' requires an unclaimed task in "
+                "status 'triage', 'todo' or 'ready' "
+                f"(current status {row['status']!r})"
+            )
+        new_status = (
+            _kb._lifecycle_ready_status(conn, row["id"])
+            if _parents_satisfied(conn, row["id"]) else "todo"
+        )
+    elif request.transition_text:
+        if row["status"] != "triage":
+            raise ValueError(
+                "transition 'triage_to_ready' requires a task in "
+                f"status 'triage' (current status {row['status']!r})"
+            )
+        new_status = _kb._lifecycle_ready_status(conn, row["id"]) if _parents_satisfied(conn, row["id"]) else "todo"
+    elif lifecycle_changed:
+        if row["status"] in {"blocked", "scheduled", "triage"}:
+            new_status = row["status"]
+        elif new_lifecycle and new_lifecycle.get("kind") != "general":
+            new_status = _kb._lifecycle_ready_status(conn, row["id"]) if _parents_satisfied(conn, row["id"]) else "todo"
+        elif new_lifecycle and new_lifecycle.get("kind") == "general":
+            new_status = (
+                ("done" if row["status"] == "done" else "ready")
+                if _parents_satisfied(conn, row["id"])
+                else "todo"
+            )
+    return new_status
+
+
+def _updated_model(request, new_model, new_provider):
+    model_supplied = request.model is not _kb._UPDATE_UNSET
+    provider_supplied = request.provider is not _kb._UPDATE_UNSET
+    if model_supplied:
+        new_model = None if request.model is None else str(request.model).strip() or None
+        if provider_supplied:
+            new_provider = None if request.provider is None else str(request.provider).strip() or None
+        if new_model is None:
+            new_provider = None
+    elif provider_supplied:
+        new_provider = None if request.provider is None else str(request.provider).strip() or None
+    if new_provider and not new_model:
+        raise ValueError("provider requires a model")
+    return new_model, new_provider
 
 
 def _build_update_plan(
@@ -285,18 +382,7 @@ def _build_update_plan(
             None if request.assignee is None or not str(request.assignee).strip()
             else str(request.assignee)
         )
-    model_supplied = request.model is not _kb._UPDATE_UNSET
-    provider_supplied = request.provider is not _kb._UPDATE_UNSET
-    if model_supplied:
-        new_model = None if request.model is None else str(request.model).strip() or None
-        if provider_supplied:
-            new_provider = None if request.provider is None else str(request.provider).strip() or None
-        if new_model is None:
-            new_provider = None
-    elif provider_supplied:
-        new_provider = None if request.provider is None else str(request.provider).strip() or None
-    if new_provider and not new_model:
-        raise ValueError("provider requires a model")
+    new_model, new_provider = _updated_model(request, new_model, new_provider)
     if request.reasoning_effort is not _kb._UPDATE_UNSET:
         new_reasoning_effort = request.reasoning_effort
     if request.goal_mode is not _kb._UPDATE_UNSET:
@@ -312,80 +398,11 @@ def _build_update_plan(
             "lifecycle_contract is immutable after classification; repair only historical NULL contracts"
         )
     if lifecycle_changed:
-        conn.execute(
-            "UPDATE tasks SET lifecycle_contract = ? WHERE id = ?",
-            (encode_contract(new_lifecycle, default_on_none=False), row["id"]),
-        )
-        rebound_edges: list[dict[str, Any]] = []
-        for edge in conn.execute(
-            "SELECT parent_id, child_id, requirement FROM task_links "
-            "WHERE parent_id = ? OR child_id = ? ORDER BY parent_id, child_id",
-            (row["id"], row["id"]),
-        ).fetchall():
-            endpoints = conn.execute(
-                "SELECT lifecycle_contract FROM tasks WHERE id IN (?, ?)",
-                (edge["parent_id"], edge["child_id"]),
-            ).fetchall()
-            if any(safe_decode_contract(endpoint["lifecycle_contract"]) is None for endpoint in endpoints):
-                continue
-            requirement = edge["requirement"]
-            if requirement:
-                validate_edge(conn, edge["parent_id"], edge["child_id"], requirement)
-                continue
-            requirement = infer_edge_requirement(conn, edge["parent_id"], edge["child_id"])
-            conn.execute(
-                "UPDATE task_links SET requirement = ? WHERE parent_id = ? AND child_id = ?",
-                (requirement, edge["parent_id"], edge["child_id"]),
-            )
-            other_task_id = (
-                edge["child_id"] if edge["parent_id"] == row["id"] else edge["parent_id"]
-            )
-            conn.execute("UPDATE tasks SET version = version + 1 WHERE id = ?", (other_task_id,))
-            rebound_edges.append(
-                {
-                    "parent": edge["parent_id"],
-                    "child": edge["child_id"],
-                    "old_requirement": None,
-                    "requirement": requirement,
-                }
-            )
+        rebound_edges = _reclassify_edges(conn, row, new_lifecycle)
     else:
         rebound_edges = []
 
-    new_status = row["status"]
-    if request.transition_text == "continue_existing_pr":
-        # Explicit, audited acknowledgment of already-published PR work. It only
-        # re-queues an unclaimed, not-yet-started card; every other status keeps
-        # its own recovery path (unblock / reopen / reclaim) so this transition
-        # can never bypass a gate.
-        if row["status"] not in {"triage", "todo", "ready"}:
-            raise ValueError(
-                "transition 'continue_existing_pr' requires an unclaimed task in "
-                "status 'triage', 'todo' or 'ready' "
-                f"(current status {row['status']!r})"
-            )
-        new_status = (
-            _kb._lifecycle_ready_status(conn, row["id"])
-            if _parents_satisfied(conn, row["id"]) else "todo"
-        )
-    elif request.transition_text:
-        if row["status"] != "triage":
-            raise ValueError(
-                "transition 'triage_to_ready' requires a task in "
-                f"status 'triage' (current status {row['status']!r})"
-            )
-        new_status = _kb._lifecycle_ready_status(conn, row["id"]) if _parents_satisfied(conn, row["id"]) else "todo"
-    elif lifecycle_changed:
-        if row["status"] in {"blocked", "scheduled", "triage"}:
-            new_status = row["status"]
-        elif new_lifecycle and new_lifecycle.get("kind") != "general":
-            new_status = _kb._lifecycle_ready_status(conn, row["id"]) if _parents_satisfied(conn, row["id"]) else "todo"
-        elif new_lifecycle and new_lifecycle.get("kind") == "general":
-            new_status = (
-                ("done" if row["status"] == "done" else "ready")
-                if _parents_satisfied(conn, row["id"])
-                else "todo"
-            )
+    new_status = _updated_status(conn, row, request, lifecycle_changed, new_lifecycle)
     lifecycle_reopened = bool(
         lifecycle_changed
         and row["status"] in {"done", "review"}
@@ -565,7 +582,9 @@ def _persist_update(
                 prior_goal_version,
             ),
         )
-        goal_revision_id = int(goal_cur.lastrowid)
+        if goal_cur.lastrowid is None:
+            raise RuntimeError("goal revision was not inserted")
+        goal_revision_id = goal_cur.lastrowid
         changed_fields.append("goal_revision")
     if (
         plan.goal_reopened

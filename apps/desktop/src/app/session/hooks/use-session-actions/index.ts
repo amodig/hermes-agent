@@ -2602,12 +2602,7 @@ export function useSessionActions({
           updateSessionState(branched.session_id, state => ({ ...state, ...runtimeInfo }), routedSessionId)
         }
 
-        // Only take over the main pane when the chat being branched is the one
-        // already open there — branching a background/sidebar session must
-        // not yank the user's current view away from what they're looking at
-        // (the #69750 focus-stealing bug, reintroduced if this fires
-        // unconditionally). resumeSession reuses the runtime warm-cached above
-        // (ensureSessionState/updateSessionState) instead of an extra resume RPC.
+        // Never steal focus from an unrelated chat (#69750). Resume reuses the warm runtime above.
         if (parentStoredId !== null && selectedStoredSessionIdRef.current === parentStoredId) {
           // Resume must capture the committed branch route, not the parent's token.
           flushSync(() => {
@@ -2615,13 +2610,7 @@ export function useSessionActions({
           })
           await resumeSession(routedSessionId, false, ownerRoute)
         } else {
-          // Carry the exact owner onto the tile: its persisted ownerRoute is
-          // what pins the owning backend's socket in the gateway keep-set
-          // (openTileGatewayScopes) for the tile's whole lifetime. Without it
-          // a remote-owned branch child's tile pinned nothing, the pruner
-          // closed the owner socket, the backend reaped the draft runtime,
-          // and the tile looped resume→reclaim until the storm breaker
-          // latched "Couldn't open this session".
+          // Keep the owner's socket alive while its background tile pins the draft runtime.
           openSessionTile(routedSessionId, 'center', undefined, null, {
             ownerRoute,
             workspaceMode: 'sessions'

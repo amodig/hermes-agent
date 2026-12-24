@@ -38,7 +38,7 @@ def _profile(value: Any) -> str:
         from hermes_cli.profiles import normalize_profile_name
 
         return normalize_profile_name(text)
-    except Exception:
+    except (ImportError, ValueError):
         return text.casefold()
 
 
@@ -136,7 +136,9 @@ def safe_decode_contract(value: Any) -> Optional[dict[str, Any]]:
         return None
 
 
-def _row_contract(row: sqlite3.Row) -> Optional[dict[str, Any]]:
+def _row_contract(row: sqlite3.Row | None) -> Optional[dict[str, Any]]:
+    if row is None:
+        return None
     return safe_decode_contract(row["lifecycle_contract"] if "lifecycle_contract" in row.keys() else None)
 
 
@@ -152,6 +154,107 @@ class _ProjectionCache:
     """Read-only snapshot of the requested lifecycle dependency closure."""
 
     _QUERY_BATCH_SIZE = 400
+
+    def _role_parents(self, role_expansion_targets, queried_role_parent_ids, queried_task_ids):
+        role_parent_ids: list[str] = []
+        for task_id in sorted(role_expansion_targets - queried_role_parent_ids):
+            row = self.tasks.get(task_id)
+            if row is None:
+                if task_id in queried_task_ids:
+                    queried_role_parent_ids.add(task_id)
+                continue
+            contract = _row_contract(row)
+            if contract is None:
+                queried_role_parent_ids.add(task_id)
+                continue
+            if contract["kind"] == "code":
+                role_parent_ids.append(task_id)
+                continue
+            if contract["kind"] != "review":
+                queried_role_parent_ids.add(task_id)
+                continue
+            candidate_id = str(contract.get("candidate_task_id") or "")
+            if candidate_id not in queried_task_ids:
+                continue
+            candidate_row = self.tasks.get(candidate_id)
+            candidate_contract = (
+                _row_contract(candidate_row) if candidate_row is not None else None
+            )
+            if (
+                candidate_contract
+                and candidate_contract.get("kind") == "code"
+                and candidate_contract.get("validation_required")
+            ):
+                role_parent_ids.append(task_id)
+            else:
+                queried_role_parent_ids.add(task_id)
+        return role_parent_ids
+
+    def _load_role_children(self, role_parent_ids, pending, state_targets, role_expansion_targets):
+        for start in range(0, len(role_parent_ids), self._QUERY_BATCH_SIZE):
+            role_batch = role_parent_ids[start:start + self._QUERY_BATCH_SIZE]
+            placeholders = ",".join("?" for _ in role_batch)
+            for row in self.conn.execute(
+                "SELECT l.parent_id, l.child_id, l.requirement, "
+                "c.lifecycle_contract AS child_contract "
+                "FROM task_links l JOIN tasks c ON c.id = l.child_id "
+                f"WHERE l.parent_id IN ({placeholders}) ORDER BY c.id",
+                role_batch,
+            ).fetchall():
+                parent_contract = _row_contract(self.tasks[row["parent_id"]])
+                child_contract = safe_decode_contract(row["child_contract"])
+                if self._is_role_child(
+                    row["parent_id"], parent_contract, child_contract,
+                ):
+                    pending.add(row["child_id"])
+                    state_targets.add(row["child_id"])
+                    if (
+                        parent_contract
+                        and parent_contract.get("kind") == "code"
+                        and parent_contract.get("review_mode") == "separate_card"
+                        and parent_contract.get("validation_required")
+                        and child_contract
+                        and child_contract.get("kind") == "review"
+                    ):
+                        role_expansion_targets.add(row["child_id"])
+                    self._store_link(
+                        row["parent_id"],
+                        row["child_id"],
+                        row["requirement"],
+                        parent_status=self.tasks[row["parent_id"]]["status"],
+                        parent_contract=self.tasks[row["parent_id"]]["lifecycle_contract"],
+                        child_contract=row["child_contract"],
+                    )
+
+    def _load_history(self, state_targets):
+        history_ids: set[str] = set()
+        for task_id in state_targets:
+            row = self.tasks.get(task_id)
+            contract = _row_contract(row) if row is not None else None
+            if not contract:
+                continue
+            if contract["kind"] in {"code", "review", "validation"}:
+                history_ids.add(task_id)
+            candidate_id = contract.get("candidate_task_id")
+            if candidate_id and candidate_id in self.tasks:
+                history_ids.add(str(candidate_id))
+        history_ids_list = sorted(history_ids)
+        for start in range(0, len(history_ids_list), self._QUERY_BATCH_SIZE):
+            batch = history_ids_list[start:start + self._QUERY_BATCH_SIZE]
+            placeholders = ",".join("?" for _ in batch)
+            for row in self.conn.execute(
+                f"SELECT id, task_id, metadata, outcome FROM task_runs "
+                f"WHERE task_id IN ({placeholders}) ORDER BY id DESC",
+                batch,
+            ).fetchall():
+                self.runs_by_id[int(row["id"])] = row
+                self.runs_by_task.setdefault(row["task_id"], []).append(row)
+            for row in self.conn.execute(
+                f"SELECT id, task_id, kind, payload FROM task_events "
+                f"WHERE task_id IN ({placeholders}) AND kind != 'heartbeat' ORDER BY task_id DESC, id DESC",
+                batch,
+            ).fetchall():
+                self.events_by_task.setdefault(row["task_id"], []).append(row)
 
     def __init__(self, conn: sqlite3.Connection, task_ids: list[str]) -> None:
         self.conn = conn
@@ -220,75 +323,11 @@ class _ProjectionCache:
                 if contract["kind"] == "code":
                     role_expansion_targets.add(task_id)
 
-            role_parent_ids: list[str] = []
-            for task_id in sorted(role_expansion_targets - queried_role_parent_ids):
-                row = self.tasks.get(task_id)
-                if row is None:
-                    if task_id in queried_task_ids:
-                        queried_role_parent_ids.add(task_id)
-                    continue
-                contract = _row_contract(row)
-                if contract is None:
-                    queried_role_parent_ids.add(task_id)
-                    continue
-                if contract["kind"] == "code":
-                    role_parent_ids.append(task_id)
-                    continue
-                if contract["kind"] != "review":
-                    queried_role_parent_ids.add(task_id)
-                    continue
-                candidate_id = str(contract.get("candidate_task_id") or "")
-                if candidate_id not in queried_task_ids:
-                    continue
-                candidate_row = self.tasks.get(candidate_id)
-                candidate_contract = (
-                    _row_contract(candidate_row) if candidate_row is not None else None
-                )
-                if (
-                    candidate_contract
-                    and candidate_contract.get("kind") == "code"
-                    and candidate_contract.get("validation_required")
-                ):
-                    role_parent_ids.append(task_id)
-                else:
-                    queried_role_parent_ids.add(task_id)
+            role_parent_ids = self._role_parents(role_expansion_targets, queried_role_parent_ids, queried_task_ids)
 
             if role_parent_ids:
                 queried_role_parent_ids.update(role_parent_ids)
-                for start in range(0, len(role_parent_ids), self._QUERY_BATCH_SIZE):
-                    role_batch = role_parent_ids[start:start + self._QUERY_BATCH_SIZE]
-                    placeholders = ",".join("?" for _ in role_batch)
-                    for row in conn.execute(
-                        "SELECT l.parent_id, l.child_id, l.requirement, "
-                        "c.lifecycle_contract AS child_contract "
-                        "FROM task_links l JOIN tasks c ON c.id = l.child_id "
-                        f"WHERE l.parent_id IN ({placeholders}) ORDER BY c.id",
-                        role_batch,
-                    ).fetchall():
-                        parent_contract = _row_contract(self.tasks[row["parent_id"]])
-                        child_contract = safe_decode_contract(row["child_contract"])
-                        if self._is_role_child(
-                            row["parent_id"], parent_contract, child_contract,
-                        ):
-                            pending.add(row["child_id"])
-                            state_targets.add(row["child_id"])
-                            if (
-                                parent_contract
-                                and parent_contract.get("kind") == "code"
-                                and parent_contract.get("review_mode") == "separate_card"
-                                and parent_contract.get("validation_required")
-                                and child_contract
-                                and child_contract.get("kind") == "review"
-                            ):
-                                role_expansion_targets.add(row["child_id"])
-                            self._store_link(
-                                row["parent_id"],
-                                row["child_id"],
-                                row["requirement"],
-                                parent_status=self.tasks[row["parent_id"]]["status"],
-                                parent_contract=self.tasks[row["parent_id"]]["lifecycle_contract"],
-                                child_contract=row["child_contract"],
-                            )
+                self._load_role_children(role_parent_ids, pending, state_targets, role_expansion_targets)
 
             if not task_batch and not parent_batch and not role_parent_ids:
                 break
@@ -299,34 +338,7 @@ class _ProjectionCache:
         self.runs_by_id: dict[int, sqlite3.Row] = {}
         self.runs_by_task: dict[str, list[sqlite3.Row]] = {}
         self.events_by_task: dict[str, list[sqlite3.Row]] = {}
-        history_ids: set[str] = set()
-        for task_id in state_targets:
-            row = self.tasks.get(task_id)
-            contract = _row_contract(row) if row is not None else None
-            if not contract:
-                continue
-            if contract["kind"] in {"code", "review", "validation"}:
-                history_ids.add(task_id)
-            candidate_id = contract.get("candidate_task_id")
-            if candidate_id and candidate_id in self.tasks:
-                history_ids.add(str(candidate_id))
-        history_ids_list = sorted(history_ids)
-        for start in range(0, len(history_ids_list), self._QUERY_BATCH_SIZE):
-            batch = history_ids_list[start:start + self._QUERY_BATCH_SIZE]
-            placeholders = ",".join("?" for _ in batch)
-            for row in conn.execute(
-                f"SELECT id, task_id, metadata, outcome FROM task_runs "
-                f"WHERE task_id IN ({placeholders}) ORDER BY id DESC",
-                batch,
-            ).fetchall():
-                self.runs_by_id[int(row["id"])] = row
-                self.runs_by_task.setdefault(row["task_id"], []).append(row)
-            for row in conn.execute(
-                f"SELECT id, task_id, kind, payload FROM task_events "
-                f"WHERE task_id IN ({placeholders}) AND kind != 'heartbeat' ORDER BY task_id DESC, id DESC",
-                batch,
-            ).fetchall():
-                self.events_by_task.setdefault(row["task_id"], []).append(row)
+        self._load_history(state_targets)
         self.lifecycle: dict[str, dict[str, Any]] = {}
         self.dependencies: dict[str, dict[str, Any]] = {}
 
@@ -347,7 +359,7 @@ class _ProjectionCache:
                 and candidate_id == parent_id
             ) or (
                 parent_contract.get("review_mode") == "same_card"
-                and parent_contract.get("validation_required")
+                and bool(parent_contract.get("validation_required"))
                 and child_kind == "validation"
                 and candidate_id == parent_id
             )
@@ -677,7 +689,7 @@ def _latest_head(
     )
     for row in run_rows:
         metadata = _json_column(row["metadata"])
-        lifecycle = metadata.get("lifecycle") if isinstance(metadata.get("lifecycle"), dict) else {}
+        lifecycle = metadata["lifecycle"] if isinstance(metadata.get("lifecycle"), dict) else {}
         head = lifecycle.get("head_sha") or metadata.get("head_sha")
         if isinstance(head, str) and head.strip():
             return head.strip()
@@ -694,7 +706,7 @@ def _latest_head(
         if snapshot is not None and row["kind"] not in {"completed", "review_requested"}:
             continue
         payload = _json_column(row["payload"])
-        lifecycle = payload.get("lifecycle") if isinstance(payload.get("lifecycle"), dict) else {}
+        lifecycle = payload["lifecycle"] if isinstance(payload.get("lifecycle"), dict) else {}
         head = lifecycle.get("head_sha") or payload.get("head_sha")
         if isinstance(head, str) and head.strip():
             return head.strip()
@@ -927,6 +939,51 @@ def _superseded_without_candidate(
     )
 
 
+def _role_state(conn, task_id, row, state, candidate_id, kind, cache):
+    candidate_id = str(candidate_id)
+    state["candidate_task_id"] = candidate_id
+    snapshot = _candidate_snapshot(conn, candidate_id, cache=cache)
+    state["candidate_run_id"] = snapshot["run_id"]
+    state["execution_outcome"] = _execution_outcome(
+        conn, candidate_id, snapshot["run_id"], cache=cache,
+    )
+    state["head_sha"] = snapshot["head_sha"]
+    state["goal_revision_ids"] = {candidate_id: snapshot["goal_revision_id"]}
+
+    phase = "review" if kind == "review" else "validation"
+    verdict, lifecycle, error = _verdict_for(conn, task_id, phase, cache=cache)
+    if kind == "review":
+        state["review_verdict"] = verdict
+    else:
+        state["validation_verdict"] = verdict
+    if error and error != "verdict_missing":
+        state["diagnostics"].append(error)
+    freshness_reason: Optional[str] = None
+    if verdict in VALID_VERDICTS and lifecycle:
+        fresh, freshness_reason = _freshness(
+            conn, lifecycle, candidate_id,
+            evidence_task_id=task_id, cache=cache,
+        )
+        if not fresh and freshness_reason:
+            state["diagnostics"].append(freshness_reason)
+    if freshness_reason:
+        state["acceptance"] = "stale"
+    elif verdict in {"REQUEST_CHANGES", "FAIL"} and row["status"] == "done":
+        state["acceptance"] = "rejected"
+    elif verdict in {"APPROVE", "PASS"} and row["status"] == "done":
+        state["acceptance"] = "accepted"
+    else:
+        state["acceptance"] = "pending"
+    if (
+        row["status"] != "archived"
+        and snapshot["run_id"] is None
+        and set(state["diagnostics"]) <= {"candidate_missing"}
+        and _superseded_without_candidate(conn, candidate_id, cache=cache)
+    ):
+        state["acceptance"] = "pending"
+    return state
+
+
 def _get_lifecycle_state(
     conn: sqlite3.Connection,
     task_id: str,
@@ -954,48 +1011,7 @@ def _get_lifecycle_state(
         return state
     candidate_id = contract.get("candidate_task_id")
     if kind in {"review", "validation"}:
-        candidate_id = str(candidate_id)
-        state["candidate_task_id"] = candidate_id
-        snapshot = _candidate_snapshot(conn, candidate_id, cache=cache)
-        state["candidate_run_id"] = snapshot["run_id"]
-        state["execution_outcome"] = _execution_outcome(
-            conn, candidate_id, snapshot["run_id"], cache=cache,
-        )
-        state["head_sha"] = snapshot["head_sha"]
-        state["goal_revision_ids"] = {candidate_id: snapshot["goal_revision_id"]}
-
-        phase = "review" if kind == "review" else "validation"
-        verdict, lifecycle, error = _verdict_for(conn, task_id, phase, cache=cache)
-        if kind == "review":
-            state["review_verdict"] = verdict
-        else:
-            state["validation_verdict"] = verdict
-        if error and error != "verdict_missing":
-            state["diagnostics"].append(error)
-        freshness_reason: Optional[str] = None
-        if verdict in VALID_VERDICTS and lifecycle:
-            fresh, freshness_reason = _freshness(
-                conn, lifecycle, candidate_id,
-                evidence_task_id=task_id, cache=cache,
-            )
-            if not fresh and freshness_reason:
-                state["diagnostics"].append(freshness_reason)
-        if freshness_reason:
-            state["acceptance"] = "stale"
-        elif verdict in {"REQUEST_CHANGES", "FAIL"} and row["status"] == "done":
-            state["acceptance"] = "rejected"
-        elif verdict in {"APPROVE", "PASS"} and row["status"] == "done":
-            state["acceptance"] = "accepted"
-        else:
-            state["acceptance"] = "pending"
-        if (
-            row["status"] != "archived"
-            and snapshot["run_id"] is None
-            and set(state["diagnostics"]) <= {"candidate_missing"}
-            and _superseded_without_candidate(conn, candidate_id, cache=cache)
-        ):
-            state["acceptance"] = "pending"
-        return state
+        return _role_state(conn, task_id, row, state, candidate_id, kind, cache)
 
     # Code card: implementation evidence belongs to this task; review and
     # validation evidence may be same-card or typed child cards.
@@ -1148,6 +1164,142 @@ def get_goal_acceptance(conn: sqlite3.Connection, root_id: str) -> dict[str, Any
     }
 
 
+def _check_candidate_edge(conn, task_id, task_contract, cache, snapshot, blockers):
+    candidate_id = str(task_contract.get("candidate_task_id") or "")
+    candidate = _task_row(conn, candidate_id, cache)
+    candidate_contract = _row_contract(candidate)
+    same_card_validation = (
+        task_contract.get("kind") == "validation"
+        and candidate_contract is not None
+        and candidate_contract.get("kind") == "code"
+        and candidate_contract.get("review_mode") == "same_card"
+    )
+    requires_candidate_edge = (
+        task_contract.get("kind") == "review" or same_card_validation
+    )
+    candidate_edge = (
+        snapshot.links_by_pair.get((candidate_id, task_id))
+        if snapshot is not None
+        else conn.execute(
+            "SELECT requirement FROM task_links WHERE parent_id = ? AND child_id = ?",
+            (candidate_id, task_id),
+        ).fetchone()
+    )
+    review_edge = None
+    if task_contract.get("kind") == "validation" and not requires_candidate_edge:
+        review_rows = (
+            snapshot.review_rows(task_id)
+            if snapshot is not None
+            else conn.execute(
+                """
+                SELECT l.requirement, p.lifecycle_contract
+                FROM task_links l
+                JOIN tasks p ON p.id = l.parent_id
+                WHERE l.child_id = ?
+                ORDER BY p.id
+                """,
+                (task_id,),
+            ).fetchall()
+        )
+        for row in review_rows:
+            parent_contract = safe_decode_contract(row["lifecycle_contract"])
+            if (
+                parent_contract
+                and parent_contract.get("kind") == "review"
+                and parent_contract.get("candidate_task_id") == candidate_id
+            ):
+                review_edge = row
+                break
+    if candidate_id and (
+        (requires_candidate_edge and candidate_edge is None)
+        or (not requires_candidate_edge and review_edge is None)
+    ):
+        dependency = "candidate task" if requires_candidate_edge else "its review card"
+        blockers.append({
+            "parent_id": candidate_id,
+            "requirement": None,
+            "code": "candidate_edge_missing",
+            "message": f"role card must depend directly on {dependency}",
+        })
+
+
+def _check_verdict_edge(conn, row, parent_contract, base, cache, blockers):
+    parent_id, requirement = base["parent_id"], base["requirement"]
+    if requirement == "review_approved":
+        # A stale prior validation must not block the fresh review that
+        # releases its replacement. Gate this phase, not aggregate acceptance.
+        verdict, lifecycle, _ = _verdict_for(conn, parent_id, "review", cache=cache)
+        if verdict is None:
+            blockers.append({
+                **base,
+                "code": "verdict_missing",
+                "message": "review approval is missing",
+            })
+        elif verdict == "REQUEST_CHANGES":
+            blockers.append({
+                **base,
+                "code": "verdict_conflict",
+                "message": "review requested changes",
+            })
+        elif verdict != "APPROVE":
+            blockers.append({
+                **base,
+                "code": "verdict_malformed",
+                "message": "review verdict is invalid",
+            })
+        elif not _freshness(
+            conn,
+            lifecycle,
+            parent_contract.get("candidate_task_id") or parent_id,
+            evidence_task_id=parent_id,
+            cache=cache,
+        )[0]:
+            blockers.append({
+                **base,
+                "code": "candidate_head_mismatch",
+                "message": "review evidence is stale",
+            })
+        elif row["parent_status"] != "done":
+            blockers.append({
+                **base,
+                "code": "verdict_missing",
+                "message": "approved review card is not complete",
+            })
+    elif requirement == "validation_passed":
+        projection = get_lifecycle_state(conn, parent_id, _cache=cache)
+        verdict = projection.get("validation_verdict")
+        if verdict is None:
+            blockers.append({
+                **base,
+                "code": "verdict_missing",
+                "message": "validation pass is missing",
+            })
+        elif verdict == "FAIL":
+            blockers.append({
+                **base,
+                "code": "verdict_conflict",
+                "message": "validation failed",
+            })
+        elif verdict != "PASS":
+            blockers.append({
+                **base,
+                "code": "verdict_malformed",
+                "message": "validation verdict is invalid",
+            })
+        elif projection.get("acceptance") == "stale":
+            blockers.append({
+                **base,
+                "code": "candidate_head_mismatch",
+                "message": "validation evidence is stale",
+            })
+        elif row["parent_status"] != "done":
+            blockers.append({
+                **base,
+                "code": "verdict_missing",
+                "message": "validation card is not complete",
+            })
+
+
 def _evaluate_dependencies(
     conn: sqlite3.Connection,
     task_id: str,
@@ -1179,67 +1331,13 @@ def _evaluate_dependencies(
             }],
         }
     blockers: list[dict[str, Any]] = []
+    snapshot = _projection_cache_for(conn, cache)
     if task_contract and task_contract.get("kind") in {"review", "validation"}:
-        candidate_id = str(task_contract.get("candidate_task_id") or "")
-        candidate = _task_row(conn, candidate_id, cache)
-        candidate_contract = _row_contract(candidate)
-        same_card_validation = (
-            task_contract.get("kind") == "validation"
-            and candidate_contract is not None
-            and candidate_contract.get("kind") == "code"
-            and candidate_contract.get("review_mode") == "same_card"
-        )
-        requires_candidate_edge = (
-            task_contract.get("kind") == "review" or same_card_validation
-        )
-        candidate_edge = (
-            _projection_cache_for(conn, cache).links_by_pair.get((candidate_id, task_id))
-            if _projection_cache_for(conn, cache) is not None
-            else conn.execute(
-                "SELECT requirement FROM task_links WHERE parent_id = ? AND child_id = ?",
-                (candidate_id, task_id),
-            ).fetchone()
-        )
-        review_edge = None
-        if task_contract.get("kind") == "validation" and not requires_candidate_edge:
-            review_rows = (
-                _projection_cache_for(conn, cache).review_rows(task_id)
-                if _projection_cache_for(conn, cache) is not None
-                else conn.execute(
-                    """
-                    SELECT l.requirement, p.lifecycle_contract
-                    FROM task_links l
-                    JOIN tasks p ON p.id = l.parent_id
-                    WHERE l.child_id = ?
-                    ORDER BY p.id
-                    """,
-                    (task_id,),
-                ).fetchall()
-            )
-            for row in review_rows:
-                parent_contract = safe_decode_contract(row["lifecycle_contract"])
-                if (
-                    parent_contract
-                    and parent_contract.get("kind") == "review"
-                    and parent_contract.get("candidate_task_id") == candidate_id
-                ):
-                    review_edge = row
-                    break
-        if candidate_id and (
-            (requires_candidate_edge and candidate_edge is None)
-            or (not requires_candidate_edge and review_edge is None)
-        ):
-            dependency = "candidate task" if requires_candidate_edge else "its review card"
-            blockers.append({
-                "parent_id": candidate_id,
-                "requirement": None,
-                "code": "candidate_edge_missing",
-                "message": f"role card must depend directly on {dependency}",
-            })
+        _check_candidate_edge(conn, task_id, task_contract, cache, snapshot, blockers)
 
     rows = (
-        _projection_cache_for(conn, cache).parent_rows(task_id)
-        if _projection_cache_for(conn, cache) is not None
+        snapshot.parent_rows(task_id)
+        if snapshot is not None
         else conn.execute(
             "SELECT p.id AS parent_id, p.status AS parent_status, p.lifecycle_contract, "
             "       l.requirement FROM task_links l JOIN tasks p ON p.id = l.parent_id "
@@ -1291,79 +1389,7 @@ def _evaluate_dependencies(
                 "message": "parent lifecycle contract is unclassified",
             })
             continue
-        if requirement == "review_approved":
-            # A stale prior validation must not block the fresh review that
-            # releases its replacement. Gate this phase, not aggregate acceptance.
-            verdict, lifecycle, _ = _verdict_for(conn, parent_id, "review", cache=cache)
-            if verdict is None:
-                blockers.append({
-                    **base,
-                    "code": "verdict_missing",
-                    "message": "review approval is missing",
-                })
-            elif verdict == "REQUEST_CHANGES":
-                blockers.append({
-                    **base,
-                    "code": "verdict_conflict",
-                    "message": "review requested changes",
-                })
-            elif verdict != "APPROVE":
-                blockers.append({
-                    **base,
-                    "code": "verdict_malformed",
-                    "message": "review verdict is invalid",
-                })
-            elif not _freshness(
-                conn,
-                lifecycle,
-                parent_contract.get("candidate_task_id") or parent_id,
-                evidence_task_id=parent_id,
-                cache=cache,
-            )[0]:
-                blockers.append({
-                    **base,
-                    "code": "candidate_head_mismatch",
-                    "message": "review evidence is stale",
-                })
-            elif row["parent_status"] != "done":
-                blockers.append({
-                    **base,
-                    "code": "verdict_missing",
-                    "message": "approved review card is not complete",
-                })
-        elif requirement == "validation_passed":
-            projection = get_lifecycle_state(conn, parent_id, _cache=cache)
-            verdict = projection.get("validation_verdict")
-            if verdict is None:
-                blockers.append({
-                    **base,
-                    "code": "verdict_missing",
-                    "message": "validation pass is missing",
-                })
-            elif verdict == "FAIL":
-                blockers.append({
-                    **base,
-                    "code": "verdict_conflict",
-                    "message": "validation failed",
-                })
-            elif verdict != "PASS":
-                blockers.append({
-                    **base,
-                    "code": "verdict_malformed",
-                    "message": "validation verdict is invalid",
-                })
-            elif projection.get("acceptance") == "stale":
-                blockers.append({
-                    **base,
-                    "code": "candidate_head_mismatch",
-                    "message": "validation evidence is stale",
-                })
-            elif row["parent_status"] != "done":
-                blockers.append({
-                    **base,
-                    "code": "verdict_missing",
-                    "message": "validation card is not complete",
-                })
+        _check_verdict_edge(conn, row, parent_contract, base, cache, blockers)
     return {"satisfied": not blockers, "blockers": blockers}
 
 

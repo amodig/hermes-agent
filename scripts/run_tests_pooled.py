@@ -34,6 +34,8 @@ from typing import Any, Callable
 # Strictly ratcheted quarantine: tests that send process-group signals, spawn
 # interactive TTY loops, or intentionally wedge the interpreter in a pooled run.
 ISOLATED_FILES: frozenset[str] = frozenset({
+    # Multi-MB image retries repeatedly exhausted the shared timeout, killing unrelated tests.
+    "tests/agent/test_413_image_shrink_recovery.py",
     "tests/agent/test_review_engine.py",
     "tests/agent/test_shell_hooks_tree_kill.py",
     "tests/gateway/test_restart_drain.py",

@@ -95,6 +95,7 @@ def dispatcher_boards(tmp_path, monkeypatch):
 @pytest.mark.parametrize("pinned", [False, True])
 @pytest.mark.parametrize("operation", ["dispatch", "probe", "decompose"])
 def test_dispatcher_visits_each_resolved_board_once(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     dispatcher_boards, monkeypatch, pinned, operation,
 ):
@@ -180,6 +181,7 @@ def test_auto_decompose_does_not_redirect_concurrent_board_writes(dispatcher_boa
 
 
 @pytest.mark.parametrize("stop_at", ["grant_boundary", "after_grant"])
+# health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
 def test_dispatcher_stops_before_later_boards(fake_executor_dispatch, dispatcher_boards, monkeypatch, stop_at):
     dispatcher, ready, _ = dispatcher_boards
     identity = prospective_identity()

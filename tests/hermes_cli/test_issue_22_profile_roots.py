@@ -251,6 +251,7 @@ def test_managed_venv_dependency_root_survives_profile_filter(
 
 
 def test_declared_profile_resource_root_is_sealed_and_usable(
+    # health: allow F811 -- pytest injects installation by imported fixture name
     installation, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source, _dependencies, plugins, _external, _native_probe, prepare = installation
@@ -283,6 +284,7 @@ def test_declared_profile_resource_root_is_sealed_and_usable(
 
 
 def test_profile_and_project_plugins_and_dependencies_are_sealed(
+    # health: allow F811 -- pytest injects installation by imported fixture name
     installation, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source, dependencies, plugins, _external, _native_probe, prepare = installation

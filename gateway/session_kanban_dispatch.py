@@ -6,9 +6,14 @@ import os
 from pathlib import Path
 import stat
 import uuid
+from typing import TYPE_CHECKING
 
 from gateway.session_kanban import attempt_request_id
 from persistence.core.errors import AuthorityRefusal
+
+if TYPE_CHECKING:
+    from gateway.session_policy import LocalSessionPolicy
+    from hermes_cli.worker_execution_common import ExecutionIntent
 
 
 # A killable board handle, not an agent. EOF (owner death), silence or an invalid
@@ -68,6 +73,8 @@ class EmbeddedHandoff:
                         str(admission_answer_budget()), str(OWNER_WAIT_S), dispatch.KANBAN_WORKER_EXIT_TRAILER],
                         # detached-spawn: ok — the submitter starts no child, exits on owner pipe EOF or timeout, and is reaped by the dispatcher
                         env={}, cwd='/', stdin=subprocess.PIPE, stdout=log, stderr=log, start_new_session=True)
+                    if child.stdin is None:
+                        raise AuthorityRefusal('kanban_submitter_unavailable')
                     os.set_blocking(child.stdin.fileno(), False)  # never stall the owner loop on a stopped submitter
                 dispatch._set_worker_pid(conn, task.id, child.pid, run_id=claimed.current_run_id,
                                          claim_lock=claimed.claim_lock, board=board)
@@ -90,7 +97,8 @@ class EmbeddedHandoff:
             return claimed
         except BaseException:
             if child is not None:
-                child.stdin.close()
+                if child.stdin is not None:
+                    child.stdin.close()
                 child.kill()
                 child.wait(timeout=5)
             raise
@@ -148,9 +156,9 @@ class EmbeddedHandoff:
 @dataclass(frozen=True, eq=False, repr=False)
 class DispatchAttempt:
     authority: object
-    policy: object
+    policy: 'LocalSessionPolicy'
     secrets: dict
-    execution_intent: object
+    execution_intent: 'ExecutionIntent | None'
     execution_refusal: str | None
     board_identity: tuple
     workspace_identity: tuple
@@ -163,6 +171,8 @@ class DispatchAttempt:
         import time
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import _dispatch_admission_lock, connect
+        if self.policy.kanban_json is None:
+            raise AuthorityRefusal('invalid_kanban_board')
         context = json.loads(self.policy.kanban_json)
         deadline = time.monotonic() + 10
         with kb.pin_first_board_resolution():
@@ -201,7 +211,7 @@ class DispatchAttempt:
             (intent.workspace['device'], intent.workspace['inode']) != self.workspace_identity
             or capture_git_identity(context['workspace']) != intent.git
             or _review_context(conn, context['task_id']) != (intent.role, intent.review)
-            or (intent.review is not None and _workspace_head_from_identity(intent.git) != intent.review['head'])
+            or (intent.review is not None and (intent.git is None or _workspace_head_from_identity(intent.git) != intent.review['head']))
         ):
             raise AuthorityRefusal('stale_kanban_claim')
 
@@ -376,8 +386,8 @@ def launch_dispatch_executor(attempt, conn, *, admission_id=None):
     except BaseException:
         cleanup_runtime_generation(generation.root, force=True)
         raise
-    process._kanban_dispatch = (attempt, generation)
-    process._kanban_nonce = nonce
+    process._kanban_dispatch = (attempt, generation)  # ty: ignore[missing-attribute]  # owner metadata on this Popen only
+    process._kanban_nonce = nonce  # ty: ignore[missing-attribute]  # retained only on the executor handle
     return process
 
 

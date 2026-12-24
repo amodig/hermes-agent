@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- claim fencing, host admission and cancellation share the existing dispatcher transaction and test hooks
 """Dispatcher: crash/stale/orphan detection, failure accounting and the respawn circuit breaker, memory-aware concurrency caps, the one-shot ``dispatch_once`` pass, embedded worker handoff, worker-log rotation and the long-lived ``run_daemon`` loop.
 
 Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
@@ -1234,8 +1235,8 @@ def detect_crashed_workers(
     # Side-channel attributes keep the public ``list[str]`` return stable;
     # ``dispatch_once`` reads them to populate ``DispatchResult``. Rate-limited
     # requeues did NOT count a failure and are NOT crashes.
-    detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
-    detect_crashed_workers._last_rate_limited = sweep.rate_limited  # type: ignore[attr-defined]
+    detect_crashed_workers._last_auto_blocked = auto_blocked  # ty: ignore[missing-attribute]  # per-sweep side channel for dispatch_once
+    detect_crashed_workers._last_rate_limited = sweep.rate_limited  # ty: ignore[missing-attribute]  # per-sweep side channel for dispatch_once
     # Fired only now, after the reclaim txn AND breaker accounting have
     # committed, so subscribers always observe fully durable board state.
     if sweep.exited_hook_payloads and _kb._kanban_observer_consumed("on_kanban_worker_exited"):
@@ -1283,7 +1284,7 @@ def _instantiation_changed(recorded: str, current: str) -> bool:
     """
     try:
         from gateway.drain_control import instantiation_changed
-    except Exception:
+    except ImportError:
         return False
     return bool(instantiation_changed(recorded, current))
 
@@ -1303,7 +1304,7 @@ def _user_manager_stopping() -> bool:
             ["is-system-running"], timeout=5, capture_output=True, text=True,
             encoding="utf-8", errors="replace", check=False,
         )
-    except Exception:
+    except (ImportError, OSError, RuntimeError, subprocess.SubprocessError):
         return False
     return (result.stdout or "").strip().lower() == "stopping"
 
@@ -1626,11 +1627,8 @@ def _set_worker_pid(
             except (TypeError, json.JSONDecodeError):
                 metadata = {}
         if runtime_identity is not None:
-            identity = (
-                runtime_identity.as_dict()
-                if hasattr(runtime_identity, "as_dict")
-                else dict(runtime_identity)
-            )
+            as_dict = getattr(runtime_identity, "as_dict", None)
+            identity = as_dict() if callable(as_dict) else dict(runtime_identity)
             metadata["runtime_identity"] = identity
             event["runtime_identity"] = identity
         if preparation_id:
@@ -2282,7 +2280,7 @@ def _dispatch_profile_allowlist(normalize_profile_name) -> Optional[frozenset]:
         return frozenset()
     if "dispatch_profiles" not in (kanban or {}):
         return None
-    raw = kanban["dispatch_profiles"]
+    raw = (kanban or {})["dispatch_profiles"]
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         _kb._log.warning(
             "kanban: kanban.dispatch_profiles is present but empty — this home "
@@ -2547,7 +2545,7 @@ def dispatch_once(
     reconcile_orphans: bool = True,
     should_stop: Optional[Callable[[], bool]] = None,
     grant_guard: Optional[Callable[[], Any]] = None,
-    _embedded=None,
+    _embedded: Any = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under shared-root admission and board locks.
 
@@ -2584,7 +2582,7 @@ def dispatch_once(
                     max_in_progress = resolve_max_in_progress(_positive_int((cfg or {}).get("max_in_progress"), None))
                 if max_in_progress_per_profile is _CONFIGURED_LIMIT:
                     max_in_progress_per_profile = _positive_int((cfg or {}).get("max_in_progress_per_profile"), None)
-            except Exception as exc:
+            except Exception as exc:  # health: allow BLE001 -- unreadable capacity must defer the entire tick
                 _kb._log.warning("kanban dispatch: profile capacity config unavailable; deferring tick: %s", exc)
                 return DispatchResult()
         return _dispatch_once_locked(
@@ -2712,7 +2710,7 @@ def _launch_failure_phase(exc: BaseException) -> str:
     """
     try:
         from hermes_cli.kanban_runtime import RuntimeIdentityError
-    except Exception:
+    except ImportError:
         return "launch"
     return "runtime_identity" if isinstance(exc, RuntimeIdentityError) else "launch"
 
@@ -2772,7 +2770,7 @@ def _record_granted_spawn(
     def _step(label: str, action) -> None:
         try:
             action()
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- post-grant bookkeeping cannot revoke ownership from a running worker
             _kb._log.warning(
                 "kanban dispatcher: post-grant %s failed for %s; "
                 "worker %s keeps its run: %s",
@@ -2822,33 +2820,7 @@ def _grant_boundary(grant_guard) -> Any:
     return grant_guard()
 
 
-def _dispatch_lane_task(
-    conn: sqlite3.Connection,
-    row: sqlite3.Row,
-    assignee: str,
-    result: DispatchResult,
-    *,
-    lane: str,
-    dry_run: bool,
-    ttl_seconds: Optional[int],
-    board: Optional[str],
-    failure_limit: int,
-    spawn_fn,
-    per_profile_cap: Optional[int],
-    per_profile_running: dict[str, int],
-    should_stop=None,
-    grant_guard=None,
-    _embedded=None,
-) -> bool:
-    """Guard, verify, claim, resolve, and spawn one ready/review row.
-
-    ``should_stop`` is polled before the workspace/preparation work, after it
-    (before the claim), and immediately before the grant. A launch cancelled by
-    a drain charges no failure; a cancellation landing after the claim also
-    pauses that exact run for the operator. Nothing after a successful grant is
-    ever cancelled — that worker owns the card and survives a gateway restart.
-    """
-    task_id = row["id"]
+def _lane_admissible(conn, task_id, assignee, result, lane, dry_run, board, per_profile_cap, per_profile_running):
     profile_exists = _profile_exists_fn()
     if profile_exists is not None and not profile_exists(assignee):
         result.skipped_nonspawnable.append(task_id)
@@ -2891,16 +2863,134 @@ def _dispatch_lane_task(
             with _kb.write_txn(conn):
                 _kb._record_parent_handoff_start_error(conn, task_id, handoff_error)
         return False
+    return True
 
-    def _count_spawn(name: str) -> None:
-        if per_profile_cap is not None and name:
-            per_profile_running[name] = per_profile_running.get(name, 0) + 1
 
-    if dry_run:
-        result.spawned.append((task_id, assignee, ""))
+def _embedded_launch_failure(conn, task_id, result, lane, claimed, preflight, failure_limit, exc):
+    from persistence.core.errors import AuthorityRefusal
+    if isinstance(exc, AuthorityRefusal):
+        result.respawn_guarded.append((task_id, exc.reason))
+        return False
+    from tools.autonomous_resources import AutonomousResourceUnavailable
+    from gateway.systemd_scope import RestartSafeScopeUnavailable
+
+    # Both mean the HOST could not place the worker (no restart-safe scope,
+    # or no valid autonomous boundary / a busy worker slot): nothing about the
+    # card ran, so it must not spend the card's retry budget (#114720).
+    infrastructure = isinstance(
+        exc, (RestartSafeScopeUnavailable, AutonomousResourceUnavailable, ProfileConfigUnavailable),
+    )
+    from hermes_cli.kanban_db_lifecycle_claims import _claim_execution_snapshot
+
+    with _kb.write_txn(conn):
+        current = _kb.get_task(conn, task_id)
+        if current is None:
+            return False
+        if claimed is None:
+            # Reassignment resets the new assignee's failure streak. Never
+            # charge it (or a concurrent run) for preparing the old snapshot.
+            if (current.status != lane or current.claim_lock is not None or current.current_run_id is not None
+                    or _claim_execution_snapshot(current) != _claim_execution_snapshot(preflight)):
+                return False
+        elif current.current_run_id != claimed.current_run_id or current.claim_lock != claimed.claim_lock:
+            return False
+        _kb._append_event(
+            conn,
+            task_id,
+            "spawn_refused",
+            {
+                "phase": _launch_failure_phase(exc), "error": str(exc)[:1000],
+                **({"infrastructure": True} if infrastructure else {}),
+            },
+        )
+        if _record_task_failure(
+            conn, task_id, str(exc), outcome="spawn_failed", failure_limit=failure_limit,
+            infrastructure=infrastructure, release_claim=claimed is not None,
+            end_run=claimed is not None, expected_run_id=current.current_run_id,
+        ):
+            result.auto_blocked.append(task_id)
+    return False
+
+
+def _dispatch_embedded(conn, task_id, assignee, result, lane, board, ttl_seconds, should_stop,
+                       failure_limit, _embedded, _count_spawn):
+    claimed = workspace = None
+    prepared_new = False
+    prepared_head = ""
+    preflight = _kb.get_task(conn, task_id)
+    if preflight is None or preflight.assignee != assignee:
+        return False
+    spawn_task = preflight
+    if lane == "review":
+        spawn_task = replace(
+            preflight,
+            skills=list(dict.fromkeys([*(preflight.skills or []), "sdlc-review"])),
+        )
+    try:
+        _check_not_stopping(should_stop, task_id)
+        _require_autonomous_worker_capacity()
+        # Workspace resolution and the grant must name the same bound review pair,
+        # including a same-card review whose candidate is the card itself.
+        candidate_head = _kbw.candidate_head_for_task(conn, spawn_task)
+        contract = _kbw._role_contract(spawn_task)
+        candidate_id = (
+            contract["candidate_task_id"] if contract else task_id if lane == "review" else None)
+        handoff = _kb.bound_handoff(conn, candidate_id) if candidate_id else {}
+        candidate_pair = (
+            str(handoff.get("base_sha") or "").strip(),
+            candidate_head or str(handoff.get("head_sha") or "").strip(),
+        )
+        workspace, resolved_branch_name, prepared_new = _kbw.resolve_workspace_created(
+            spawn_task, board=board, candidate_head=candidate_head)
+        prepared_head = candidate_head or ((_kbw._git_head(workspace) or "") if prepared_new else "")
+        refuse_unresolved_model(spawn_task, str(workspace), board)
+        _check_not_stopping(should_stop, task_id)
+        claim = _kb.claim_review_task if lane == "review" else _kb.claim_task
+        claimed = _embedded.prepare(conn, board, claim, preflight, workspace, resolved_branch_name,
+                                    ttl_seconds, candidate_id, candidate_pair)
+        if claimed is None:
+            _kbw.discard_prepared_worktree(spawn_task, workspace, prepared_head, board=board, prepared_new=prepared_new)
+            _note_claim_hold(conn, task_id, result, lane=lane, board=board, expected_task=preflight)
+            return False
+        result.spawned.append((claimed.id, assignee, str(workspace)))
         _count_spawn(assignee)
         return True
+    except WorkerLaunchInterrupted as exc:
+        # Preparation already materialized the checkout; nothing ran in it, and the
+        # workspace was never persisted, so database-driven cleanup has no path to it.
+        if workspace is not None and spawn_task is not None:
+            _kbw.discard_prepared_worktree(
+                spawn_task, workspace, prepared_head, board=board, prepared_new=prepared_new,
+            )
+        _note_launch_cancelled(task_id, str(exc), result)
+        return False
+    except Exception as exc:  # health: allow BLE001 -- dispose ungranted worktrees and fence failure accounting to this attempt
+        # Preparation materializes a detached role worktree before the spawn. If the
+        # launch fails, that checkout is a relic of an attempt in which no worker ran,
+        # and a later candidate that does not contain its commit would make every retry
+        # refuse. Discard it while nothing can be lost.
+        if workspace is not None and spawn_task is not None:
+            _kbw.discard_prepared_worktree(
+                spawn_task, workspace, prepared_head, board=board, prepared_new=prepared_new,
+            )
+        return _embedded_launch_failure(conn, task_id, result, lane, claimed, preflight, failure_limit, exc)
 
+
+def _refresh_profile_counts(conn, per_profile_running, other_counts, per_profile_cap):
+    if per_profile_cap is not None:
+        per_profile_running.clear()
+        per_profile_running.update(
+            (prow["assignee"], int(prow["n"]))
+            for prow in conn.execute(
+                "SELECT assignee, COUNT(*) AS n FROM tasks "
+                "WHERE status = 'running' AND assignee IS NOT NULL GROUP BY assignee"
+            )
+        )
+        for assignee, count in other_counts.items():
+            per_profile_running[assignee] = per_profile_running.get(assignee, 0) + count
+
+
+def _owner_available(_embedded, spawn_fn, assignee, task_id, result) -> bool:
     from hermes_cli.kanban_worker_preflight import require_guarded_executor
     from persistence.core.errors import AuthorityRefusal
     try:
@@ -2911,132 +3001,75 @@ def _dispatch_lane_task(
     except AuthorityRefusal as exc:
         result.respawn_guarded.append((task_id, exc.reason))
         return False
+    return True
+
+
+def _dispatch_lane_task(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    assignee: str,
+    result: DispatchResult,
+    *,
+    lane: str,
+    dry_run: bool,
+    ttl_seconds: Optional[int],
+    board: Optional[str],
+    failure_limit: int,
+    spawn_fn,
+    per_profile_cap: Optional[int],
+    per_profile_running: dict[str, int],
+    should_stop=None,
+    grant_guard=None,
+    _embedded: Any = None,
+) -> bool:
+    """Guard, verify, claim, resolve, and spawn one ready/review row.
+
+    ``should_stop`` is polled before the workspace/preparation work, after it
+    (before the claim), and immediately before the grant. A launch cancelled by
+    a drain charges no failure; a cancellation landing after the claim also
+    pauses that exact run for the operator. Nothing after a successful grant is
+    ever cancelled — that worker owns the card and survives a gateway restart.
+    """
+    task_id = row["id"]
+    if not _lane_admissible(conn, task_id, assignee, result, lane, dry_run, board, per_profile_cap, per_profile_running):
+        return False
+
+    def _count_spawn(name: str) -> None:
+        if per_profile_cap is not None and name:
+            per_profile_running[name] = per_profile_running.get(name, 0) + 1
+
+    if dry_run:
+        result.spawned.append((task_id, assignee, ""))
+        _count_spawn(assignee)
+        return True
+
+    if not _owner_available(_embedded, spawn_fn, assignee, task_id, result):
+        return False
 
     launch: WorkerLaunch | None = None
     spawn_entered = False
-    claimed = None
-    workspace = None
-    resolved_branch_name = None
-    prepared_new = False
 
     if spawn_fn is None:
-        preflight = _kb.get_task(conn, task_id)
-        if preflight is None or preflight.assignee != assignee:
-            return False
-        spawn_task = preflight
-        if lane == "review":
-            spawn_task = replace(
-                preflight,
-                skills=list(dict.fromkeys([*(preflight.skills or []), "sdlc-review"])),
-            )
-        try:
-            _check_not_stopping(should_stop, task_id)
-            _require_autonomous_worker_capacity()
-            # Workspace resolution and the grant must name the same bound review pair,
-            # including a same-card review whose candidate is the card itself.
-            candidate_head = _kbw.candidate_head_for_task(conn, spawn_task)
-            contract = _kbw._role_contract(spawn_task)
-            candidate_id = (
-                contract["candidate_task_id"] if contract else task_id if lane == "review" else None)
-            handoff = _kb.bound_handoff(conn, candidate_id) if candidate_id else {}
-            candidate_pair = (
-                str(handoff.get("base_sha") or "").strip(),
-                candidate_head or str(handoff.get("head_sha") or "").strip(),
-            )
-            workspace, resolved_branch_name, prepared_new = _kbw.resolve_workspace_created(
-                spawn_task, board=board, candidate_head=candidate_head)
-            prepared_head = candidate_head or ((_kbw._git_head(workspace) or "") if prepared_new else "")
-            refuse_unresolved_model(spawn_task, str(workspace), board)
-            _check_not_stopping(should_stop, task_id)
-            claim = _kb.claim_review_task if lane == "review" else _kb.claim_task
-            claimed = _embedded.prepare(conn, board, claim, preflight, workspace, resolved_branch_name,
-                                        ttl_seconds, candidate_id, candidate_pair)
-            if claimed is None:
-                _kbw.discard_prepared_worktree(spawn_task, workspace, prepared_head, board=board, prepared_new=prepared_new)
-                _note_claim_hold(conn, task_id, result, lane=lane, board=board, expected_task=preflight)
-                return False
-            result.spawned.append((claimed.id, assignee, str(workspace)))
-            _count_spawn(assignee)
-            return True
-        except WorkerLaunchInterrupted as exc:
-            # Preparation already materialized the checkout; nothing ran in it, and the
-            # workspace was never persisted, so database-driven cleanup has no path to it.
-            if workspace is not None and spawn_task is not None:
-                _kbw.discard_prepared_worktree(
-                    spawn_task, workspace, prepared_head, board=board, prepared_new=prepared_new,
-                )
-            _note_launch_cancelled(task_id, str(exc), result)
-            return False
-        except Exception as exc:
-            # Preparation materializes a detached role worktree before the spawn. If the
-            # launch fails, that checkout is a relic of an attempt in which no worker ran,
-            # and a later candidate that does not contain its commit would make every retry
-            # refuse. Discard it while nothing can be lost.
-            if workspace is not None and spawn_task is not None:
-                _kbw.discard_prepared_worktree(
-                    spawn_task, workspace, prepared_head, board=board, prepared_new=prepared_new,
-                )
-            if isinstance(exc, AuthorityRefusal):
-                result.respawn_guarded.append((task_id, exc.reason))
-                return False
-            from tools.autonomous_resources import AutonomousResourceUnavailable
-            from gateway.systemd_scope import RestartSafeScopeUnavailable
-
-            # Both mean the HOST could not place the worker (no restart-safe scope,
-            # or no valid autonomous boundary / a busy worker slot): nothing about the
-            # card ran, so it must not spend the card's retry budget (#114720).
-            infrastructure = isinstance(
-                exc, (RestartSafeScopeUnavailable, AutonomousResourceUnavailable, ProfileConfigUnavailable),
-            )
-            from hermes_cli.kanban_db_lifecycle_claims import _claim_execution_snapshot
-
-            with _kb.write_txn(conn):
-                current = _kb.get_task(conn, task_id)
-                if current is None:
-                    return False
-                if claimed is None:
-                    # Reassignment resets the new assignee's failure streak. Never
-                    # charge it (or a concurrent run) for preparing the old snapshot.
-                    if (current.status != lane or current.claim_lock is not None or current.current_run_id is not None
-                            or _claim_execution_snapshot(current) != _claim_execution_snapshot(preflight)):
-                        return False
-                elif current.current_run_id != claimed.current_run_id or current.claim_lock != claimed.claim_lock:
-                    return False
-                _kb._append_event(
-                    conn,
-                    task_id,
-                    "spawn_refused",
-                    {
-                        "phase": _launch_failure_phase(exc), "error": str(exc)[:1000],
-                        **({"infrastructure": True} if infrastructure else {}),
-                    },
-                )
-                if _record_task_failure(
-                    conn, task_id, str(exc), outcome="spawn_failed", failure_limit=failure_limit,
-                    infrastructure=infrastructure, release_claim=claimed is not None,
-                    end_run=claimed is not None, expected_run_id=current.current_run_id,
-                ):
-                    result.auto_blocked.append(task_id)
-            return False
-    else:
-        claim = _kb.claim_review_task if lane == "review" else _kb.claim_task
-        claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
-        if claimed is None:
-            _note_claim_hold(conn, task_id, result, lane=lane, board=board)
-            return False
-        try:
-            candidate_head = _kbw.candidate_head_for_task(conn, claimed)
-            workspace, resolved_branch_name, prepared_new = _kbw.resolve_workspace_created(
-                claimed, board=board, candidate_head=candidate_head)
-            prepared_head = candidate_head or ((_kbw._git_head(workspace) or "") if prepared_new else "")
-        except Exception as exc:
-            if _record_task_failure(
-                conn, claimed.id, f"workspace: {exc}",
-                outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
-                expected_run_id=claimed.current_run_id,
-            ):
-                result.auto_blocked.append(claimed.id)
-            return False
+        return _dispatch_embedded(conn, task_id, assignee, result, lane, board, ttl_seconds, should_stop,
+                                  failure_limit, _embedded, _count_spawn)
+    claim = _kb.claim_review_task if lane == "review" else _kb.claim_task
+    claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
+    if claimed is None:
+        _note_claim_hold(conn, task_id, result, lane=lane, board=board)
+        return False
+    try:
+        candidate_head = _kbw.candidate_head_for_task(conn, claimed)
+        workspace, resolved_branch_name, prepared_new = _kbw.resolve_workspace_created(
+            claimed, board=board, candidate_head=candidate_head)
+        prepared_head = candidate_head or ((_kbw._git_head(workspace) or "") if prepared_new else "")
+    except Exception as exc:  # health: allow BLE001 -- release only the claimed run on workspace resolution failure
+        if _record_task_failure(
+            conn, claimed.id, f"workspace: {exc}",
+            outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
+            expected_run_id=claimed.current_run_id,
+        ):
+            result.auto_blocked.append(claimed.id)
+        return False
 
     try:
         assert claimed is not None
@@ -3096,20 +3129,15 @@ def _dispatch_lane_task(
         result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
         _count_spawn(claimed.assignee)
         return True
-    except WorkerLaunchInterrupted as exc:
-        if launch is not None and launch.cancel:
-            launch.cancel()
-        if not spawn_entered:
-            _kbw.discard_prepared_worktree(
-                claimed, workspace, prepared_head, board=board, prepared_new=prepared_new)
-        _pause_claimed_run_for_shutdown(conn, claimed, result, exc)
-        return False
     except Exception as exc:
-        if launch is not None and launch.cancel:
+        if isinstance(launch, WorkerLaunch) and launch.cancel:
             launch.cancel()
         if not spawn_entered:
             _kbw.discard_prepared_worktree(
                 claimed, workspace, prepared_head, board=board, prepared_new=prepared_new)
+        if isinstance(exc, WorkerLaunchInterrupted):
+            _pause_claimed_run_for_shutdown(conn, claimed, result, exc)
+            return False
         from tools.autonomous_resources import AutonomousResourceUnavailable
         from gateway.systemd_scope import RestartSafeScopeUnavailable
 
@@ -3269,6 +3297,22 @@ def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
 
 
 # Both dispatch locks remain held through preparation, claim commit and grant.
+def _dispatch_ready(conn, ready_rows, default_assignee, result, spawned, spawn_budget, lane_kwargs) -> int:
+    for row in ready_rows:
+        if _stop_requested(lane_kwargs["should_stop"]):
+            break
+        if spawn_budget is not None and spawned >= spawn_budget:
+            break
+        row_assignee = row["assignee"]
+        if not row_assignee:
+            row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=lane_kwargs["dry_run"])
+            if not row_assignee:
+                continue
+        if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
+            spawned += 1
+    return spawned
+
+
 def _dispatch_once_locked(
     conn: sqlite3.Connection,
     *,
@@ -3285,7 +3329,7 @@ def _dispatch_once_locked(
     reconcile_orphans: bool = True,
     should_stop: Optional[Callable[[], bool]] = None,
     grant_guard: Optional[Callable[[], Any]] = None,
-    _embedded=None,
+    _embedded: Any = None,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
@@ -3328,20 +3372,7 @@ def _dispatch_once_locked(
     review_rows = iter(_lane_rows(conn, "review") if review_dispatch_enabled() else [])
     per_profile_running: dict[str, int] = {}
 
-    def refresh_profile_counts() -> None:
-        if per_profile_cap is not None:
-            per_profile_running.clear()
-            per_profile_running.update(
-                (prow["assignee"], int(prow["n"]))
-                for prow in conn.execute(
-                    "SELECT assignee, COUNT(*) AS n FROM tasks "
-                    "WHERE status = 'running' AND assignee IS NOT NULL GROUP BY assignee"
-                )
-            )
-            for assignee, count in other_counts.items():
-                per_profile_running[assignee] = per_profile_running.get(assignee, 0) + count
-
-    refresh_profile_counts()
+    _refresh_profile_counts(conn, per_profile_running, other_counts, per_profile_cap)
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
@@ -3374,21 +3405,10 @@ def _dispatch_once_locked(
                     spawn_budget = spawned
                 elif remaining is not None:
                     spawn_budget = min(spawn_budget, spawned + remaining)
-                refresh_profile_counts()
+                _refresh_profile_counts(conn, per_profile_running, other_counts, per_profile_cap)
             if served:
                 break
-    for row in ready_rows:
-        if _stop_requested(should_stop):
-            break
-        if spawn_budget is not None and spawned >= spawn_budget:
-            break
-        row_assignee = row["assignee"]
-        if not row_assignee:
-            row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)
-            if not row_assignee:
-                continue
-        if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
-            spawned += 1
+    spawned = _dispatch_ready(conn, ready_rows, default_assignee, result, spawned, spawn_budget, lane_kwargs)
 
     # READY gets the remaining slots before additional review work. With no cap,
     # the initial review pass is unnecessary and READY retains its original order.
@@ -3486,6 +3506,9 @@ _worker_runtime_snapshots = _kwr._worker_runtime_snapshots
 _record_worker_exit = _kwr._record_worker_exit
 _classify_worker_exit = _kwr._classify_worker_exit
 _pid_alive = _kwr._pid_alive
+# kanban_worker_runtime._positive_int returns its default verbatim; every dispatch
+# call site passes None to mean "fall back to the configured cap", and that file is
+# not this module's to re-annotate.
 _positive_int = _kwr._positive_int
 reap_worker_zombies = _kwr.reap_worker_zombies
 _module_hermes_argv = _kwr._module_hermes_argv

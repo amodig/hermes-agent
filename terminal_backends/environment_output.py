@@ -514,7 +514,10 @@ class _ThreadedProcessHandle:
 
 
 # --- Stdout drain thread ---
-def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: threading.Event | None = None) -> None:
+def _drain_stdout(
+        proc: ProcessHandle | subprocess.Popen[bytes], output: _BoundedOutputCollector,
+        stop: threading.Event | None = None,
+) -> None:
     """Drain ``proc.stdout`` into *output* until EOF or shortly after exit.
     ``for line in proc.stdout`` would block on ``readline()`` until EOF, and a backgrounded
     grandchild (``cmd &``, ``setsid cmd & disown``) inherits the pipe's write end — so the
@@ -653,7 +656,8 @@ def _drain_fd_windows(proc, fd: int, output: _BoundedOutputCollector, decoder, s
 
 
 def _start_drain_thread(
-        proc: ProcessHandle, output: _BoundedOutputCollector, stop: threading.Event | None = None,
+        proc: ProcessHandle | subprocess.Popen[bytes], output: _BoundedOutputCollector,
+        stop: threading.Event | None = None,
 ) -> threading.Thread:
     """Start the daemon thread running :func:`_drain_stdout`; *stop* ends it early."""
     thread = threading.Thread(target=_drain_stdout, args=(proc, output, stop), daemon=True)

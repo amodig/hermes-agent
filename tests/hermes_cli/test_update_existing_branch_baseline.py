@@ -279,6 +279,7 @@ def test_fork_sync_round_trip_is_not_misclassified_as_noop(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("mutation", ["checkout", "merge"])
+# health: allow F811 -- pytest injects update_tree by imported fixture name
 def test_interrupted_source_publication_retains_completion_obligation(update_tree, monkeypatch, mutation):
     from hermes_cli.venv_sync import completion_pending_path
 
@@ -310,6 +311,7 @@ def test_interrupted_source_publication_retains_completion_obligation(update_tre
     assert t.requests == []
 
 
+# health: allow F811 -- pytest injects update_tree by imported fixture name
 def test_refused_update_does_not_discard_existing_completion_obligation(update_tree, monkeypatch):
     from hermes_cli.venv_sync import arm_completion
 

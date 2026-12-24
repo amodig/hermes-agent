@@ -131,6 +131,7 @@ def test_dispatch_spawns_nothing_under_critical_pressure(
 
 
 def test_dispatch_critical_pressure_defers_not_drops(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
@@ -158,6 +159,7 @@ def test_dispatch_critical_pressure_defers_not_drops(
 
 
 def test_dispatch_elevated_pressure_spawns_at_most_one(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
@@ -203,6 +205,7 @@ def test_dispatch_elevated_pressure_does_not_widen_tighter_budget(
 
 
 def test_dispatch_unknown_pressure_imposes_no_restriction(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):

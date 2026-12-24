@@ -256,7 +256,7 @@ class _KanbanDispatcher:
             for slug in slugs:
                 try:
                     resolved = str(self.kb.kanban_db_path(slug).expanduser().resolve())
-                except Exception:
+                except (OSError, RuntimeError, ValueError):
                     resolved = f"slug:{slug}"
                 if resolved not in seen_db_paths:
                     seen_db_paths.add(resolved)
@@ -383,7 +383,7 @@ class _KanbanDispatcher:
                 try:
                     conn = _kbc().connect(board=slug)
                     found += [f"{slug}/{task_id}" for task_id in kbd.spawnable_lane_ids(conn)]
-                except Exception:
+                except Exception:  # health: allow BLE001 -- one unreadable board must not hide spawnable work on the other boards
                     continue
                 finally:
                     if conn is not None:

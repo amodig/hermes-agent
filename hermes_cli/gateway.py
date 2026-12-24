@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- watchdog inspection must use the service owner’s config without initializing platform plugins
 """Gateway subcommand for hermes CLI.
 
 Handles: hermes gateway [run|start|stop|restart|status|install|uninstall|setup]

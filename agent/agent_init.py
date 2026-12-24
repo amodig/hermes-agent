@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- the worker handshake must run after construction, when the final tool snapshot exists
 """Implementation of :meth:`AIAgent.__init__` as ``init_agent(agent, ...)``.
 
 ``init_agent`` is a thin, ordered orchestrator over ``_init_*`` / ``_build_*`` phase
@@ -2145,6 +2146,7 @@ def init_agent(
     _emit_compression_summary(agent, cs)
     _snapshot_primary_runtime(agent)
 
+    # health: allow HX002 -- worker-only handshake with the launcher after tool construction
     if os.environ.get("HERMES_KANBAN_BOOTSTRAP_PATH"):
         from hermes_cli.kanban_runtime import worker_bootstrap_after_constructor
         # Passing the agent lets a retained startup grant republish the tool snapshot

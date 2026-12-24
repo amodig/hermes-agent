@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- worker handoff and accounting regressions use this suite’s isolated board and real claim paths
 """Tests for the Kanban DB layer (hermes_cli.kanban_db)."""
 
 from __future__ import annotations
@@ -471,6 +472,7 @@ def test_respawn_guard_defers_rate_limited_within_cooldown(
         assert kbd.check_respawn_guard(conn, tid) is None
 
 
+# health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
 def test_failed_preparation_does_not_charge_new_assignee(fake_executor_dispatch, kanban_home, monkeypatch, all_assignees_spawnable):
     with kbc.connect_closing() as conn:
         task_id = kb.create_task(conn, title="reassigned during preparation", assignee="first")
@@ -628,6 +630,7 @@ def test_respawn_guard_ignores_auth_words_in_crashed_worker_output(kanban_home):
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("native_preclaim", [False, True])
 def test_infrastructure_spawn_refusal_never_charges_the_card(
+    # health: allow F811 -- pytest injects fake_executor_dispatch by imported fixture name
     fake_executor_dispatch,
     kanban_home, monkeypatch, all_assignees_spawnable, native_preclaim,
 ):
@@ -2179,6 +2182,7 @@ from tests._fixtures.autonomous_boundary import stub_scope_capability
 
 
 @pytest.fixture(autouse=True)
+# health: allow F811 -- pytest injects stub_scope_capability by imported fixture name
 def _scope_capability_for_argv_assertions(stub_scope_capability):
     """These tests assert the argv/env a gateway worker launch would use, never a
     real scope: a runner with no user bus cannot create one, and the runtime now
