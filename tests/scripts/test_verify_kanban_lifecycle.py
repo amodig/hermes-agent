@@ -666,6 +666,40 @@ def test_maintenance_allows_stopped_loaded_gateway_but_not_residual_activity(mon
 
 
 @pytest.mark.platforms("linux")
+def test_private_network_requires_root_on_same_marker_inode(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+    from tests.gateway.fixtures import kanban_native_proof as native
+
+    marker = tmp_path / "marker"
+    marker.touch()
+    info = SimpleNamespace(st_uid=65534, st_dev=42, st_ino=73)
+    uid = os.getuid()
+    monkeypatch.setattr(Path, "read_text", lambda _: f"{uid} {uid} 1")
+    for answer in ("65534:42:73", "0:42:74", "0:43:73", "0:42:73"):
+        monkeypatch.setattr(native.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=answer))
+        assert native.root_owned_marker(marker, info) == (answer == "0:42:73")
+
+
+@pytest.mark.platforms("linux")
+def test_maintenance_gateway_binds_controller_network(tmp_path):
+    import os
+    import subprocess
+    from tests.gateway.fixtures import kanban_native_proof as native
+
+    env = verify_kanban_lifecycle._installed_env(str(tmp_path), tmp_path) | {
+        "TMPDIR": str(tmp_path), "OPENAI_API_KEY": "loopback-only", "OPENAI_BASE_URL": "http://127.0.0.1",
+        "HERMES_PROOF_NETNS": os.readlink("/proc/self/ns/net")}
+    command = native.service_python(env)
+    assert str(os.getpid()) in command
+    subprocess.run([*command, "-c", "import os; assert os.readlink('/proc/self/ns/net') == os.environ['HERMES_PROOF_NETNS']"],
+                   check=True, timeout=10)
+    env["HERMES_PROOF_NETNS"] = "net:[foreign]"
+    with pytest.raises(RuntimeError, match="observed controller network"):
+        native.service_python(env)
+
+
+@pytest.mark.platforms("linux")
 def test_maintenance_rejects_link_activity_during_proof(tmp_path, monkeypatch):
     import os
     import socket

@@ -166,14 +166,31 @@ def maintenance_binding(root):
             'estop': [stop.st_dev, stop.st_ino, stop.st_ctime_ns]}
 
 
+def root_owned_marker(marker, info):
+    if info.st_uid == 0:
+        return True
+    # PrivateNetwork in a user unit maps only our UID. Check the same inode outside that mapping.
+    uid = str(os.getuid())
+    if Path('/proc/self/uid_map').read_text().split() != [uid, uid, '1']:
+        return False
+    owner = subprocess.run(
+        ['/usr/bin/systemd-run', '--user', '--pipe', '--wait', '--collect', '--quiet', '--expand-environment=no',
+         '-p', 'RuntimeMaxSec=5', '/usr/bin/env', '-i', '/usr/bin/stat', '-c', '%u:%d:%i', str(marker)],
+        check=True, capture_output=True, text=True, timeout=10)
+    return owner.stdout.strip() == f'0:{info.st_dev}:{info.st_ino}'
+
+
 def armed_maintenance(root):
     binding = maintenance_binding(root)
     marker = Path('/run/hermes-kanban-maintenance-proof')
     info = marker.lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+    require(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o022 and root_owned_marker(marker, info),
             'missing root-owned maintenance qualification authorization')
     require(marker.read_text().splitlines() == [binding['boot_id'], str(os.getuid()), str(root)],
             'maintenance authorization does not name this boot, user and installation')
+    after = marker.lstat()
+    require(os.path.samestat(info, after) and info.st_ctime_ns == after.st_ctime_ns,
+            'maintenance authorization changed during verification')
     return binding
 
 
@@ -401,9 +418,18 @@ def service_python(env):
     # Forward neither the manager environment nor the operator's shell to the gateway.
     keys = ('HOME', 'PATH', 'TMPDIR', 'PYTHONPATH', 'PYTHONDONTWRITEBYTECODE', 'HERMES_HOME', 'HERMES_KANBAN_HOME',
             'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS')
+    enter = []
     if 'HERMES_PROOF_NETNS' in env:
+        require(env['HERMES_PROOF_NETNS'] == os.readlink('/proc/self/ns/net'),
+                'gateway must use the observed controller network')
+        # A transient service starts in the manager's network, not the controller's.
+        enter = ['/bin/sh', '-ec',
+                 'if [ "$(/usr/bin/readlink /proc/self/ns/net)" = "$HERMES_PROOF_NETNS" ]; then exec "$@"; fi; '
+                 'exec /usr/bin/nsenter --target "$0" --user --net --preserve-credentials --no-fork -- "$@"',
+                 str(os.getpid())]
         keys += ('HERMES_PROOF_NETNS',)
-    return ['/usr/bin/env', '-i', *(f'{k}={env[k]}' for k in keys), 'HERMES_DISABLE_LAZY_INSTALLS=1', sys.executable, '-I', '-B']
+    return ['/usr/bin/env', '-i', *(f'{k}={env[k]}' for k in keys), 'HERMES_DISABLE_LAZY_INSTALLS=1',
+            *enter, sys.executable, '-I', '-B']
 
 
 @contextmanager
